@@ -12,9 +12,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { SessionUser, Bootstrap, api, Person, ROLE_FA, full_name, Role } from './types'
-import { faDigits } from './jalali-ui'
+import { faDigits, jFormatFa } from './jalali-ui'
 import { useToast } from '@/hooks/use-toast'
-import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle } from 'lucide-react'
+import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw } from 'lucide-react'
+import { JalaliDatePicker } from './jalali-ui'
+import { categoryFa } from './calendar-ui'
 
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
 
@@ -34,12 +36,14 @@ export function SettingsView({ user, boot, reloadBoot }: Props) {
         <TabsTrigger value="notifications">اعلان‌های هوشمند</TabsTrigger>
         <TabsTrigger value="users">کاربران و نقش‌ها</TabsTrigger>
         <TabsTrigger value="audit">گزارش فعالیت</TabsTrigger>
+        {user.role !== 'EMPLOYEE' && <TabsTrigger value="calendar">تقویم و تعطیلات</TabsTrigger>}
         {user.role === 'SUPER_ADMIN' && <TabsTrigger value="database">مدیریت دیتابیس</TabsTrigger>}
       </TabsList>
       <TabsContent value="general"><GeneralTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
       <TabsContent value="notifications"><RulesTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
       <TabsContent value="users"><UsersTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
       <TabsContent value="audit"><AuditTab /></TabsContent>
+      {user.role !== 'EMPLOYEE' && <TabsContent value="calendar"><CalendarTab /></TabsContent>}
       {user.role === 'SUPER_ADMIN' && <TabsContent value="database"><DatabaseTab /></TabsContent>}
     </Tabs>
   )
@@ -525,5 +529,369 @@ function AuditTab() {
         </div>
       </CardContent>
     </Card>
+  )
+}
+
+/* -------- calendar management (v1.9.0 — Persian calendar phase) -------- */
+interface CalStatusRes {
+  provider: { id: string; label: string; homepage: string; configured: boolean }
+  autoRefresh: boolean
+  running: boolean
+  years: Array<{
+    jYear: number
+    holidayCount: number
+    occasionCount: number
+    holidaysSync?: { status: string; finishedAt: string | null; changed: boolean | null; added: number; updated: number; removed: number; skippedManual: number; error: string | null }
+    occasionsSync?: { status: string; finishedAt: string | null; changed: boolean | null; error: string | null }
+  }>
+}
+
+interface CalYearData {
+  holidays: Array<{ id: string; date: string; title: string; type: string; origin: string; category: string | null; source: string | null; estimate: boolean; createdBy: string | null; editedAt: string | null }>
+  occasions: Array<{ id: string; title: string; category: string; origin: string }>
+}
+
+const SYNC_STATUS_FA: Record<string, string> = {
+  SUCCESS: 'موفق',
+  PARTIAL: 'ناقص',
+  FAILED: 'ناموفق',
+  UNAVAILABLE: 'بدون منبع',
+  RUNNING: 'در حال اجرا',
+}
+
+function fmtSyncTime(iso: string | null): string {
+  return iso ? faDigits(iso.replace('T', ' ').slice(0, 16)) : '—'
+}
+
+function CalendarTab() {
+  const { toast } = useToast()
+  const [st, setSt] = useState<CalStatusRes | null>(null)
+  const [loadErr, setLoadErr] = useState('')
+  const [syncing, setSyncing] = useState(false)
+  const [year, setYear] = useState<number>(0)
+  const [data, setData] = useState<CalYearData>({ holidays: [], occasions: [] })
+  const [loadingYear, setLoadingYear] = useState(false)
+  // company-holiday dialog
+  const [chOpen, setChOpen] = useState(false)
+  const [chEdit, setChEdit] = useState<string | null>(null)
+  const [chDate, setChDate] = useState('')
+  const [chTitle, setChTitle] = useState('')
+  const [chBusy, setChBusy] = useState(false)
+  // manual occasion dialog
+  const [ocOpen, setOcOpen] = useState(false)
+  const [ocDate, setOcDate] = useState('')
+  const [ocTitle, setOcTitle] = useState('')
+  const [ocCat, setOcCat] = useState('CULTURAL')
+  const [ocBusy, setOcBusy] = useState(false)
+
+  const loadStatus = async () => {
+    try {
+      setLoadErr('')
+      const r = await api<CalStatusRes>('/api/calendar/status')
+      setSt(r)
+      setYear((y) => y || r.years[r.years.length - 1]?.jYear || 0)
+    } catch (err) {
+      setLoadErr(err instanceof Error ? err.message : 'خطا')
+    }
+  }
+
+  const loadYear = async (jy: number) => {
+    if (!jy) return
+    setLoadingYear(true)
+    try {
+      // Jalali year boundaries via the central picker helpers (client-side,
+      // same jalaali-js math as the server).
+      const { toGregorian, jalaaliMonthLength } = await import('jalaali-js')
+      const s = toGregorian(jy, 1, 1)
+      const e = toGregorian(jy, 12, jalaaliMonthLength(jy, 12))
+      const from = new Date(Date.UTC(s.gy, s.gm - 1, s.gd)).toISOString().slice(0, 10)
+      const to = new Date(Date.UTC(e.gy, e.gm - 1, e.gd)).toISOString().slice(0, 10)
+      interface CalDayRes { date: string; holiday?: { id: string; title: string; type: 'OFFICIAL' | 'COMPANY'; category: string | null; origin: string; source: string | null; estimate: boolean }; occasions: Array<{ id: string; title: string; category: string; origin: string }> }
+      const r = await api<{ days: CalDayRes[] }>(`/api/calendar?from=${from}&to=${to}`)
+      const holidays: CalYearData['holidays'] = []
+      const occasions: CalYearData['occasions'] = []
+      for (const d of r.days) {
+        if (d.holiday) holidays.push({ ...d.holiday, date: d.date, type: d.holiday.type, createdBy: null, editedAt: null })
+        for (const o of d.occasions) occasions.push(o)
+      }
+      setData({ holidays, occasions })
+    } catch (err) {
+      toast({ title: 'خطا در خواندن تقویم', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setLoadingYear(false) }
+  }
+
+  useEffect(() => { loadStatus() }, [])
+  useEffect(() => { if (year) loadYear(year) }, [year])
+
+  const runSync = async () => {
+    setSyncing(true)
+    try {
+      const r = await api<{ ok: boolean; results: Array<{ jYear: number; holidays: { status: string; added: number; updated: number; removed: number; skippedManual: number; changed: boolean; error?: string }; occasions: { status: string; failedMonths: number; error?: string } }> }>('/api/calendar/sync', { method: 'POST', body: JSON.stringify({}) })
+      const parts = r.results.map((res) => {
+        const h = res.holidays.status === 'SUCCESS'
+          ? `سال ${res.jYear}: تعطیلات ${SYNC_STATUS_FA[res.holidays.status]} (${faDigits(res.holidays.added)} جدید، ${faDigits(res.holidays.updated)} تغییر)${res.holidays.skippedManual ? `، ${faDigits(res.holidays.skippedManual)} ردیف دستی محافظت‌شده` : ''}`
+          : `سال ${res.jYear}: تعطیلات ناموفق — ${res.holidays.error ?? ''}`
+        const o = res.occasions.status === 'SUCCESS'
+          ? ` مناسبت‌ها ${SYNC_STATUS_FA[res.occasions.status]}`
+          : res.occasions.status === 'PARTIAL'
+            ? ` مناسبت‌ها ناقص (${faDigits(res.occasions.failedMonths)} ماه ناموفق)`
+            : res.occasions.status === 'UNAVAILABLE' ? '' : ` مناسبت‌ها ناموفق`
+        return h + o
+      })
+      toast({ title: r.ok ? 'تقویم به‌روزرسانی شد' : 'به‌روزرسانی ناقص انجام شد', description: parts.join('؛ ') })
+      await loadStatus()
+      if (year) await loadYear(year)
+    } catch (err) {
+      toast({ title: 'خطا در به‌روزرسانی تقویم', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setSyncing(false) }
+  }
+
+  const toggleAuto = async (v: boolean) => {
+    try {
+      await api('/api/settings', { method: 'PUT', body: JSON.stringify({ settings: { calendar_auto_refresh: v ? 'true' : 'false' } }) })
+      setSt((s) => (s ? { ...s, autoRefresh: v } : s))
+      toast({ title: v ? 'به‌روزرسانی دوره‌ای روشن شد' : 'به‌روزرسانی دوره‌ای خاموش شد' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    }
+  }
+
+  const saveCompanyHoliday = async () => {
+    if (!chDate || !chTitle.trim()) { toast({ title: 'تاریخ و عنوان الزامی است', variant: 'destructive' }); return }
+    setChBusy(true)
+    try {
+      await api('/api/holidays', {
+        method: 'POST',
+        body: JSON.stringify({ date: chDate, title: chTitle.trim(), type: 'COMPANY' }),
+      })
+      setChOpen(false); setChDate(''); setChTitle(''); setChEdit(null)
+      toast({ title: 'تعطیلی اختصاصی شرکت ذخیره شد' })
+      if (year) await loadYear(year)
+      await loadStatus()
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setChBusy(false) }
+  }
+
+  const saveOccasion = async () => {
+    if (!ocDate || !ocTitle.trim()) { toast({ title: 'تاریخ و عنوان الزامی است', variant: 'destructive' }); return }
+    setOcBusy(true)
+    try {
+      await api('/api/calendar/occasion', { method: 'POST', body: JSON.stringify({ date: ocDate, title: ocTitle.trim(), category: ocCat }) })
+      setOcOpen(false); setOcDate(''); setOcTitle('')
+      toast({ title: 'مناسبت ثبت شد' })
+      if (year) await loadYear(year)
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setOcBusy(false) }
+  }
+
+  const removeHoliday = async (id: string, what: string) => {
+    if (!confirm(`حذف ${what}؟ (در گزارش فعالیت ثبت می‌شود)`)) return
+    try {
+      await api(`/api/holidays?id=${id}`, { method: 'DELETE' })
+      if (year) await loadYear(year)
+      await loadStatus()
+      toast({ title: 'حذف شد' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    }
+  }
+
+  const removeOccasion = async (id: string) => {
+    if (!confirm('حذف این مناسبت؟ (در گزارش فعالیت ثبت می‌شود)')) return
+    try {
+      await api(`/api/calendar/occasion?id=${id}`, { method: 'DELETE' })
+      if (year) await loadYear(year)
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    }
+  }
+
+  const companyHolidays = data.holidays.filter((h) => h.type === 'COMPANY')
+  const officialHolidays = data.holidays.filter((h) => h.type !== 'COMPANY')
+
+  return (
+    <div className="grid grid-cols-1 gap-4 max-w-4xl">
+      {/* ---- source & refresh status ---- */}
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Globe className="h-4 w-4 text-primary" /> منبع تقویم و به‌روزرسانی</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          {loadErr && <div className="text-sm text-destructive">{loadErr}</div>}
+          {!st && !loadErr && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> در حال خواندن…</div>}
+          {st && (
+            <>
+              <div className="text-sm">منبع فعال: <span className="font-medium">{st.provider.label}</span>{st.provider.homepage && <a className="text-xs text-primary underline mr-2" href={st.provider.homepage} target="_blank" rel="noreferrer">صفحهٔ منبع</a>}</div>
+              <div className="text-[11px] text-muted-foreground leading-5">
+                اطلاعات تقویم (تعطیلات رسمی و مناسبت‌ها) سمت سرور دریافت و در دیتابیس محلی ذخیره می‌شود؛ نمایش و محاسبات بدون اینترنت هم کار می‌کنند.
+                به‌روزرسانی، اطلاعات دستی و تعطیلی‌های اختصاصی شرکت را هرگز بازنویسی نمی‌کند.
+                به منبع دادهٔ Persian-Calendar.com به‌عنوان مرجع اطلاع‌رسانی اعتبار داده می‌شود؛ برای کارهای رسمی، اطلاعیه‌های رسمی را نیز بررسی کنید.
+              </div>
+              <div className="flex items-center gap-3 flex-wrap border-t pt-3">
+                <div className="flex items-center gap-2 text-sm">
+                  <Switch checked={st.autoRefresh} onCheckedChange={toggleAuto} />
+                  <span>به‌روزرسانی دوره‌ای (هر هفته، سال جاری و بعد)</span>
+                </div>
+                <Button variant="outline" size="sm" onClick={runSync} disabled={syncing} className="gap-1.5">
+                  {syncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} دریافت دستی / به‌روزرسانی
+                </Button>
+              </div>
+
+              {st.years.length === 0 && <div className="text-xs text-muted-foreground border-t pt-3">هنوز داده‌ای دریافت نشده — با «دریافت دستی» سال جاری و سال بعد را دریافت کنید.</div>}
+              {st.years.length > 0 && (
+                <div className="border-t pt-3 space-y-2">
+                  <div className="text-sm font-medium">سال‌های موجود</div>
+                  <Table>
+                    <TableHeader><TableRow><TableHead>سال</TableHead><TableHead>تعطیلات</TableHead><TableHead>مناسبت‌ها</TableHead><TableHead>آخرین به‌روزرسانی</TableHead><TableHead>وضعیت</TableHead></TableRow></TableHeader>
+                    <TableBody>
+                      {st.years.map((y) => (
+                        <TableRow key={y.jYear}>
+                          <TableCell className="font-medium text-sm">{faDigits(y.jYear)}</TableCell>
+                          <TableCell className="text-xs">{faDigits(y.holidayCount)} روز</TableCell>
+                          <TableCell className="text-xs">{faDigits(y.occasionCount)}</TableCell>
+                          <TableCell className="text-xs" dir="ltr">{fmtSyncTime(y.holidaysSync?.finishedAt ?? null)}</TableCell>
+                          <TableCell>
+                            <span className={`px-2 py-0.5 rounded-full text-[11px] ${y.holidaysSync?.status === 'SUCCESS' ? 'bg-emerald-100 text-emerald-800' : y.holidaysSync?.status === 'PARTIAL' ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>
+                              {SYNC_STATUS_FA[y.holidaysSync?.status ?? ''] ?? '—'}
+                            </span>
+                            {y.holidaysSync?.changed && <span className="text-[10px] text-amber-600 block mt-0.5">دادهٔ منبع تغییر کرده</span>}
+                            {y.holidaysSync?.skippedManual ? <span className="text-[10px] text-muted-foreground block mt-0.5">{faDigits(y.holidaysSync.skippedManual)} ردیف دستی محافظت شده</span> : null}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                  {st.years.some((y) => y.holidaysSync?.error) && (
+                    <div className="text-[11px] text-muted-foreground leading-5">
+                      {st.years.filter((y) => y.holidaysSync?.error).map((y) => <div key={y.jYear}>سال {faDigits(y.jYear)}: {y.holidaysSync?.error}</div>)}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* ---- company holidays ---- */}
+      <Card>
+        <CardHeader className="pb-3 flex flex-row items-center justify-between">
+          <CardTitle className="text-base flex items-center gap-2"><Calendar className="h-4 w-4 text-primary" /> تعطیلات اختصاصی شرکت</CardTitle>
+          <Button size="sm" onClick={() => { setChOpen(true); setChEdit(null); setChDate(''); setChTitle('') }} className="gap-1"><Plus className="h-4 w-4" /> تعطیلی جدید</Button>
+        </CardHeader>
+        <CardContent className="p-0">
+          <div className="text-[11px] text-muted-foreground px-6 pt-1">
+            روزهایی که فقط برای سازمان شما تعطیل می‌شوند (تعطیلی داخلی، مناسبتی، اضطراری). تعطیلی رسمی و شرکتی روی یک تاریخ معنا ندارد — روزِ تعطیل رسمی از قبل تعطیل است.
+          </div>
+          <Table>
+            <TableHeader><TableRow><TableHead>تاریخ</TableHead><TableHead>عنوان</TableHead><TableHead>منشأ</TableHead><TableHead /></TableRow></TableHeader>
+            <TableBody>
+              {companyHolidays.map((h) => (
+                <TableRow key={h.id}>
+                  <TableCell className="text-xs" dir="ltr">{jFormatFa(h.date)}</TableCell>
+                  <TableCell className="text-sm">{h.title}</TableCell>
+                  <TableCell><Badge variant="secondary" className="text-[11px]">{h.origin === 'MANUAL' ? 'دستی' : 'منبع'}</Badge></TableCell>
+                  <TableCell className="w-10"><Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => removeHoliday(h.id, 'این تعطیلی شرکتی')}><Trash2 className="h-3.5 w-3.5" /></Button></TableCell>
+                </TableRow>
+              ))}
+              {companyHolidays.length === 0 && <TableRow><TableCell colSpan={4} className="text-center text-muted-foreground py-6">تعطیلی اختصاصی ثبت نشده</TableCell></TableRow>}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      {/* ---- year browser ---- */}
+      <Card>
+        <CardHeader className="pb-3 flex flex-row items-center justify-between">
+          <CardTitle className="text-base flex items-center gap-2"><Info className="h-4 w-4 text-primary" /> تعطیلات رسمی و مناسبت‌های سال</CardTitle>
+          <div className="flex items-center gap-2">
+            <Select value={String(year)} onValueChange={(v) => setYear(Number(v))}>
+              <SelectTrigger className="w-28 h-8"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {(st?.years.map((y) => y.jYear).length ? st!.years.map((y) => y.jYear) : [1404, 1405, 1406]).map((y) => <SelectItem key={y} value={String(y)}>{faDigits(y)}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <Button variant="ghost" size="sm" onClick={() => year && loadYear(year)} disabled={loadingYear}>{loadingYear ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}</Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div>
+            <div className="text-sm font-medium mb-2">تعطیلات رسمی ({faDigits(officialHolidays.length)} روز)</div>
+            <div className="space-y-1">
+              {officialHolidays.map((h) => (
+                <div key={h.id} className="flex items-center gap-2 text-xs p-2 rounded-lg bg-purple-50 dark:bg-purple-950/40 flex-wrap">
+                  <span dir="ltr" className="text-[11px] text-muted-foreground min-w-24">{jFormatFa(h.date)}</span>
+                  <span className="font-medium flex-1">{h.title}</span>
+                  {h.estimate && <Badge variant="outline" className="text-[10px]">تاریخ قمری تخمینی</Badge>}
+                  <Badge variant="secondary" className="text-[10px]">{h.origin === 'MANUAL' ? 'اصلاح دستی' : 'منبع'}</Badge>
+                  <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive" title="حذف (اصلاح دستی: این روز دیگر تعطیل رسمی محسوب نمی‌شود)" onClick={() => removeHoliday(h.id, 'این تعطیل رسمی')}><Trash2 className="h-3 w-3" /></Button>
+                </div>
+              ))}
+              {officialHolidays.length === 0 && <div className="text-xs text-muted-foreground">داده‌ای برای این سال نیست — «دریافت دستی» را بزنید یا سال دیگری انتخاب کنید.</div>}
+            </div>
+          </div>
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <div className="text-sm font-medium">مناسبت‌های غیرتعطیلی ({faDigits(data.occasions.length)})</div>
+              <Button variant="outline" size="sm" onClick={() => { setOcOpen(true); setOcDate(''); setOcTitle('') }} className="gap-1 h-7"><Plus className="h-3.5 w-3.5" /> مناسبت دستی</Button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-1">
+              {data.occasions.map((o) => (
+                <div key={o.id} className="flex items-center gap-2 text-xs p-1.5 rounded-lg bg-muted/40">
+                  <Badge variant="outline" className="text-[10px] shrink-0">{categoryFa(o.category)}</Badge>
+                  <span className="flex-1 truncate" title={o.title}>{o.title}</span>
+                  <Button variant="ghost" size="icon" className="h-5 w-5 shrink-0 text-destructive" onClick={() => removeOccasion(o.id)}><Trash2 className="h-3 w-3" /></Button>
+                </div>
+              ))}
+              {data.occasions.length === 0 && <div className="text-xs text-muted-foreground">مناسبتی برای این سال ثبت نشده است.</div>}
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* ---- company holiday dialog ---- */}
+      <Dialog open={chOpen} onOpenChange={setChOpen}>
+        <DialogContent dir="rtl" className="max-w-sm">
+          <DialogHeader><DialogTitle>تعطیلی اختصاصی شرکت</DialogTitle></DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5"><Label>تاریخ *</Label><JalaliDatePicker value={chDate} onChange={setChDate} /></div>
+            <div className="space-y-1.5"><Label>عنوان *</Label><Input value={chTitle} onChange={(e) => setChTitle(e.target.value)} placeholder="مثلاً: تعطیلی سالگرد شرکت" /></div>
+            <p className="text-[11px] text-muted-foreground">در AuditLog ثبت می‌شود و در به‌روزرسانی‌های تقویم همیشه محافظت می‌شود.</p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setChOpen(false)}>انصراف</Button>
+            <Button onClick={saveCompanyHoliday} disabled={chBusy}>{chBusy && <Loader2 className="h-4 w-4 animate-spin" />} ذخیره</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---- manual occasion dialog ---- */}
+      <Dialog open={ocOpen} onOpenChange={setOcOpen}>
+        <DialogContent dir="rtl" className="max-w-sm">
+          <DialogHeader><DialogTitle>ثبت مناسبت (بدون تأثیر بر محاسبات)</DialogTitle></DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5"><Label>تاریخ *</Label><JalaliDatePicker value={ocDate} onChange={setOcDate} /></div>
+            <div className="space-y-1.5"><Label>عنوان *</Label><Input value={ocTitle} onChange={(e) => setOcTitle(e.target.value)} placeholder="مثلاً: روز مهندسی" /></div>
+            <div className="space-y-1.5">
+              <Label>نوع</Label>
+              <Select value={ocCat} onValueChange={setOcCat}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="NATIONAL">ملی</SelectItem>
+                  <SelectItem value="RELIGIOUS">مذهبی</SelectItem>
+                  <SelectItem value="CULTURAL">فرهنگی</SelectItem>
+                  <SelectItem value="INTERNATIONAL">بین‌المللی</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <p className="text-[11px] text-muted-foreground">مناسبت‌ها صرفاً اطلاع‌رسانی هستند و هیچ تغییری در محاسبات حضور و غیاب ایجاد نمی‌کنند.</p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOcOpen(false)}>انصراف</Button>
+            <Button onClick={saveOccasion} disabled={ocBusy}>{ocBusy && <Loader2 className="h-4 w-4 animate-spin" />} ذخیره</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
   )
 }

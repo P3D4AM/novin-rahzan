@@ -17,6 +17,7 @@ import { useToast } from '@/hooks/use-toast'
 import { RefreshCw, Pencil, Search, Loader2, Trash2, Plus, Calculator, CheckSquare } from 'lucide-react'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Textarea } from '@/components/ui/textarea'
+import { useCalendar, CalendarDayBadge } from './calendar-ui'
 
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
 
@@ -126,6 +127,10 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   const [ovNote, setOvNote] = useState('')
   const [bulkReason, setBulkReason] = useState('')
   const toggleSel = (id: string) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n })
+
+  // v1.9.0 — local calendar decoration for the visible range (offline-safe;
+  // occasions/holidays NEVER alter the computed values shown here)
+  const cal = useCalendar(from, to)
 
   const runDailyBulk = async (op: 'edit' | 'delete' | 'clear') => {
     const ids = [...selected]
@@ -338,7 +343,12 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                 {paged.map((r) => (
                   <TableRow key={r.id}>
                     {isAdmin && <TableCell className="w-8"><Checkbox checked={selected.has(r.id)} onCheckedChange={() => toggleSel(r.id)} aria-label="انتخاب این رکورد" /></TableCell>}
-                    <TableCell className="text-xs" dir="ltr">{gregKeyToJalali(r.date)}</TableCell>
+                    <TableCell className="text-xs" dir="ltr">
+                      <div dir="rtl" className="flex flex-col items-start">
+                        <span>{gregKeyToJalali(r.date)}</span>
+                        <CalendarDayBadge dayKey={r.date.slice(0, 10)} cal={cal} />
+                      </div>
+                    </TableCell>
                     <TableCell className="font-medium text-sm">{full_name(r.person)} <span className="text-[10px] text-muted-foreground">({r.person?.personnelCode})</span></TableCell>
                     <TableCell className="hidden md:table-cell text-muted-foreground text-xs">
                       {r.shift ? (

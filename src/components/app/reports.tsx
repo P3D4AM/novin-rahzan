@@ -13,6 +13,7 @@ import { useToast } from '@/hooks/use-toast'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Download, RefreshCw, Loader2, FileSpreadsheet } from 'lucide-react'
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts'
+import { useCalendar, MonthCalendarStrip } from './calendar-ui'
 
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
 
@@ -41,6 +42,16 @@ export function ReportsView({ user, boot, reloadBoot }: Props) {
       to: new Date(Date.UTC(e.gy, e.gm - 1, e.gd)).toISOString(),
     }
   }
+
+  // v1.9.0 — month day-keys (YYYY-MM-DD) for the local calendar strip
+  const monthDayKeys = () => {
+    const n = jalaaliMonthLength(jy, jm)
+    const s = toGregorian(jy, jm, 1)
+    const start = new Date(Date.UTC(s.gy, s.gm - 1, s.gd))
+    return Array.from({ length: n }, (_, i) => new Date(start.getTime() + i * 86400000).toISOString().slice(0, 10))
+  }
+  const { from: monthFrom, to: monthTo } = monthRangeIso()
+  const cal = useCalendar(monthFrom.slice(0, 10), monthTo.slice(0, 10))
 
   const load = async () => {
     setLoading(true)
@@ -103,6 +114,9 @@ export function ReportsView({ user, boot, reloadBoot }: Props) {
       </div>
 
       <div className="text-center text-lg font-semibold print-area">{monthLabel(jy, jm)}</div>
+
+      {/* v1.9.0 — تعطیلات و مناسبت‌های این ماه از تقویم محلی (بدون اثر بر محاسبات) */}
+      <div className="print-area"><MonthCalendarStrip cal={cal} days={monthDayKeys()} /></div>
 
       <div className="flex flex-wrap gap-2 text-xs no-print">
         <span className="px-2 py-1 rounded-full bg-muted">جمع کارکرد: {minutesToHM(totals.worked)} ساعت</span>
