@@ -14,7 +14,7 @@
 #   S9  build ran WITH build-with-lock and the lock is released   [job: install]
 #   S2  npm install failure  → stage-2 message, non-zero exit      [job: fail-npm]
 #   S3  prisma generate fail → stage-3 message, non-zero exit      [job: fail-generate]
-#   S4  verify-native failure (allowScripts revoked) → stage-4     [job: fail-verify]
+#   S4  verify-native failure (allowScripts revoked) → stage-3/4   [job: fail-verify]
 #   S5  database error (path blocked) → stage-5 message            [job: fail-db]
 #
 # Matrix: the full scenario set runs on the user's configuration
@@ -22,6 +22,10 @@
 # run install + preserve + lock-release in the smoke job, so every supported
 # combination still proves the real batch path end to end. A simulated run is
 # NEVER presented as a real installer execution — every step runs INSTALL.bat.
+#
+# NOTE (powershell): every step ends with an explicit exit — Windows PowerShell
+# exits with the leftover $LASTEXITCODE otherwise, which would mark a PASSED
+# assertion step as failed (found by the first real run).
 name: installer-windows-e2e
 
 on:
@@ -62,14 +66,18 @@ jobs:
           if ((Get-Content install-run.log -Raw) -notmatch 'INSTALLATION COMPLETE') { $fail += 'success banner missing' }
           if ($fail.Count) { Write-Error ($fail -join '; '); exit 1 }
           Write-Host 'S1/S9 OK: standalone build, lock released, db created'
+          exit 0
 
       # ---------- S6/S7: re-install over DATA preserves rows + .env ----------
       - name: S6/S7 — seed a real user row and an .env secret
         shell: powershell
         run: |
+          # the DATABASE_URL INSTALL.bat itself computed and wrote to .env
+          $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
           node scripts/test-db-raw.mjs "INSERT INTO User (id,username,passwordHash,role,fullName,active,createdAt,updatedAt) VALUES ('u-e2e','e2e-user','x','EMPLOYEE','E2E',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
           Add-Content .env "SECRET_KEY=e2e-secret-12345"
           if (-not (Select-String -Path .env -Pattern 'SECRET_KEY=e2e-secret-12345' -Quiet)) { Write-Error 'secret not written'; exit 1 }
+          exit 0
 
       - name: S6/S7 — re-install over DATA (answer n = keep)
         shell: cmd
@@ -78,6 +86,7 @@ jobs:
       - name: S6/S7/S8 assertions — row + secret + DATA state + lock
         shell: powershell
         run: |
+          $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
           $out = node scripts/test-db-raw.mjs "SELECT COUNT(*) AS n FROM User WHERE username='e2e-user'"
           if ($out -notmatch 'n:\s*1') { Write-Error "user row lost: $out"; exit 1 }
           if ((Get-Content .env -Raw) -notmatch 'SECRET_KEY=e2e-secret-12345') { Write-Error '.env secret lost'; exit 1 }
@@ -86,10 +95,12 @@ jobs:
           if (-not $st) { Write-Error 'DB state not detected as DATA'; exit 1 }
           if ((Get-Content install-run.log -Raw) -notmatch 'Database state: DATA') { Write-Error 'installer did not print DATA state'; exit 1 }
           Write-Host 'S6/S7/S8 OK: user row + .env secret preserved, DATA detected, lock released'
+          exit 0
 
   fail-npm:
     name: windows · S2 npm-install failure
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -107,6 +118,7 @@ jobs:
           if ($code -eq 0) { Write-Error 'install must FAIL'; exit 1 }
           if ($log -notmatch [regex]::Escape('npm install failed (stage 2/8)')) { Write-Error 'stage-2 message missing'; exit 1 }
           Write-Host "S2 OK: exit $code with the stage-2 message"
+          exit 0
 
   fail-generate:
     name: windows · S3 prisma-generate failure
@@ -128,6 +140,7 @@ jobs:
           if ($code -eq 0) { Write-Error 'install must FAIL'; exit 1 }
           if ($log -notmatch [regex]::Escape('Prisma Client generation failed (stage 3/8)')) { Write-Error 'stage-3 message missing'; exit 1 }
           Write-Host "S3 OK: exit $code with the stage-3 message"
+          exit 0
 
   fail-verify:
     name: windows · S4 verify-native failure (allowScripts revoked)
@@ -161,6 +174,7 @@ jobs:
           $stage4 = $log -match [regex]::Escape('Native dependency verification failed (stage 4/8)')
           if (-not ($stage3 -or $stage4)) { Write-Error 'neither the stage-3 nor the stage-4 message appeared'; exit 1 }
           Write-Host "S4 OK: exit $code with a clean stage-3/4 failure ($($stage4 ? 'verify' : 'generate'))"
+          exit 0
 
   fail-db:
     name: windows · S5 database failure
@@ -175,7 +189,9 @@ jobs:
       - name: Block the db path and run INSTALL.bat
         shell: powershell
         run: |
-          # a FILE named `db` where the directory must be → db push cannot write
+          # a FILE named `db` where the directory must be → db push cannot write.
+          # (the checkout ships db/.gitkeep — remove the DIRECTORY first)
+          if (Test-Path db) { Remove-Item -Recurse -Force db }
           'blocker' | Out-File -Encoding ascii db
           cmd /c "install-run.bat" | Out-Null
           $code = $LASTEXITCODE
@@ -183,6 +199,7 @@ jobs:
           if ($code -eq 0) { Write-Error 'install must FAIL'; exit 1 }
           if ($log -notmatch [regex]::Escape('Database schema creation failed (stage 5/8)')) { Write-Error 'stage-5 message missing'; exit 1 }
           Write-Host "S5 OK: exit $code with the stage-5 message"
+          exit 0
 
   e2e-smoke:
     name: windows · node ${{ matrix.node }} · npm ${{ matrix.npm }} · install + preserve
@@ -214,6 +231,7 @@ jobs:
       - name: Re-install over data (answer n) + .env + lock assertions
         shell: powershell
         run: |
+          $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
           node scripts/test-db-raw.mjs "INSERT INTO User (id,username,passwordHash,role,fullName,active,createdAt,updatedAt) VALUES ('u-e2e','e2e-user','x','EMPLOYEE','E2E',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
           Add-Content .env "SECRET_KEY=e2e-secret-12345"
           cmd /c "install-run.bat n" | Out-Null
@@ -224,3 +242,4 @@ jobs:
           if (Test-Path '.build-lock.json') { Write-Error 'lock not released'; exit 1 }
           if (-not (Test-Path '.next\standalone\server.js')) { Write-Error 'no standalone build'; exit 1 }
           Write-Host "OK node ${{ matrix.node }} npm ${{ matrix.npm }}: install + re-install + preserve + lock released"
+          exit 0
