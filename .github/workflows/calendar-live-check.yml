@@ -1,0 +1,30 @@
+# v1.9.0 — LIVE calendar-provider check (informational, weekly).
+# ====================================================================
+# Verifies the REAL Persian-Calendar.com endpoints the provider uses —
+# especially /api/events (the occasions endpoint), which could not be
+# end-to-end verified from the development sandbox. Runs on a schedule and
+# on demand ONLY (never on push): CI on every push stays deterministic and
+# independent of a third-party service; this workflow reports what the live
+# API answers TODAY so a changed API shape is noticed within a week.
+name: calendar-live-check
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Mondays 06:00 UTC
+  workflow_dispatch:
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Prisma generate (client for the live-check script)
+        run: npx prisma generate
+
+      - name: Live provider check (real network, no database)
+        run: npx tsx scripts/test-calendar-live.ts
