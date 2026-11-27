@@ -26,6 +26,9 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Install dependencies (the repo's pinned prisma 6 — npx alone would fetch the latest major)
+        run: npm install --no-audit --no-fund --ignore-scripts=false
+
       - name: Prisma generate (client for the live-check script)
         run: npx prisma generate
 
