@@ -29,7 +29,8 @@
     "test:installer-bat": "tsx scripts/test-installer-bat.ts",
     "test:npm-matrix": "bash scripts/test-npm-matrix.sh",
     "test:installer-real": "bash scripts/test-installer-real.sh",
-    "test:calendar": "tsx scripts/test-calendar.ts"
+    "test:calendar": "tsx scripts/test-calendar.ts",
+    "test:build-lock": "tsx scripts/test-build-lock.ts"
   },
   "allowScripts": {
     "prisma": true,

@@ -6,7 +6,7 @@ cd /d "%~dp0"
 REM ---- resolve install folder (parent of this script) ----
 for %%I in ("%~dp0.") do set "ROOT=%%~fI"
 
-REM ---- app version comes from package.json (single source of truth — never hardcode) ----
+REM ---- app version comes from package.json (single source of truth - never hardcode) ----
 set "APPVER="
 for /f "delims=" %%v in ('node -p "require('./package.json').version"') do set "APPVER=%%v"
 if not defined APPVER set "APPVER=?"
@@ -91,7 +91,7 @@ for /f "delims=" %%v in ('npm -v') do echo   [OK] npm %%v
 
 REM ================== 2) packages ==================
 echo.
-echo [2/8] Installing npm packages  (5-10 minutes, one time only) ...
+echo [2/8] Installing npm packages  ^(5-10 minutes, one time only^) ...
 REM --ignore-scripts=false: even if the machine's npm policy disables install
 REM scripts, the native dependencies (SWC, esbuild, sharp, Prisma engines) MUST
 REM be allowed to install properly. The allowScripts field in package.json
@@ -100,7 +100,7 @@ REM scripts (see docs/INSTALLER-NPM-SCRIPTS.md).
 call npm install --no-audit --no-fund --ignore-scripts=false
 if errorlevel 1 (
     echo.
-    echo   [ERROR] npm install failed (stage 2/8).
+    echo   [ERROR] npm install failed ^(stage 2/8^).
     echo           Common causes: no internet connection, antivirus blocking
     echo           node_modules writes, or a locked folder. Fix the cause above
     echo           and run INSTALL.bat again.
@@ -117,10 +117,10 @@ echo [3/8] Generating Prisma client ...
 call npx prisma generate
 if errorlevel 1 (
     echo.
-    echo   [ERROR] Prisma Client generation failed (stage 3/8).
+    echo   [ERROR] Prisma Client generation failed ^(stage 3/8^).
     echo           The npx prisma generate output above contains the exact
-    echo           cause (schema error, engine download failure, or disk
-    echo           permission). Fix THAT cause and run INSTALL.bat again.
+    echo           cause ^(schema error, engine download failure, or disk
+    echo           permission^). Fix THAT cause and run INSTALL.bat again.
     goto :fail
 )
 
@@ -134,7 +134,7 @@ echo [4/8] Verifying native dependencies and Prisma ...
 node scripts\verify-native.js
 if errorlevel 1 (
     echo.
-    echo   [ERROR] Native dependency verification failed (stage 4/8).
+    echo   [ERROR] Native dependency verification failed ^(stage 4/8^).
     echo           The [X] lines above state the EXACT missing item and its
     echo           expected location. Fix that specific item and run
     echo           INSTALL.bat again - do NOT guess a generic npm policy fix.
@@ -148,7 +148,7 @@ if not exist "%ROOT%\db" mkdir "%ROOT%\db"
 call npx prisma db push --skip-generate
 if errorlevel 1 (
     echo.
-    echo   [ERROR] Database schema creation failed (stage 5/8).
+    echo   [ERROR] Database schema creation failed ^(stage 5/8^).
     echo           The prisma db push output above contains the exact cause
     echo           ^(schema engine missing, locked .db file, bad DATABASE_URL^).
     goto :fail
@@ -156,11 +156,11 @@ if errorlevel 1 (
 
 REM ================== 6) .env (PRESERVE existing variables) ==================
 echo.
-echo [6/8] Writing .env (existing variables and secrets are preserved) ...
+echo [6/8] Writing .env ^(existing variables and secrets are preserved^) ...
 node scripts\env-ensure.js "DATABASE_URL=!DBURL!"
 if errorlevel 1 (
     echo.
-    echo   [ERROR] Writing .env failed (stage 6/8).
+    echo   [ERROR] Writing .env failed ^(stage 6/8^).
     echo           Check disk permissions for the install folder.
     goto :fail
 )
@@ -171,6 +171,10 @@ REM   * database content is detected from REAL row counts - NEVER from the
 REM     file size (a small file is NOT an empty database)
 REM   * an existing database is KEPT by default
 REM   * reset/demo-seed requires explicit confirmation and takes a backup first
+REM v1.9.0: the DB_STATE value is matched EXPLICITLY. The known FRESH states
+REM are EMPTY / NO_SCHEMA / NO_FILE (no user data can exist); DATA keeps the
+REM user's rows. ANY OTHER VALUE IS AN ERROR - an unknown state is NEVER
+REM treated as an empty database (that could seed over existing data).
 echo.
 echo [7/8] Initializing database ...
 set "DB_STATE="
@@ -195,31 +199,49 @@ if "!DB_STATE!"=="DATA" (
         echo   Keeping the existing data untouched.
         set "DBMODE=KEEP"
     )
+) else if "!DB_STATE!"=="EMPTY" (
+    goto :freshdb
+) else if "!DB_STATE!"=="NO_SCHEMA" (
+    echo   ^(database schema not created yet - treated as a fresh database^)
+    goto :freshdb
+) else if "!DB_STATE!"=="NO_FILE" (
+    echo   ^(no database file yet - treated as a fresh database^)
+    goto :freshdb
 ) else (
     echo.
-    echo   Choose the initial database content:
-    echo     [1] Empty database  ^(recommended - schema ready, no sample data^)
-    echo     [2] Demo data       ^(sample organization for trying the software^)
-    set "DBMODE="
-    set /p "DBMODE=   Enter 1 or 2 [default 1]: "
-    if "!DBMODE!"=="2" (
-        call npx tsx scripts\db-admin.ts seed --yes
-        if errorlevel 1 goto :fail
-        set "DBMODE=DEMO"
-    ) else (
-        call npx tsx scripts\db-admin.ts ensure-admin
-        if errorlevel 1 goto :fail
-        set "DBMODE=EMPTY"
-    )
+    echo   [ERROR] Unknown database state: !DB_STATE!
+    echo           The installer only proceeds on a state it understands
+    echo           ^(DATA / EMPTY / NO_SCHEMA / NO_FILE^). Nothing was changed.
+    goto :fail
 )
+goto :afterdb
+
+:freshdb
+echo.
+echo   Choose the initial database content:
+echo     [1] Empty database  ^(recommended - schema ready, no sample data^)
+echo     [2] Demo data       ^(sample organization for trying the software^)
+set "DBMODE="
+set /p "DBMODE=   Enter 1 or 2 [default 1]: "
+if "!DBMODE!"=="2" (
+    call npx tsx scripts\db-admin.ts seed --yes
+    if errorlevel 1 goto :fail
+    set "DBMODE=DEMO"
+) else (
+    call npx tsx scripts\db-admin.ts ensure-admin
+    if errorlevel 1 goto :fail
+    set "DBMODE=EMPTY"
+)
+
+:afterdb
 
 REM ================== 8) build (serialized, lock-guarded) ==================
 echo.
-echo [8/8] Building production bundle  (a few minutes) ...
+echo [8/8] Building production bundle  ^(a few minutes^) ...
 node scripts\build-with-lock.js
 if errorlevel 1 (
     echo.
-    echo   [ERROR] Production build failed (stage 8/8).
+    echo   [ERROR] Production build failed ^(stage 8/8^).
     echo           The build output above contains the exact error.
     goto :fail
 )
@@ -245,16 +267,16 @@ echo   To stop the app: close the server window or run STOP.bat
 echo   On first run Windows Firewall may ask for permission -
 echo   click "Allow access" if you want LAN access from other PCs.
 echo.
-echo   Novin Pardaz devices (NP756+, NP746, NP770 ...):
+echo   Novin Pardaz devices ^(NP756+, NP746, NP770 ...^):
 echo     - register the device here with its SERIAL NUMBER
 echo     - on the device: Communication menu -> Server address = THIS PC's IP
-echo       Server port = 5005   (allow port 5005 in Windows Firewall)
+echo       Server port = 5005   ^(allow port 5005 in Windows Firewall^)
 echo     - attendance logs then stream in automatically, real-time.
 echo.
-echo   NP756+ via the official FK623 SDK (recommended, read-only):
-echo     - the 7 vendor SDK DLLs (FK623Attend.dll + companions) are
+echo   NP756+ via the official FK623 SDK ^(recommended, read-only^):
+echo     - the 7 vendor SDK DLLs ^(FK623Attend.dll + companions^) are
 echo       PRE-INSTALLED in  tools\fkattend-bridge\bin  - nothing to copy.
-echo     - just add the device (IP + port 4238 + network password).
+echo     - just add the device ^(IP + port 4238 + network password^).
 echo       The connection service starts and manages itself - no scripts,
 echo       no windows, no tokens. See README.md for details.
 echo.

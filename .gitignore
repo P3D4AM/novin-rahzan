@@ -89,3 +89,6 @@ FIRST-LOGIN.txt
 # Phase 3 (v1.8.0-dev) — local git credential file used by the sandbox's
 # credential helper (NEVER a token in the repo; path-only reference)
 /.secrets/
+
+# v1.9.0: CI installer helper output
+/install-run.log

@@ -1,0 +1,5 @@
+# Windows batch files MUST carry CRLF line endings: cmd.exe's parser (and
+# especially `goto :label` scanning) is only guaranteed on CRLF — LF-only
+# batch files are a known source of subtle, environment-dependent failures.
+*.bat text eol=crlf
+*.cmd text eol=crlf

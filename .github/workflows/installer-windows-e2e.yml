@@ -1,0 +1,226 @@
+# v1.9.0 — REAL Windows installer execution (INSTALL.bat, end to end).
+# =====================================================================
+# The structural suites (test-installer-bat / test-build-lock) pin the batch
+# and the lock wrapper's semantics on every platform, and installer-matrix.yml
+# runs the install STAGES on a matrix — but none of them RUNS INSTALL.bat
+# itself. This workflow does exactly that, on GitHub's REAL windows-latest
+# runners, covering the 9 scenarios the v1.9.0 task list requires. Jobs are
+# PARALLEL and each starts from a pristine checkout:
+#
+#   S1  fresh successful install (empty database, unattended)     [job: install]
+#   S6  re-install over DATA (answer n) keeps the user's rows      [job: install]
+#   S7  .env secrets survive the re-install                       [job: install]
+#   S8  DB-state detection: DATA vs EMPTY via the real CLI         [job: install]
+#   S9  build ran WITH build-with-lock and the lock is released   [job: install]
+#   S2  npm install failure  → stage-2 message, non-zero exit      [job: fail-npm]
+#   S3  prisma generate fail → stage-3 message, non-zero exit      [job: fail-generate]
+#   S4  verify-native failure (allowScripts revoked) → stage-4     [job: fail-verify]
+#   S5  database error (path blocked) → stage-5 message            [job: fail-db]
+#
+# Matrix: the full scenario set runs on the user's configuration
+# (node 24 + npm 11); the other supported combos (node 20/24 × npm 10/11)
+# run install + preserve + lock-release in the smoke job, so every supported
+# combination still proves the real batch path end to end. A simulated run is
+# NEVER presented as a real installer execution — every step runs INSTALL.bat.
+name: installer-windows-e2e
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+jobs:
+  install:
+    name: windows · node 24 · npm 11 · install + preserve + lock
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Pin npm 11
+        shell: bash
+        run: |
+          npm install -g npm@11
+          echo "node: $(node -v) | npm: $(npm -v)"
+
+      # ---------- S1: fresh successful install (unattended) ----------
+      - name: S1 — fresh install (INSTALL.bat itself, no input)
+        shell: cmd
+        run: install-run.bat
+
+      - name: S1/S9 assertions — build present, lock RELEASED, database created
+        shell: powershell
+        run: |
+          $fail = @()
+          if (-not (Test-Path '.next\standalone\server.js')) { $fail += 'standalone server.js missing' }
+          if (Test-Path '.build-lock.json') { $fail += 'build lock NOT released' }
+          if (Test-Path '.build-lock.stale-*.json') { $fail += 'stale lock left behind' }
+          if (-not (Test-Path 'db\custom.db')) { $fail += 'database file missing' }
+          if ((Get-Content install-run.log -Raw) -notmatch 'INSTALLATION COMPLETE') { $fail += 'success banner missing' }
+          if ($fail.Count) { Write-Error ($fail -join '; '); exit 1 }
+          Write-Host 'S1/S9 OK: standalone build, lock released, db created'
+
+      # ---------- S6/S7: re-install over DATA preserves rows + .env ----------
+      - name: S6/S7 — seed a real user row and an .env secret
+        shell: powershell
+        run: |
+          node scripts/test-db-raw.mjs "INSERT INTO User (id,username,passwordHash,role,fullName,active,createdAt,updatedAt) VALUES ('u-e2e','e2e-user','x','EMPLOYEE','E2E',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+          Add-Content .env "SECRET_KEY=e2e-secret-12345"
+          if (-not (Select-String -Path .env -Pattern 'SECRET_KEY=e2e-secret-12345' -Quiet)) { Write-Error 'secret not written'; exit 1 }
+
+      - name: S6/S7 — re-install over DATA (answer n = keep)
+        shell: cmd
+        run: install-run.bat n
+
+      - name: S6/S7/S8 assertions — row + secret + DATA state + lock
+        shell: powershell
+        run: |
+          $out = node scripts/test-db-raw.mjs "SELECT COUNT(*) AS n FROM User WHERE username='e2e-user'"
+          if ($out -notmatch 'n:\s*1') { Write-Error "user row lost: $out"; exit 1 }
+          if ((Get-Content .env -Raw) -notmatch 'SECRET_KEY=e2e-secret-12345') { Write-Error '.env secret lost'; exit 1 }
+          if (Test-Path '.build-lock.json') { Write-Error 'lock not released after re-install'; exit 1 }
+          $st = npx tsx scripts/db-admin.ts status | Select-String 'DB_STATE=DATA'
+          if (-not $st) { Write-Error 'DB state not detected as DATA'; exit 1 }
+          if ((Get-Content install-run.log -Raw) -notmatch 'Database state: DATA') { Write-Error 'installer did not print DATA state'; exit 1 }
+          Write-Host 'S6/S7/S8 OK: user row + .env secret preserved, DATA detected, lock released'
+
+  fail-npm:
+    name: windows · S2 npm-install failure
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Pin npm 11
+        shell: bash
+        run: npm install -g npm@11
+      - name: Sabotage the registry and run INSTALL.bat
+        shell: powershell
+        run: |
+          'registry=http://127.0.0.1:9/' | Out-File -Encoding ascii .npmrc
+          cmd /c "install-run.bat" | Out-Null
+          $code = $LASTEXITCODE
+          $log = Get-Content install-run.log -Raw
+          if ($code -eq 0) { Write-Error 'install must FAIL'; exit 1 }
+          if ($log -notmatch [regex]::Escape('npm install failed (stage 2/8)')) { Write-Error 'stage-2 message missing'; exit 1 }
+          Write-Host "S2 OK: exit $code with the stage-2 message"
+
+  fail-generate:
+    name: windows · S3 prisma-generate failure
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Pin npm 11
+        shell: bash
+        run: npm install -g npm@11
+      - name: Break the schema and run INSTALL.bat
+        shell: powershell
+        run: |
+          Add-Content prisma\schema.prisma 'THIS IS NOT VALID PRISMA {{{'
+          cmd /c "install-run.bat" | Out-Null
+          $code = $LASTEXITCODE
+          $log = Get-Content install-run.log -Raw
+          if ($code -eq 0) { Write-Error 'install must FAIL'; exit 1 }
+          if ($log -notmatch [regex]::Escape('Prisma Client generation failed (stage 3/8)')) { Write-Error 'stage-3 message missing'; exit 1 }
+          Write-Host "S3 OK: exit $code with the stage-3 message"
+
+  fail-verify:
+    name: windows · S4 verify-native failure (allowScripts revoked)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Pin npm 11
+        shell: bash
+        run: npm install -g npm@11
+      - name: Revoke the Prisma engine scripts and run INSTALL.bat
+        shell: powershell
+        run: |
+          # npm 11 SKIPS install scripts of packages not approved in allowScripts.
+          # Revoking the Prisma engine packages leaves the engine binaries
+          # un-downloaded — the v1.8.0 failure class. Depending on where Prisma's
+          # own on-demand downloader kicks in, the pipeline stops at stage 3
+          # (generate) or stage 4 (verify) — both are honest, clean failures that
+          # name the exact stage and the engine; the assertion accepts either.
+          $pkg = Get-Content package.json -Raw
+          $pkg = $pkg -replace '"@prisma/engines": true', '"@prisma/engines": false'
+          $pkg = $pkg -replace '"prisma": true', '"prisma": false'
+          $pkg = $pkg -replace '"@prisma/client": true', '"@prisma/client": false'
+          $pkg | Set-Content -Encoding utf8 package.json
+          cmd /c "install-run.bat" | Out-Null
+          $code = $LASTEXITCODE
+          $log = Get-Content install-run.log -Raw
+          if ($code -eq 0) { Write-Error 'install must FAIL with revoked engine scripts'; exit 1 }
+          $stage3 = $log -match [regex]::Escape('Prisma Client generation failed (stage 3/8)')
+          $stage4 = $log -match [regex]::Escape('Native dependency verification failed (stage 4/8)')
+          if (-not ($stage3 -or $stage4)) { Write-Error 'neither the stage-3 nor the stage-4 message appeared'; exit 1 }
+          Write-Host "S4 OK: exit $code with a clean stage-3/4 failure ($($stage4 ? 'verify' : 'generate'))"
+
+  fail-db:
+    name: windows · S5 database failure
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24' }
+      - name: Pin npm 11
+        shell: bash
+        run: npm install -g npm@11
+      - name: Block the db path and run INSTALL.bat
+        shell: powershell
+        run: |
+          # a FILE named `db` where the directory must be → db push cannot write
+          'blocker' | Out-File -Encoding ascii db
+          cmd /c "install-run.bat" | Out-Null
+          $code = $LASTEXITCODE
+          $log = Get-Content install-run.log -Raw
+          if ($code -eq 0) { Write-Error 'install must FAIL'; exit 1 }
+          if ($log -notmatch [regex]::Escape('Database schema creation failed (stage 5/8)')) { Write-Error 'stage-5 message missing'; exit 1 }
+          Write-Host "S5 OK: exit $code with the stage-5 message"
+
+  e2e-smoke:
+    name: windows · node ${{ matrix.node }} · npm ${{ matrix.npm }} · install + preserve
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { node: '20', npm: '10' }
+          - { node: '20', npm: '11' }
+          - { node: '24', npm: '10' }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Pin npm ${{ matrix.npm }}
+        shell: bash
+        run: |
+          npm install -g npm@${{ matrix.npm }}
+          echo "node: $(node -v) | npm: $(npm -v)"
+
+      - name: Fresh install (INSTALL.bat itself)
+        shell: cmd
+        run: install-run.bat
+
+      - name: Re-install over data (answer n) + .env + lock assertions
+        shell: powershell
+        run: |
+          node scripts/test-db-raw.mjs "INSERT INTO User (id,username,passwordHash,role,fullName,active,createdAt,updatedAt) VALUES ('u-e2e','e2e-user','x','EMPLOYEE','E2E',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+          Add-Content .env "SECRET_KEY=e2e-secret-12345"
+          cmd /c "install-run.bat n" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Write-Error "re-install failed: $LASTEXITCODE"; exit 1 }
+          $out = node scripts/test-db-raw.mjs "SELECT COUNT(*) AS n FROM User WHERE username='e2e-user'"
+          if ($out -notmatch 'n:\s*1') { Write-Error "user row lost: $out"; exit 1 }
+          if ((Get-Content .env -Raw) -notmatch 'SECRET_KEY=e2e-secret-12345') { Write-Error '.env secret lost'; exit 1 }
+          if (Test-Path '.build-lock.json') { Write-Error 'lock not released'; exit 1 }
+          if (-not (Test-Path '.next\standalone\server.js')) { Write-Error 'no standalone build'; exit 1 }
+          Write-Host "OK node ${{ matrix.node }} npm ${{ matrix.npm }}: install + re-install + preserve + lock released"
