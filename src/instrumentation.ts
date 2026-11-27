@@ -16,6 +16,7 @@
  * Set EBIO_DISABLED=1 to turn the gateway off, or EBIO_PORT=<n> to change the
  * listening port. Set AUTO_SYNC_DISABLED=1 to turn the scheduler off.
  * FKBRIDGE_DISABLED=1 keeps the bridge supervisor off (tests/CI).
+ * CALENDAR_SYNC_DISABLED=1 turns the calendar background jobs off (tests/CI).
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME !== 'nodejs') return
@@ -55,5 +56,16 @@ export async function register() {
     }
   } catch (err) {
     console.error('[bridge] supervisor wiring failed:', err)
+  }
+
+  // v1.9.0 — Persian calendar background jobs: a best-effort bootstrap sync
+  // when the current Jalali year has no provider data yet (a fresh install
+  // gets its calendar automatically), plus a weekly refresh of current+next
+  // year. Manual rows are always protected; failures never break the app.
+  try {
+    const { startCalendarScheduler } = await import('./lib/calendar/scheduler')
+    startCalendarScheduler()
+  } catch (err) {
+    console.error('[calendar] scheduler wiring failed:', (err as Error)?.message)
   }
 }

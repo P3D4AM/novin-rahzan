@@ -161,6 +161,7 @@ async function main() {
       sh('node', ['scripts/migrate-v1.7.0-phase2-s3r2.mjs', 'up'], { DATABASE_URL: MIG_URL })
       sh('node', ['scripts/migrate-v1.8.0-phase3.mjs', 'up'], { DATABASE_URL: MIG_URL })
       sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MIG_URL })
+      sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MIG_URL })
       const up2 = sh('node', ['scripts/migrate-v1.7.0-phase2-s3.mjs'], { DATABASE_URL: MIG_URL })
       check('migration up is idempotent (second run exits 0, no changes)', up2.status === 0, (up2.stderr || '').slice(-300))
 
@@ -609,6 +610,7 @@ async function main() {
       // phase3/phase4 columns on every DailyAttendance query)
       sh('node', ['scripts/migrate-v1.8.0-phase3.mjs', 'up'], { DATABASE_URL: MIG2_URL })
       sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MIG2_URL })
+      sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MIG2_URL })
 
       const dbL = new PrismaClient({ datasources: { db: { url: MIG2_URL } } })
       try {

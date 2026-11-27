@@ -28,7 +28,8 @@
     "test:verify-native": "tsx scripts/test-verify-native.ts",
     "test:installer-bat": "tsx scripts/test-installer-bat.ts",
     "test:npm-matrix": "bash scripts/test-npm-matrix.sh",
-    "test:installer-real": "bash scripts/test-installer-real.sh"
+    "test:installer-real": "bash scripts/test-installer-real.sh",
+    "test:calendar": "tsx scripts/test-calendar.ts"
   },
   "allowScripts": {
     "prisma": true,

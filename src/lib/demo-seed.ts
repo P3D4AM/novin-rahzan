@@ -113,7 +113,7 @@ export async function seedDemoData(tx: DbAdminClient): Promise<SeedResult> {
   for (const d of [3, 12, 22]) {
     if (d <= monthLen && d >= 1) {
       const g = toGregorianObject(jy, jm, d)
-      await tx.holiday.create({ data: { date: new Date(Date.UTC(g.gy, g.gm - 1, g.gd)), title: 'تعطیل رسمی نمونه', type: 'OFFICIAL' } })
+      await tx.holiday.create({ data: { date: new Date(Date.UTC(g.gy, g.gm - 1, g.gd)), title: 'تعطیل رسمی نمونه', type: 'OFFICIAL', origin: 'MANUAL', jYear: jy } })
     }
   }
 

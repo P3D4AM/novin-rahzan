@@ -279,6 +279,8 @@ async function main() {
   const upP4 = sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   check('v1.8.0 phase4 migration up (tombstone + manualOverride columns)', upP4.status === 0 && /deletedAt = present/.test(upP4.stdout) && /manualOverride = present/.test(upP4.stdout))
   const upP4b = sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  // v1.9.0: calendar tables/columns join the upgrade chain (db push parity)
+  const up190 = sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   check('v1.8.0 phase4 migration idempotent', upP4b.status === 0 && /already present/.test(upP4b.stdout))
   const parity = sh('npx', ['prisma', 'db', 'push', '--skip-generate'], { DATABASE_URL: MAIN_DB })
   const parityOut = (parity.stdout || '') + (parity.stderr || '')
