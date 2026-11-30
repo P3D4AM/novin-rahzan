@@ -10,6 +10,22 @@
  *   * MANUAL DATA IS SACRED — a Holiday row with origin=MANUAL (admin-entered,
  *     or a provider row the admin edited) is NEVER overwritten or deleted by
  *     a sync; the sync counts it as `skippedManual` and says so in its log.
+ *
+ *   * PARTIAL-SYNC SAFETY (v1.9.1 — the v1.9.0 audit fix) — occasions are
+ *     fetched PER MONTH (12 independent requests). A month whose fetch fails
+ *     is COMPLETELY UNTOUCHED: its rows are neither upserted nor deleted,
+ *     because they are simply absent from the payload. Deletion of provider
+ *     rows is allowed ONLY inside months that were fetched AND validated in
+ *     THIS run (okMonths). A fully successful year keeps the complete
+ *     replace semantics (stale provider rows are removed); 12/12 failures
+ *     write NOTHING and keep the last valid local data; the result and the
+ *     sync log carry WHICH months failed (failedMonthNumbers).
+ *   * EMPTY-PAYLOAD GUARD (v1.9.1) — a holidays answer that echoes the right
+ *     year but contains ZERO events, while this source already has provider
+ *     rows for that year, is treated as a SOURCE ERROR (never as "the source
+ *     deleted everything"): nothing is written or deleted, the sync fails
+ *     loudly. The Iranian calendar has official holidays every year — an
+ *     empty year is a malformed answer, not data.
  *   * OFFLINE RESILIENCE — a failed fetch writes a FAILED CalendarSyncLog row
  *     and leaves every existing row in place; the app keeps working.
  *   * CHANGE DETECTION — each successful year fetch is hashed (contentHash)
@@ -62,6 +78,15 @@ export function jalaliYearRange(jy: number): { start: Date; end: Date } {
   const end = tryJalaliToMarker(jy + 1, 1, 1)
   if (!start || !end) throw new Error(`سال تقویمی نامعتبر: ${jy}`)
   return { start, end: addDaysMarker(end, -1) }
+}
+
+/** [start..end] day markers of one Jalali month (m = 1..12). */
+export function jalaliMonthRange(jy: number, m: number): { start: Date; end: Date } {
+  if (!Number.isInteger(m) || m < 1 || m > 12) throw new Error(`ماه تقویمی نامعتبر: ${jy}/${m}`)
+  const start = tryJalaliToMarker(jy, m, 1)
+  const next = m === 12 ? tryJalaliToMarker(jy + 1, 1, 1) : tryJalaliToMarker(jy, m + 1, 1)
+  if (!start || !next) throw new Error(`ماه تقویمی نامعتبر: ${jy}/${m}`)
+  return { start, end: addDaysMarker(next, -1) }
 }
 
 // ---------------------------------------------------------------------------
@@ -185,15 +210,27 @@ interface OccasionDiff {
   unchanged: number
 }
 
+/**
+ * Merge non-holiday occasions. `okMonths` lists the Jalali months that were
+ * fetched AND validated in THIS run — a provider row may be DELETED only
+ * inside those months (a failed month's rows are absent from the payload and
+ * must stay exactly as they are). With all 12 months ok, the full replace
+ * semantics of a complete year sync are preserved.
+ */
 async function upsertOccasions(
   providerId: string,
   jYear: number,
   events: ProviderEvent[],
   yearStart: Date,
   yearEnd: Date,
+  okMonths: number[],
 ): Promise<OccasionDiff> {
   const now = new Date()
   const diff: OccasionDiff = { added: 0, updated: 0, removed: 0, unchanged: 0 }
+
+  // pre-computed [start..end] ranges of the successfully fetched months
+  const okRanges = okMonths.map((m) => jalaliMonthRange(jYear, m))
+  const inOkMonth = (d: Date) => okRanges.some((r) => d >= r.start && d <= r.end)
 
   const existing = await db.calendarOccasion.findMany({
     where: { date: { gte: yearStart, lte: yearEnd }, origin: 'PROVIDER', source: providerId },
@@ -238,6 +275,11 @@ async function upsertOccasions(
     }
     for (const row of existing) {
       if (payloadKeys.has(`${markerKey(row.date)}|${row.sourceKey}`)) continue
+      // PARTIAL-SYNC SAFETY: only rows INSIDE a successfully fetched month of
+      // this run may be removed ("the source no longer has it"). A row in a
+      // month that failed to fetch is NOT evidence of deletion — it is just
+      // missing from the payload and must survive untouched.
+      if (!inOkMonth(row.date)) continue
       await tx.calendarOccasion.delete({ where: { id: row.id } })
       diff.removed++
     }
@@ -259,8 +301,10 @@ function hashEvents(events: ProviderEvent[]): string {
 }
 
 async function previousSuccessHash(source: string, kind: string, jYear: number): Promise<string | null> {
+  // PARTIAL rows carry no contentHash (their payload is a subset of the
+  // year) — change detection only compares COMPLETE year payloads.
   const prev = await db.calendarSyncLog.findFirst({
-    where: { source, kind, jYear, status: { in: ['SUCCESS', 'PARTIAL'] }, contentHash: { not: null } },
+    where: { source, kind, jYear, status: 'SUCCESS', contentHash: { not: null } },
     orderBy: { startedAt: 'desc' },
     select: { contentHash: true },
   })
@@ -292,6 +336,8 @@ export interface YearSyncResult {
     unchanged: number
     changed: boolean
     failedMonths: number
+    /** WHICH Jalali months failed (1..12) — the detail behind failedMonths. */
+    failedMonthNumbers: number[]
     error?: string
     anomalies: string[]
   }
@@ -324,7 +370,7 @@ async function syncOneYear(
   const result: YearSyncResult = {
     jYear,
     holidays: { status: 'FAILED', added: 0, updated: 0, removed: 0, unchanged: 0, skippedManual: 0, changed: false, anomalies: [] },
-    occasions: { status: 'UNAVAILABLE', added: 0, updated: 0, removed: 0, unchanged: 0, changed: false, failedMonths: 0, anomalies: [] },
+    occasions: { status: 'UNAVAILABLE', added: 0, updated: 0, removed: 0, unchanged: 0, changed: false, failedMonths: 0, failedMonthNumbers: [], anomalies: [] },
   }
 
   // ---- holidays ----
@@ -333,6 +379,20 @@ async function syncOneYear(
   })
   try {
     const payload = await provider.fetchYear(jYear)
+    // EMPTY-PAYLOAD GUARD: a valid-year answer with ZERO holiday events, while
+    // this source already stored provider rows for the year, is a SOURCE
+    // ERROR — never a "the source removed everything" signal. Nothing is
+    // written; the sync fails loudly and the existing data survives.
+    if (!payload.events.length) {
+      const existingFromSource = await db.holiday.count({
+        where: { jYear, origin: 'PROVIDER', source: providerId },
+      })
+      if (existingFromSource > 0) {
+        throw new Error(
+          `منبع برای سال ${jYear} که قبلاً ${existingFromSource} ردیف تعطیلی داده بود، این‌بار پاسخ خالی داد — احتمالاً خطای منبع؛ هیچ داده‌ای تغییر نکرد`,
+        )
+      }
+    }
     const hash = hashEvents(payload.events)
     const prevHash = await previousSuccessHash(providerId, 'HOLIDAYS', jYear)
     const diff = await upsertHolidays(providerId, jYear, payload.events, start, end)
@@ -385,7 +445,8 @@ async function syncOneYear(
   })
   const allEvents: ProviderEvent[] = []
   const anomalies: string[] = []
-  let failedMonths = 0
+  const okMonths: number[] = []
+  const failedMonthNumbers: number[] = []
   let lastError = ''
   let occasionsUnavailable = false // the provider answered "no occasion data"
   for (let m = 1; m <= 12; m++) {
@@ -395,10 +456,11 @@ async function syncOneYear(
         occasionsUnavailable = true
         break
       }
+      okMonths.push(m)
       allEvents.push(...payload.events)
       anomalies.push(...payload.anomalies)
     } catch (err) {
-      failedMonths++
+      failedMonthNumbers.push(m)
       lastError = err instanceof Error ? err.message : String(err)
     }
   }
@@ -412,7 +474,7 @@ async function syncOneYear(
     return result
   }
 
-  if (failedMonths === 12) {
+  if (failedMonthNumbers.length === 12) {
     result.occasions.status = 'FAILED'
     result.occasions.error = lastError
     await db.calendarSyncLog.update({
@@ -422,17 +484,26 @@ async function syncOneYear(
     return result
   }
 
-  const hash = hashEvents(allEvents)
+  const failedMonths = failedMonthNumbers.length
+  const failedDetail =
+    failedMonths > 0 ? `ماه‌های ناموفق: ${failedMonthNumbers.join('، ')} — آخرین خطا: ${lastError}` : ''
+  // change detection compares COMPLETE year payloads only — a PARTIAL payload
+  // is a subset and is never hashed (the previous complete hash stays the
+  // reference; `changed` stays false until a complete sync proves a diff).
+  const hash = failedMonths > 0 ? null : hashEvents(allEvents)
   const prevHash = await previousSuccessHash(providerId, 'OCCASIONS', jYear)
-  const diff = await upsertOccasions(providerId, jYear, allEvents, start, end)
-  const changed = prevHash !== null && prevHash !== hash
+  // deletion is allowed ONLY inside the months this run actually fetched and
+  // validated (okMonths) — failed months keep their existing rows untouched
+  const diff = await upsertOccasions(providerId, jYear, allEvents, start, end, okMonths)
+  const changed = hash !== null && prevHash !== null && prevHash !== hash
   const status = failedMonths > 0 ? 'PARTIAL' : 'SUCCESS'
   result.occasions = {
     status,
     ...diff,
     changed,
     failedMonths,
-    ...(failedMonths > 0 ? { error: `${failedMonths} ماه ناموفق — آخرین خطا: ${lastError}` } : {}),
+    failedMonthNumbers,
+    ...(failedMonths > 0 ? { error: failedDetail } : {}),
     anomalies,
   }
   await db.calendarSyncLog.update({
@@ -440,13 +511,13 @@ async function syncOneYear(
     data: {
       finishedAt: new Date(),
       status,
-      contentHash: hash,
+      ...(hash !== null ? { contentHash: hash } : {}),
       changed,
       added: diff.added,
       updated: diff.updated,
       removed: diff.removed,
       errorCount: failedMonths,
-      ...(failedMonths > 0 ? { error: `${failedMonths} ماه ناموفق — آخرین خطا: ${lastError}` } : {}),
+      ...(failedMonths > 0 ? { error: failedDetail } : {}),
     },
   })
 

@@ -35,6 +35,21 @@
  *       holiday recalcs exactly that date to HOLIDAY.
  *   [I] calendarRange merged view: holidays + occasions + isFriday.
  *
+ * v1.9.1 (the v1.9.0 audit fix) — PARTIAL-SYNC SAFETY:
+ *   [J] a month whose fetch fails is COMPLETELY untouched: rows in failed
+ *       months neither upserted nor deleted; status PARTIAL with the exact
+ *       failedMonthNumbers; successful months still update; the log row is
+ *       PARTIAL with no contentHash; MANUAL rows stay sacred.
+ *   [K] recovery: a later FULL sync restores complete-replace semantics
+ *       (stale rows in previously-failed months ARE cleaned then) and stays
+ *       idempotent — no duplicates ever.
+ *   [L] 12/12 month failures → FAILED status, last valid local data kept.
+ *   [M] EMPTY-PAYLOAD GUARD: a holidays answer with zero events for a year
+ *       that already has provider rows is a SOURCE ERROR (FAILED, nothing
+ *       deleted); a genuinely new year with zero events syncs as SUCCESS.
+ *   [N] out-of-month events inside a month's answer are rejected as
+ *       anomalies (they would break the partial-sync guarantee).
+ *
  * Run: npx tsx scripts/test-calendar.ts
  */
 import { execFileSync } from 'child_process'
@@ -162,6 +177,26 @@ function fullHandlers(holidayDays: Day[] = HOLIDAYS_1405): Array<{ match: RegExp
   return handlers
 }
 
+/** handlers with per-month overrides: failed months (HTTP 500) and/or custom payloads */
+// (module scope — pure fixture builders, no db access)
+function partialHandlers(opts: {
+  failMonths?: number[]
+  monthPayload?: Record<number, Array<{ d: number; slug: string; title: string; cat: string }>>
+} = {}): Array<{ match: RegExp; body: () => unknown; status?: number }> {
+  const handlers: Array<{ match: RegExp; body: () => unknown; status?: number }> = [
+    { match: /\/api\/holidays\?year=1405$/, body: () => holidaysPayload(1405, HOLIDAYS_1405) },
+  ]
+  for (let m = 1; m <= 12; m++) {
+    if (opts.failMonths?.includes(m)) {
+      handlers.push({ match: new RegExp(`\\/api\\/events\\?year=1405&month_sh=${m}$`), body: () => ({}), status: 500 })
+    } else {
+      const days = opts.monthPayload?.[m] ?? (OCCASIONS_1405[m] ?? [])
+      handlers.push({ match: new RegExp(`\\/api\\/events\\?year=1405&month_sh=${m}$`), body: () => eventsPayload(1405, m, days) })
+    }
+  }
+  return handlers
+}
+
 // ---------------------------------------------------------------------------
 async function main() {
   const MK = (y: number, m: number, d: number) => new Date(Date.UTC(y, m - 1, d))
@@ -223,6 +258,16 @@ async function main() {
   const { persianCalendarProvider, ProviderUnavailableError } = await import('../src/lib/calendar/persian-calendar')
   const { tryJalaliToMarker, tehranInstant } = await import('../src/lib/time')
   const { recalcRange } = await import('../src/lib/attendance')
+
+  /** byte-level snapshots (the "untouched" assertions compare these) */
+  async function occSnapshot(): Promise<string[]> {
+    const rows = await db.calendarOccasion.findMany({ orderBy: [{ date: 'asc' }, { sourceKey: 'asc' }] })
+    return rows.map((r) => `${r.date.getTime()}|${r.origin}|${r.sourceKey ?? ''}|${r.title}`)
+  }
+  async function holSnapshot(): Promise<string[]> {
+    const rows = await db.holiday.findMany({ orderBy: { date: 'asc' } })
+    return rows.map((r) => `${r.date.getTime()}|${r.origin}|${r.type}|${r.title}`)
+  }
 
   // =====================================================================
   // [B] provider parsing — REAL module, mocked network
@@ -506,6 +551,197 @@ async function main() {
     check('currentJalaliYear: عددی معقول (۱۳۰۰..۱۵۰۰)', currentJalaliYear() >= 1300 && currentJalaliYear() <= 1500)
     const yr = jalaliYearRange(1405)
     check('jalaliYearRange(1405): از ۱ فروردین تا آخر اسفند', yr.start.getTime() === tryJalaliToMarker(1405, 1, 1)!.getTime() && yr.end.getTime() === tryJalaliToMarker(1406, 1, 1)!.getTime() - 86400000)
+  })()
+
+  // =====================================================================
+  // [J] PARTIAL-SYNC SAFETY (v1.9.1 — the v1.9.0 audit fix, core scenario)
+  // =====================================================================
+  await (async () => {
+    section('J. همگام‌سازی جزئی: ماهِ شکست‌خورده کاملاً دست‌نخورده می‌ماند (v1.9.1)')
+
+    // controlled baseline: clean occasions, canonical full sync, then two
+    // MANUAL rows — one inside the month that will FAIL (3), one inside a
+    // month whose payload will CHANGE (1)
+    await db.calendarOccasion.deleteMany({})
+    const r0 = installFetchMock(fullHandlers())
+    await syncCalendar({ years: [1405], trigger: 'MANUAL' })
+    r0()
+    await db.calendarOccasion.create({ data: { date: tryJalaliToMarker(1405, 3, 15)!, jYear: 1405, title: 'مناسبت دستی خرداد', category: 'CULTURAL', origin: 'MANUAL', createdBy: 'admin' } })
+    await db.calendarOccasion.create({ data: { date: tryJalaliToMarker(1405, 1, 5)!, jYear: 1405, title: 'مناسبت دستی فروردین', category: 'CULTURAL', origin: 'MANUAL', createdBy: 'admin' } })
+    check('پایهٔ آزمون: ۵ ردیف منبع + ۲ ردیف دستی', (await db.calendarOccasion.count()) === 7, `n=${await db.calendarOccasion.count()}`)
+
+    // month 3 fails (HTTP 500); month 1's payload CHANGED (d2+د25 dropped, d10 added)
+    const r1 = installFetchMock(partialHandlers({
+      failMonths: [3],
+      monthPayload: {
+        1: [
+          { d: 5, slug: 'teacher-day', title: 'روز معلم (شهادت استاد مطهری)', cat: 'national' },
+          { d: 10, slug: 'new-occasion-farvardin', title: 'مناسبت جدید فروردین', cat: 'national' },
+        ],
+      },
+    }))
+    const partial = await syncCalendar({ years: [1405], trigger: 'SCHEDULED' })
+    r1()
+    const p = partial[0]
+
+    check('وضعیت مناسبت‌ها: PARTIAL', p.occasions.status === 'PARTIAL')
+    check('شمار ماه ناموفق: ۱', p.occasions.failedMonths === 1, `failedMonths=${p.occasions.failedMonths}`)
+    check('شمارهٔ ماه ناموفق دقیقاً [۳] است', Array.isArray(p.occasions.failedMonthNumbers) && p.occasions.failedMonthNumbers.length === 1 && p.occasions.failedMonthNumbers[0] === 3, JSON.stringify(p.occasions.failedMonthNumbers))
+    check('پیام خطا شمارهٔ ماه ناموفق را می‌گوید', (p.occasions.error ?? '').includes('3'))
+    check('changed=false (پیلود جزئی هرگز هش نمی‌شود)', p.occasions.changed === false)
+
+    // THE core guarantee: month 3 (failed) — its provider row survives
+    // byte-identically, absent from the payload yet NOT deleted
+    const m3prov = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 3, 15)!, origin: 'PROVIDER' } })
+    check('ردیف منبعِ ماهِ شکست‌خورده دست‌نخورده ماند (حذف نشد)', m3prov?.sourceKey === 'uprising-15-khordad' && m3prov.title === 'قیام ۱۵ خرداد', `${m3prov?.sourceKey} | ${m3prov?.title}`)
+    const m3man = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 3, 15)!, origin: 'MANUAL' } })
+    check('ردیف دستیِ ماهِ شکست‌خورده هم دست‌نخورده ماند', m3man?.title === 'مناسبت دستی خرداد')
+
+    // successful months still work: month 1's change applied (d2+d25 removed, d10 added)
+    check('ماه موفق: مناسبت جدید اضافه شد (added=1)', p.occasions.added === 1, `added=${p.occasions.added}`)
+    check('ماه موفق: ردیف‌های حذف‌شدهٔ منبع پاک شد (removed=2)', p.occasions.removed === 2, `removed=${p.occasions.removed}`)
+    const d10 = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 1, 10)!, origin: 'PROVIDER' } })
+    check('ردیف جدید ۱۰ فروردین ذخیره شد', d10?.sourceKey === 'new-occasion-farvardin')
+    const d2 = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 1, 2)!, origin: 'PROVIDER' } })
+    const d25 = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 1, 25)!, origin: 'PROVIDER' } })
+    check('ردیف‌های ۲ و ۲۵ فروردین فقط در ماه موفق حذف شدند', d2 === null && d25 === null)
+    const d1man = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 1, 5)!, origin: 'MANUAL' } })
+    check('ردیف دستی داخل ماهِ موفق هم دست نخورد', d1man?.title === 'مناسبت دستی فروردین')
+
+    // the sync log tells the truth: PARTIAL, no contentHash, month detail
+    const plog = await db.calendarSyncLog.findFirst({ where: { kind: 'OCCASIONS', jYear: 1405 }, orderBy: { startedAt: 'desc' } })
+    check('لاگ: PARTIAL بدون contentHash', plog?.status === 'PARTIAL' && plog.contentHash === null, `${plog?.status} hash=${plog?.contentHash}`)
+    check('لاگ: errorCount=1 و جزئیات ماه ناموفق', plog?.errorCount === 1 && (plog.error ?? '').includes('ماه‌های ناموفق: 3'))
+
+    // holidays are independent of the occasions failure
+    check('تعطیلات مستقل از شکست مناسبت‌ها: SUCCESS', p.holidays.status === 'SUCCESS')
+  })()
+
+  // =====================================================================
+  // [K] recovery: a later FULL sync restores complete-replace semantics
+  // =====================================================================
+  await (async () => {
+    section('K. بازیابی: همگام‌سازی کامل بعدی، معناشناسی جایگزینی کامل را برمی‌گرداند')
+    // full success, but month 3's payload no longer contains 3/15 (stale row)
+    const r1 = installFetchMock(partialHandlers({
+      monthPayload: { 3: [{ d: 20, slug: 'new-khordad-occasion', title: 'مناسبت جدید خرداد', cat: 'national' }] },
+    }))
+    const full = await syncCalendar({ years: [1405], trigger: 'SCHEDULED' })
+    r1()
+    const f = full[0]
+
+    check('وضعیت مناسبت‌ها بعد از بازیابی: SUCCESS', f.occasions.status === 'SUCCESS')
+    check('هیچ ماه ناموفقی نماند', f.occasions.failedMonths === 0 && f.occasions.failedMonthNumbers.length === 0)
+    check('لاگ: contentHash بازگشت (SUCCESS کامل)', (await db.calendarSyncLog.findFirst({ where: { kind: 'OCCASIONS', jYear: 1405 }, orderBy: { startedAt: 'desc' } }))?.contentHash != null)
+
+    // complete-replace semantics restored: the stale 3/15 provider row is
+    // cleaned NOW (the month finally fetched fine), the new 3/20 stored
+    const stale = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 3, 15)!, origin: 'PROVIDER' } })
+    check('ردیف کهنهٔ ۱۵ خرداد در همگام‌سازی کامل حذف شد (جایگزینی کامل)', stale === null)
+    const added = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 3, 20)!, origin: 'PROVIDER' } })
+    check('مناسبت جدید ۲۰ خرداد ذخیره شد', added?.sourceKey === 'new-khordad-occasion')
+    const m3man = await db.calendarOccasion.findFirst({ where: { date: tryJalaliToMarker(1405, 3, 15)!, origin: 'MANUAL' } })
+    check('ردیف دستی ۱۵ خرداد همچنان محافظت‌شده است', m3man?.title === 'مناسبت دستی خرداد')
+
+    // idempotent re-run of the SAME full payload: zero churn, no duplicates
+    const countBefore = await db.calendarOccasion.count()
+    const r2 = installFetchMock(partialHandlers({
+      monthPayload: { 3: [{ d: 20, slug: 'new-khordad-occasion', title: 'مناسبت جدید خرداد', cat: 'national' }] },
+    }))
+    const again = await syncCalendar({ years: [1405], trigger: 'SCHEDULED' })
+    r2()
+    const a = again[0]
+    check('اجرای دومِ همان پیلود: added=0/updated=0/removed=0', a.occasions.added === 0 && a.occasions.updated === 0 && a.occasions.removed === 0, JSON.stringify({ added: a.occasions.added, updated: a.occasions.updated, removed: a.occasions.removed }))
+    check('تعداد ردیف‌ها ثابت ماند (بدون تکرار)', (await db.calendarOccasion.count()) === countBefore, `n=${await db.calendarOccasion.count()} قبل=${countBefore}`)
+  })()
+
+  // =====================================================================
+  // [L] total month failure: FAILED status, everything kept
+  // =====================================================================
+  await (async () => {
+    section('L. شکست هر ۱۲ ماه: FAILED و حفظ کامل آخرین دادهٔ معتبر')
+    const before = await occSnapshot()
+    const r1 = installFetchMock(partialHandlers({ failMonths: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] }))
+    const dead = await syncCalendar({ years: [1405], trigger: 'SCHEDULED' })
+    r1()
+    const d = dead[0]
+
+    check('وضعیت مناسبت‌ها: FAILED (۱۲/۱۲)', d.occasions.status === 'FAILED')
+    check('پیام خطای آخرین ماه ثبت شد', (d.occasions.error ?? '').includes('500'))
+    const after = await occSnapshot()
+    check('همهٔ ردیف‌های مناسبت بایت‌به‌بایت سر جایشان هستند', JSON.stringify(before) === JSON.stringify(after), `${before.length} → ${after.length}`)
+    check('تعطیلات همچنان SUCCESS (مستقل از مناسبت‌ها)', d.holidays.status === 'SUCCESS')
+    const flog = await db.calendarSyncLog.findFirst({ where: { kind: 'OCCASIONS', jYear: 1405 }, orderBy: { startedAt: 'desc' } })
+    check('لاگ: FAILED با errorCount=۱۲', flog?.status === 'FAILED' && flog?.errorCount === 12)
+  })()
+
+  // =====================================================================
+  // [M] EMPTY-PAYLOAD GUARD (v1.9.1)
+  // =====================================================================
+  await (async () => {
+    section('M. پاسخ خالی تعطیلات: خطای منبع است، نه «منبع همه را حذف کرد»')
+    // the source echoes the right year but returns ZERO holiday events,
+    // while this source already has provider rows for the year
+    const before = await holSnapshot()
+    const r1 = installFetchMock([
+      { match: /\/api\/holidays\?year=1405$/, body: () => holidaysPayload(1405, []) },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        match: new RegExp(`\\/api\\/events\\?year=1405&month_sh=${i + 1}$`),
+        body: () => eventsPayload(1405, i + 1, []),
+      })),
+    ])
+    const emptied = await syncCalendar({ years: [1405], trigger: 'SCHEDULED' })
+    r1()
+    const e = emptied[0]
+
+    check('وضعیت تعطیلات: FAILED (نه SUCCESS با removed=N)', e.holidays.status === 'FAILED')
+    check('پیام خطا صریحاً «پاسخ خالی» را توضیح می‌دهد', (e.holidays.error ?? '').includes('پاسخ خالی'))
+    const after = await holSnapshot()
+    check('هیچ ردیف تعطیلی حذف یا تغییر نکرد (داده محفوظ)', JSON.stringify(before) === JSON.stringify(after), `${before.length} → ${after.length}`)
+    const elog = await db.calendarSyncLog.findFirst({ where: { kind: 'HOLIDAYS', jYear: 1405 }, orderBy: { startedAt: 'desc' } })
+    check('لاگ: FAILED با پیام خطای منبع', elog?.status === 'FAILED' && (elog.error ?? '').includes('پاسخ خالی'))
+    check('مناسبت‌ها به UNAVAILABLE رفتند (تعطیلات هسته است)', e.occasions.status === 'UNAVAILABLE')
+
+    // the mirror case: a genuinely NEW year with zero events is legitimate
+    // (nothing to protect) — it syncs as SUCCESS with zero rows
+    const r2 = installFetchMock([
+      { match: /\/api\/holidays\?year=1406$/, body: () => holidaysPayload(1406, []) },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        match: new RegExp(`\\/api\\/events\\?year=1406&month_sh=${i + 1}$`),
+        body: () => eventsPayload(1406, i + 1, []),
+      })),
+    ])
+    const fresh = await syncCalendar({ years: [1406], trigger: 'SCHEDULED' })
+    r2()
+    check('سال جدیدِ بدون رویداد: SUCCESS با added=0 (نه خطا)', fresh[0].holidays.status === 'SUCCESS' && fresh[0].holidays.added === 0)
+    check('مناسبت‌های سال جدید هم SUCCESS با صفر ردیف', fresh[0].occasions.status === 'SUCCESS' && fresh[0].occasions.added === 0)
+  })()
+
+  // =====================================================================
+  // [N] out-of-month events are rejected (partial-sync guarantee, provider level)
+  // =====================================================================
+  await (async () => {
+    section('N. رویداد خارج از ماهِ درخواستی رد می‌شود (تضمین همگام‌سازی جزئی)')
+    // month 5's answer sneakily carries a month-6 day — if kept, a later
+    // FAILED month-6 fetch would see its rows "already present from month 5"
+    // and the untouched-months guarantee would be meaningless
+    const r1 = installFetchMock([
+      {
+        match: /\/api\/events\?year=1405&month_sh=5$/,
+        body: () => ({
+          year: 1405,
+          data: [
+            { year_sh: 1405, month_sh: 5, day_sh: 3, date_gregorian: '2026-05-24', slug: 'valid-m5-day', title_fa: 'روز معتبر مرداد', title_en: 'x', category: 'national', is_holiday: false, estimate: false },
+            { year_sh: 1405, month_sh: 6, day_sh: 1, date_gregorian: '2026-08-23', slug: 'sneaky-m6-day', title_fa: 'روز قاچاق شده شهریور', title_en: 'x', category: 'national', is_holiday: false, estimate: false },
+          ],
+        }),
+      },
+    ])
+    const month5 = await persianCalendarProvider.fetchMonthOccasions!(1405, 5)
+    r1()
+    check('رویداد معتبر ماه ۵ نگه داشته شد', month5 !== null && month5.events.length === 1 && month5.events[0].sourceKey === 'valid-m5-day')
+    check('رویداد ماه ۶ (قاچاقی) رد و به‌عنوان anomaly ثبت شد', month5 !== null && month5.anomalies.some((x) => x.includes('خارج از ماه')), JSON.stringify(month5?.anomalies))
+    check('رویداد قاچاقی هیچ‌وقت به events راه نیافت', month5 !== null && !month5.events.some((ev) => ev.sourceKey === 'sneaky-m6-day'))
   })()
 
   await db.$disconnect()

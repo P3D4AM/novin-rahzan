@@ -626,15 +626,16 @@ function CalendarTab() {
   const runSync = async () => {
     setSyncing(true)
     try {
-      const r = await api<{ ok: boolean; results: Array<{ jYear: number; holidays: { status: string; added: number; updated: number; removed: number; skippedManual: number; changed: boolean; error?: string }; occasions: { status: string; failedMonths: number; error?: string } }> }>('/api/calendar/sync', { method: 'POST', body: JSON.stringify({}) })
+      const r = await api<{ ok: boolean; results: Array<{ jYear: number; holidays: { status: string; added: number; updated: number; removed: number; skippedManual: number; changed: boolean; error?: string }; occasions: { status: string; failedMonths: number; failedMonthNumbers?: number[]; error?: string } }> }>('/api/calendar/sync', { method: 'POST', body: JSON.stringify({}) })
       const parts = r.results.map((res) => {
         const h = res.holidays.status === 'SUCCESS'
           ? `سال ${res.jYear}: تعطیلات ${SYNC_STATUS_FA[res.holidays.status]} (${faDigits(res.holidays.added)} جدید، ${faDigits(res.holidays.updated)} تغییر)${res.holidays.skippedManual ? `، ${faDigits(res.holidays.skippedManual)} ردیف دستی محافظت‌شده` : ''}`
           : `سال ${res.jYear}: تعطیلات ناموفق — ${res.holidays.error ?? ''}`
+        const failedList = (res.occasions.failedMonthNumbers ?? []).map(faDigits).join('، ')
         const o = res.occasions.status === 'SUCCESS'
           ? ` مناسبت‌ها ${SYNC_STATUS_FA[res.occasions.status]}`
           : res.occasions.status === 'PARTIAL'
-            ? ` مناسبت‌ها ناقص (${faDigits(res.occasions.failedMonths)} ماه ناموفق)`
+            ? ` مناسبت‌ها ناقص (${faDigits(res.occasions.failedMonths)} ماه ناموفق${failedList ? `: ${failedList}` : ''} — دادهٔ آن ماه‌ها دست‌نخورده ماند)`
             : res.occasions.status === 'UNAVAILABLE' ? '' : ` مناسبت‌ها ناموفق`
         return h + o
       })

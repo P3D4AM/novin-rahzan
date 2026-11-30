@@ -223,6 +223,13 @@ export const persianCalendarProvider: CalendarProvider = {
     const events: ProviderEvent[] = []
     const days = Array.isArray(payload?.data) ? (payload.data as RawDay[]) : []
     for (const day of days) {
+      // v1.9.1: a day of ANOTHER month inside this month's answer would break
+      // the partial-sync guarantee (a failed month must stay untouched) —
+      // out-of-month events are recorded as anomalies and skipped, never kept.
+      if (int(day.month_sh) !== jMonth) {
+        anomalies.push(`رویداد خارج از ماه درخواستی رد شد (${int(day.month_sh)} ≠ ${jMonth})`)
+        continue
+      }
       // the events endpoint returns FLAT day objects (no nested events[])
       const e = toEvent(day, day, jYear, false, anomalies)
       if (e) events.push(e)
