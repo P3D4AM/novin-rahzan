@@ -1,5 +1,5 @@
 /**
- * v1.8.1 test suite — INSTALL.bat structure & semantics (order + exit codes).
+ * v1.9.1 test suite — INSTALL.bat structure & semantics (order + exit codes).
  * =====================================================================
  * INSTALL.bat is a Windows batch script; on Linux it cannot be EXECUTED, so
  * this suite pins its STRUCTURE: the order of the stages, the exit-code gate
@@ -7,18 +7,25 @@
  * the absence of anything that could delete the user's database or .env.
  * The REAL end-to-end execution (install → generate → verify → db push →
  * re-run with preserved data) is covered by scripts/test-installer-real.sh
- * (Linux sandbox / CI) and the GitHub Actions installer-matrix (windows-latest
- * runs the real thing).
+ * (Linux sandbox / CI) and the GitHub Actions windows E2E workflow
+ * (windows-latest runs the real thing).
  *
- * The v1.8.0 regression this suite pins down: verify-native ran BEFORE
- * `prisma generate`, and a verify failure printed the generic "Fix the npm
- * scripts policy" advice even when the real cause was a Windows engine
- * filename the verifier did not recognise.
+ * v1.9.1 (the v1.9.0 audit fix) — the batch is DELAYED-EXPANSION-FREE:
+ *   * `setlocal DisableDelayedExpansion` and ZERO `!VAR!` occurrences — a
+ *     path with "!" (C:\Ho!zor) corrupts under EnableDelayedExpansion
+ *   * the DB-state dispatch uses goto labels instead of nested if-blocks
+ *   * DATABASE_URL is percent-encoded by scripts/dburl-from-path.mjs (Node),
+ *     not by batch substitution (which only handled spaces and mangled "!"
+ *     and "%" paths) — that helper is FUNCTIONALLY tested here (it runs on
+ *     Linux too)
+ *   * a NON-ASCII install path is detected and refused BEFORE anything is
+ *     written (cmd's codepage cannot carry Persian paths)
  *
  * Run: npx tsx scripts/test-installer-bat.ts
  */
 import * as fs from 'fs'
 import * as path from 'path'
+import { execFileSync } from 'child_process'
 
 const batRaw = fs.readFileSync(path.resolve(__dirname, '..', 'INSTALL.bat'), 'utf-8')
 // v1.9.0: INSTALL.bat is committed with CRLF (see .gitattributes) — normalize
@@ -38,6 +45,23 @@ function check(name: string, cond: boolean, detail?: string) {
   else { failed++; failures.push(name + (detail ? ` — ${detail}` : '')); console.log(`  ✘ ${name}${detail ? `  (${detail})` : ''}`) }
 }
 const idx = (s: string) => bat.indexOf(s)
+
+/** run a repo script with the CURRENT node, capturing exit code + stdout */
+function sh(cmd: string, args: string[], envExtra: Record<string, string> = {}) {
+  try {
+    const stdout = execFileSync(cmd, args, {
+      cwd: path.resolve(__dirname, '..'),
+      encoding: 'utf-8',
+      env: { ...process.env, ...envExtra },
+      timeout: 60_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    return { status: 0, stdout, stderr: '' }
+  } catch (e) {
+    const err = e as { status?: number; stdout?: string; stderr?: string }
+    return { status: err.status ?? 1, stdout: err.stdout ?? '', stderr: err.stderr ?? '' }
+  }
+}
 
 section('ترتیب صحیح مراحل (اصلاح اصلی v1.8.1)')
 {
@@ -101,7 +125,7 @@ section('حفاظت از دیتابیس و .env کاربر')
   check('هیچ دستور حذف فایل/پوشه‌ای در INSTALL.bat نیست', destructive.length === 0, JSON.stringify(destructive.map((m) => m[0])))
   check('دیتابیس موجود به‌طور پیش‌فرض نگه داشته می‌شود', batMsg.includes('your data is KEPT - nothing is deleted'))
   check('بازنشانی دیتابیس فقط با تأیید صریح کاربر', batMsg.includes('Reset the database and load fresh DEMO data? [y/N]'))
-  check('.env با env-ensure نوشته می‌شود (حافظ متغیرهای موجود)', bat.includes('env-ensure.js "DATABASE_URL=!DBURL!"'))
+  check('.env با env-ensure نوشته می‌شود (حافظ متغیرهای موجود)', bat.includes('env-ensure.js "DATABASE_URL=%DBURL%"'))
   check('env-ensure با حفظ متغیرها مستند شده است', batMsg.includes('existing variables and secrets are preserved'))
   check('db push با --skip-generate (تولید جدا در مرحلهٔ ۳)', bat.includes('db push --skip-generate'))
 }
@@ -109,7 +133,7 @@ section('حفاظت از دیتابیس و .env کاربر')
 section('بررسی Node و npm قبل از نصب (مرحلهٔ ۱/۸)')
 {
   check('بررسی وجود node', bat.includes('where node >nul'))
-  check('بررسی نسخهٔ node ≥ 20', bat.includes('NODEMAJ! LSS 20'))
+  check('بررسی نسخهٔ node ≥ 20', bat.includes('%NODEMAJ% LSS 20'))
   check('بررسی وجود npm', bat.includes('where npm >nul'))
   check('نمایش نسخهٔ npm', bat.includes('npm -v'))
 }
@@ -122,29 +146,38 @@ section('ارجاع به مستند allowScripts')
 
 // ===================== v1.9.0 sections =====================
 
-section('وضعیت‌های دیتابیس — تطبیق صریح، وضعیت ناشناخته هرگز «خالی» نیست')
+section('وضعیت‌های دیتابیس — تطبیق صریح با goto (v1.9.1: بدون Delayed Expansion)')
 {
-  check('شاخهٔ DATA: حفظ دیتابیس موجود', bat.includes('if "!DB_STATE!"=="DATA"'))
-  check('شاخهٔ EMPTY: انتخاب دیتابیس خالی/نمونه', bat.includes(') else if "!DB_STATE!"=="EMPTY" ('))
-  check('شاخهٔ NO_SCHEMA: دیتابیس تازه تلقی می‌شود', batMsg.includes('database schema not created yet - treated as a fresh database'))
-  check('شاخهٔ NO_FILE: دیتابیس تازه تلقی می‌شود', batMsg.includes('no database file yet - treated as a fresh database'))
-  check('شاخهٔ else نهایی: وضعیت ناشناخته = خطا و توقف', bat.includes('Unknown database state'))
+  // v1.9.1: the dispatch is a flat sequence of `if "%DB_STATE%"=="X" goto :label`
+  // lines — no nested if/else blocks, no delayed expansion anywhere
+  check('شاخهٔ DATA: حفظ دیتابیس موجود', bat.includes('if "%DB_STATE%"=="DATA" goto :statedata'))
+  check('شاخهٔ EMPTY: انتخاب دیتابیس خالی/نمونه', bat.includes('if "%DB_STATE%"=="EMPTY" goto :freshdb'))
+  check('شاخهٔ NO_SCHEMA: دیتابیس تازه تلقی می‌شود', bat.includes('if "%DB_STATE%"=="NO_SCHEMA" goto :noschema') && batMsg.includes('database schema not created yet - treated as a fresh database'))
+  check('شاخهٔ NO_FILE: دیتابیس تازه تلقی می‌شود', bat.includes('if "%DB_STATE%"=="NO_FILE" goto :nofile') && batMsg.includes('no database file yet - treated as a fresh database'))
+  check('شاخهٔ نهایی: وضعیت ناشناخته = خطا و توقف', bat.includes('Unknown database state: %DB_STATE%'))
   // the unknown-state branch must FAIL, not fall through to the fresh choice:
   const unknownBranch = bat.slice(bat.indexOf('Unknown database state'), bat.indexOf('Unknown database state') + 400)
   check('وضعیت ناشناخته به :fail می‌رود (نه به انتخاب دیتابیس خالی)', /goto :fail/.test(unknownBranch))
+  check('وضعیت ناشناخته هیچ‌وقت «خالی» تلقی نمی‌شود (تطبیق صریح هر ۴ حالت)',
+    ['DATA', 'EMPTY', 'NO_SCHEMA', 'NO_FILE'].every((s) => bat.includes(`"${s}" goto :`)),
+  )
   // the fresh-choice label must be reachable ONLY from the known-fresh states
   check('برچسب :freshdb فقط پس از شاخه‌های شناخته‌شدهٔ تازه است', bat.includes(':freshdb') && !bat.includes('else (\n    goto :freshdb'))
-  const dataBranch = bat.slice(bat.indexOf('if "!DB_STATE!"=="DATA"'), bat.indexOf('goto :afterdb'))
+  const dataBranch = bat.slice(bat.indexOf(':statedata'), bat.indexOf('goto :afterdb'))
+  check('برچسب :statedata موجود است (شاخهٔ DATA بدون بلوک تودرتو)', bat.indexOf(':statedata') >= 0)
   check('شاخهٔ DATA پس از انتخاب پیش‌فرض به :afterdb می‌رسد', bat.includes('goto :afterdb'))
   check('prompt بازنشانی فقط در شاخهٔ DATA است (نه در دیتابیس تازه)', (batMsg.match(/Reset the database and load fresh DEMO data/g) ?? []).length === 1 && dataBranch.includes('Reset the database'))
+  // v1.9.1: the interactive prompt must use %ASK% (no !ASK!) so the answer
+  // cannot be corrupted by an exclamation mark typed by the user
+  check('جواب prompt بازنشانی با %ASK% خوانده می‌شود (بدون !ASK!)', bat.includes('if /i "%ASK%"=="y"'))
 }
 
 section('اعتبارسنجی انتخاب دیتابیس خالی/نمونه (ورودی کاربر)')
 {
   check('پیش‌فرض انتخاب = ۱ (دیتابیس خالی)', batMsg.includes('[default 1]'))
-  check('فقط ورودی صریح «۲» مسیر Demo را فعال می‌کند', bat.includes('if "!DBMODE!"=="2"'))
+  check('فقط ورودی صریح «۲» مسیر Demo را فعال می‌کند', bat.includes('if "%DBMODE%"=="2"'))
   check('seed فقط با --yes اجرا می‌شود (تأیید صریح)', bat.includes('tsx scripts\\db-admin.ts seed --yes'))
-  check('بازنشانی فقط با پاسخ صریح y رخ می‌دهد (حساس به حروف)', bat.includes('if /i "!ASK!"=="y"'))
+  check('بازنشانی فقط با پاسخ صریح y رخ می‌دهد (حساس به حروف)', bat.includes('if /i "%ASK%"=="y"'))
   check('عدم تعریف DBMODE (ورودی خالی) = مسیر خالی امن', /set "DBMODE="\s*\nset \/p/.test(bat))
   check('ensure-admin پس از انتخاب پیش‌فرض اجرا می‌شود', bat.includes('tsx scripts\\db-admin.ts ensure-admin'))
 }
@@ -159,9 +192,16 @@ section('بیلد با قفل — بدون دور زدن Lock')
   check('پیام خطای اختصاصی مرحلهٔ ۸ (بیلد)', batMsg.includes('Production build failed (stage 8/8)'))
 }
 
-section('ساختار Batch — پرانتز، Delayed Expansion، مسیرها، پایان پنجره')
+section('ساختار Batch — پرانتز، بدون Delayed Expansion، مسیرها، پایان پنجره')
 {
-  check('EnableDelayedExpansion در ابتدای فایل فعال است', /^setlocal EnableDelayedExpansion/m.test(bat))
+  // v1.9.1: delayed expansion must be OFF for the whole file — a path with
+  // "!" (C:\Ho!zor) silently corrupts every !VAR! expansion
+  check('DisableDelayedExpansion در ابتدای فایل فعال است (v1.9.1)', /^setlocal DisableDelayedExpansion/m.test(bat))
+  check('setlocal EnableDelayedExpansion هرگز اجرا نمی‌شود (فقط در توضیحات است)', !/^\s*setlocal\s+EnableDelayedExpansion/im.test(bat))
+  // !VAR! must not appear on any EXECUTABLE line (REM comments may explain
+  // the old defect and mention it)
+  const execLines = bat.split('\n').filter((l) => !/^\s*(rem|::)/i.test(l))
+  check('هیچ الگوی !VAR! (توسعهٔ تأخیری) در خطوط اجرایی نیست', !execLines.some((l) => /(^|[^A-Za-z0-9_])![A-Za-z_][A-Za-z0-9_]*!/.test(l)))
   check('CRLF: فایل batch با پایان خط ویندوزی است', batRaw.includes('\r\n'), 'file has LF-only endings')
   check('فایل batch خالص ASCII است (بدون مشکل codepage)', /^[%\x20-\x7e\r\n\t]*$/.test(batRaw))
   // every echo INSIDE a parenthesized block must have ESCAPED literal parens
@@ -195,8 +235,11 @@ section('ساختار Batch — پرانتز، Delayed Expansion، مسیرها�
     return /%ROOT%/.test(l.replace(/"[^"]*"/g, ''))
   })
   check('مسیر %ROOT% در آرگومان دستورها داخل گیومه است', unquotedUse.length === 0, JSON.stringify(unquotedUse.slice(0, 3)))
-  check('مسیر با فاصله در DATABASE_URL با %20 کد می‌شود', bat.includes('!DBURL: =%%20!'))
-  check('بک‌اسلش مسیر به اسلش تبدیل می‌شود (file: URL)', bat.includes('!DBURL:\\=/!'))
+  // v1.9.1: the URL is built by Node (dburl-from-path.mjs) — the old batch
+  // substitution (!DBURL: =%%20!) only handled spaces and mangled "%"/"!" paths
+  check('DATABASE_URL توسط dburl-from-path.mjs ساخته می‌شود (کدگذاری واقعی UTF-8)', bat.includes('node scripts\\dburl-from-path.mjs "%ROOT%\\db\\custom.db"'))
+  check('خروجی dburl-from-path با دروازهٔ خطا بررسی می‌شود', /if not defined DBURL/.test(bat))
+  check('جایگزینی رشته‌ای قدیمی batch برای URL حذف شده است', !bat.includes('!DBURL: =%%20!') && !bat.includes('!DBURL:\\=/!'))
   check('پنجره در پایان موفق بسته نمی‌شود (pause)', /echo\s+\n?pause|echo\.$\s*pause/m.test(bat) || bat.includes('\npause\n'))
   const failBlock = bat.slice(bat.indexOf(':fail'))
   check('پنجره پس از شکست هم بسته نمی‌شود (pause در :fail)', failBlock.includes('pause'))
@@ -208,12 +251,90 @@ section('ساختار Batch — پرانتز، Delayed Expansion، مسیرها�
 section('برچسب‌ها و کنترل جریان (goto امن با CRLF)')
 {
   const labels = [...bat.matchAll(/^:([a-z]+)\s*$/gim)].map((m) => m[1])
-  check('برچسب‌های مورد نیاز موجودند: freshdb و afterdb و fail', ['freshdb', 'afterdb', 'fail'].every((l) => labels.includes(l)), JSON.stringify(labels))
+  check('برچسب‌های مورد نیاز موجودند: freshdb و afterdb و fail و statedata', ['freshdb', 'afterdb', 'fail', 'statedata'].every((l) => labels.includes(l)), JSON.stringify(labels))
   const dup = labels.filter((l, i) => labels.indexOf(l) !== i)
   check('برچسب تکراری وجود ندارد', dup.length === 0, JSON.stringify(dup))
   const gotoTargets = [...bat.matchAll(/goto :([a-z]+)/gi)].map((m) => m[1].toLowerCase())
   const missing = [...new Set(gotoTargets)].filter((t) => !labels.includes(t))
   check('همهٔ مقصدهای goto دارای برچسب هستند', missing.length === 0, JSON.stringify(missing))
+  // a label line inside a parenthesized block is unreachable garbage — cmd
+  // keeps parsing; v1.9.1 keeps every label at column 0 outside blocks
+  const labelInsideBlock = (() => {
+    let depth = 0
+    for (const line of bat.split('\n')) {
+      const opens = (line.match(/\(/g) ?? []).length
+      const closes = (line.match(/\)/g) ?? []).length
+      // a line that starts a label while depth > 0 = label inside a block
+      if (depth > 0 && /^\s*:[a-z]/i.test(line)) return true
+      depth += opens - closes
+      if (depth < 0) depth = 0
+    }
+    return false
+  })()
+  check('هیچ برچسبی داخل بلوک پرانتزی نیست (goto پس از setlocal سالم است)', !labelInsideBlock)
+}
+
+// ===================== v1.9.1 functional sections =====================
+
+section('dburl-from-path.mjs — کدگذاری واقعی مسیر (اجرا روی لینوکس)')
+{
+  // The helper runs on every platform — test it FOR REAL here.
+  function runDbUrl(p: string) {
+    return sh('node', ['scripts/dburl-from-path.mjs', p], {})
+  }
+  const cases: Array<{ input: string; expect: string; name: string }> = [
+    { input: 'C:\\HozorPlus\\db\\custom.db', expect: 'file:C:/HozorPlus/db/custom.db', name: 'مسیر ساده: بک‌اسلش → اسلش' },
+    { input: 'C:\\Some Folder\\HozorPlus\\db\\custom.db', expect: 'file:C:/Some%20Folder/HozorPlus/db/custom.db', name: 'مسیر با فاصله: %20' },
+    { input: 'C:\\Program Files (x86)\\HozorPlus\\db\\custom.db', expect: 'file:C:/Program%20Files%20%28x86%29/HozorPlus/db/custom.db', name: 'پرانتز: %28 و %29' },
+    { input: 'C:\\Ho!zor Plus\\db\\custom.db', expect: 'file:C:/Ho%21zor%20Plus/db/custom.db', name: 'علامت ! کد می‌شود (%21) — دیگر با Delayed Expansion هم خراب نمی‌شود' },
+    { input: 'C:\\100%\\HozorPlus\\db\\custom.db', expect: 'file:C:/100%25/HozorPlus/db/custom.db', name: 'علامت % درست کد می‌شود (%25)' },
+    { input: "C:\\a'b&c=d,e;f\\db\\custom.db", expect: 'file:C:/a%27b%26c%3Dd%2Ce%3Bf/db/custom.db', name: 'کاراکترهای خاص cmd (&=,;!\') همه کد می‌شوند — خروجی برای batch بی‌خطر' },
+  ]
+  for (const c of cases) {
+    const r = runDbUrl(c.input)
+    check(c.name, r.status === 0 && r.stdout.trim() === c.expect, `exit=${r.status} out=${JSON.stringify(r.stdout.trim())} expect=${JSON.stringify(c.expect)}`)
+  }
+  // missing argument → exit 2
+  const noArg = sh('node', ['scripts/dburl-from-path.mjs'], {})
+  check('بدون آرگومان: خروج ۲ (خطای کاربرد)', noArg.status === 2, `exit=${noArg.status}`)
+  // non-ASCII (Persian) path → REFUSED with exit 1 (the installer refuses
+  // it earlier with a clear message; the helper double-guards)
+  const fa = sh('node', ['scripts/dburl-from-path.mjs', 'C:\\پوشهٔ برنامه\\db\\custom.db'], {})
+  check('مسیر فارسی: رد می‌شود (خروج ۱، نه URL خراب)', fa.status === 1, `exit=${fa.status}`)
+  // the output is ALWAYS pure ASCII (safe for the batch for /f capture)
+  const asciiOut = runDbUrl('C:\\Some Folder (x86)!\\db\\custom.db')
+  check('خروجی همیشه خالص ASCII است (برای for /f)', asciiOut.status === 0 && /^[\x20-\x7e]*$/.test(asciiOut.stdout.trim()), JSON.stringify(asciiOut.stdout))
+  // every byte outside the conservative SAFE set is percent-encoded — the
+  // output never carries a raw space, paren, ! or & to the batch variable
+  // (`%` itself is the escape marker and necessarily present)
+  check('هیچ کاراکتر خامِ نیازمند کدگذاری در خروجی نیست', asciiOut.status === 0 && !/[ ()!&]/.test(asciiOut.stdout.trim()), JSON.stringify(asciiOut.stdout))
+}
+
+section('نگهبان مسیر غیرASCII در INSTALL.bat (v1.9.1)')
+{
+  const guardAt = bat.indexOf('NON_ASCII_PATH')
+  check('بررسی غیرASCII بودن مسیر با node انجام می‌شود (پیش از هر نوشتن)', guardAt >= 0)
+  const guardSlice = bat.slice(0, guardAt)
+  // the guard must run BEFORE stage 2 (npm install) — nothing may be written
+  // from a path the installer cannot handle
+  const npmInstallAt = bat.indexOf('call npm install')
+  check('نگهبان قبل از نصب بسته‌ها اجرا می‌شود', guardAt >= 0 && npmInstallAt >= 0 && guardAt < npmInstallAt, `guard=${guardAt} npm=${npmInstallAt}`)
+  const msgSlice = bat.slice(guardAt, guardAt + 1200)
+  check('پیام روشن به کاربر: پوشه را به مسیر انگلیسی ساده ببرد', /move the extracted folder to a simple English path/i.test(msgSlice))
+  check('پیام خطا چیزی تغییر نداده را اعلام می‌کند (نصب ناقص نمی‌سازد)', /Nothing was changed yet/i.test(msgSlice))
+  check('پس از پیام، توقف با کد خطا (نه ادامهٔ نصب)', /exit \/b 1/.test(msgSlice))
+}
+
+section('test-db-raw — مسیریابی SELECT صحیح (اصلاح ممیزی v1.9.0)')
+{
+  // v1.9.0 defect: SELECT went through $executeRawUnsafe → SQLite rejects
+  // "Execute returned results" → exit 1 with EMPTY stdout → the CI assertions
+  // silently passed. v1.9.1 routes row-returning statements automatically.
+  const src = fs.readFileSync(path.resolve(__dirname, 'test-db-raw.mjs'), 'utf-8')
+  check('دستورات نتیجه‌ده به $queryRawUnsafe می‌روند (نه $executeRawUnsafe)', /isRowReturning\(s\)/.test(src) && src.includes('queryRawUnsafe'))
+  check('بازهٔ دستورات نتیجه‌ده: SELECT/WITH/PRAGMA/EXPLAIN/VALUES', /select\|with\|pragma\|explain\|values/i.test(src))
+  check('هر خطا RAW_FAILED و خروج ۱ است (نه خروج بی‌صدای موفق)', src.includes("RAW_FAILED: ") && src.includes('process.exit(1)'))
+  check('حالت --json برای دستورات نتیجه‌ده اعتبارسنجی می‌شود', src.includes('--json is only for row-returning'))
 }
 
 console.log('\n══════════════════════════════════════════')

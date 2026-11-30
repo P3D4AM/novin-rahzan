@@ -1,5 +1,29 @@
 @echo off
-setlocal EnableDelayedExpansion
+REM ===========================================================================
+REM v1.9.1 -- DELAYED-EXPANSION-FREE installer (the v1.9.0 audit fix).
+REM ===========================================================================
+REM v1.9.0 started this file with `setlocal EnableDelayedExpansion`, which made
+REM every path containing "!" silently corrupt (the marker is eaten while the
+REM variable expands) -- a folder like C:\Ho!zor produced a broken DATABASE_URL,
+REM a broken ROOT and a half-installed app. Persian (non-ASCII) paths corrupt
+REM in a different way: the batch parser works in the console code page.
+REM
+REM v1.9.1 rules:
+REM   * delayed expansion is DISABLED for the whole file -- "!", spaces and
+REM     parentheses in the install path are safe everywhere
+REM   * ROOT is extracted ONCE with delayed expansion off and frozen
+REM   * no `!VAR!` remains: interactive prompts use goto-label flow instead
+REM     of nested if-blocks (normal %VAR% expansion is exact there)
+REM   * a path containing NON-ASCII characters (Persian, Arabic, ...) is
+REM     detected and refused with a CLEAR message before anything is written
+REM     -- cmd cannot run this batch reliably from such a folder; the user is
+REM     told to move the folder (e.g. C:\HozorPlus) instead of getting a
+REM     corrupted half-install
+REM   * the file: DATABASE_URL is built by Node (scripts\dburl-from-path.mjs)
+REM     with real UTF-8 percent-encoding -- the old batch string substitution
+REM     only handled spaces and mangled "%" or "!" paths
+REM ===========================================================================
+setlocal DisableDelayedExpansion
 title HozorPlus - Installer
 cd /d "%~dp0"
 
@@ -11,14 +35,8 @@ set "APPVER="
 for /f "delims=" %%v in ('node -p "require('./package.json').version"') do set "APPVER=%%v"
 if not defined APPVER set "APPVER=?"
 
-REM ---- SQLite URL with forward slashes and %20 for spaces ----
-set "DBURL=file:%ROOT%\db\custom.db"
-set "DBURL=!DBURL:\=/!"
-set "DBURL=!DBURL: =%%20!"
-set "DATABASE_URL=!DBURL!"
-
 echo ==========================================================
-echo   HozorPlus  -  Attendance Management System  v!APPVER!
+echo   HozorPlus  -  Attendance Management System  v%APPVER%
 echo   Windows Installer
 echo ==========================================================
 echo.
@@ -67,8 +85,8 @@ if errorlevel 1 (
 )
 
 for /f "tokens=1 delims=." %%a in ('node -p process.versions.node') do set "NODEMAJ=%%a"
-if !NODEMAJ! LSS 20 (
-    echo   [!] Node.js v!NODEMAJ! detected - version 20 or newer is required.
+if %NODEMAJ% LSS 20 (
+    echo   [!] Node.js v%NODEMAJ% detected - version 20 or newer is required.
     echo       Please update Node.js from https://nodejs.org and run again.
     pause
     exit /b 1
@@ -88,6 +106,46 @@ if errorlevel 1 (
     exit /b 1
 )
 for /f "delims=" %%v in ('npm -v') do echo   [OK] npm %%v
+
+REM ================== 1b) path-safety check ==================
+REM NON-ASCII characters in the install path (Persian, Arabic, ...) cannot be
+REM handled reliably by the Windows batch language: this file is parsed in the
+REM console code page, so the path would corrupt somewhere in the 8 stages
+REM below. Refuse LOUDLY before anything is written - never half-install.
+node -e "if(/[^\x20-\x7E]/.test(process.argv[1]||'')){console.error('NON_ASCII_PATH');process.exit(3)}" "%ROOT%"
+if errorlevel 1 (
+    echo.
+    if errorlevel 3 (
+        echo   [ERROR] The install folder path contains non-English characters:
+        echo           %ROOT%
+        echo.
+        echo           The Windows command interpreter cannot run the installer
+        echo           from such a folder - the path would be corrupted and the
+        echo           installation would fail halfway.
+        echo.
+        echo           FIX: move the extracted folder to a simple English path,
+        echo           for example:   C:\HozorPlus
+        echo           then run INSTALL.bat again. Nothing was changed yet.
+    ) else (
+        echo   [ERROR] The install folder path could not be verified.
+    )
+    echo.
+    pause
+    exit /b 1
+)
+
+REM ================== 1c) DATABASE_URL (built by Node - correct for every safe path) ==================
+REM The old batch substitution (spaces only) mangled "%%" and could not handle
+REM anything unusual. Node percent-encodes the path properly (UTF-8, %20 for
+REM spaces) - the output is pure ASCII, safe to capture with for /f.
+set "DBURL="
+for /f "usebackq delims=" %%L in (`node scripts\dburl-from-path.mjs "%ROOT%\db\custom.db"`) do set "DBURL=%%L"
+if not defined DBURL (
+    echo.
+    echo   [ERROR] Could not build the database URL for this folder.
+    goto :fail
+)
+set "DATABASE_URL=%DBURL%"
 
 REM ================== 2) packages ==================
 echo.
@@ -157,7 +215,7 @@ if errorlevel 1 (
 REM ================== 6) .env (PRESERVE existing variables) ==================
 echo.
 echo [6/8] Writing .env ^(existing variables and secrets are preserved^) ...
-node scripts\env-ensure.js "DATABASE_URL=!DBURL!"
+node scripts\env-ensure.js "DATABASE_URL=%DBURL%"
 if errorlevel 1 (
     echo.
     echo   [ERROR] Writing .env failed ^(stage 6/8^).
@@ -175,6 +233,8 @@ REM v1.9.0: the DB_STATE value is matched EXPLICITLY. The known FRESH states
 REM are EMPTY / NO_SCHEMA / NO_FILE (no user data can exist); DATA keeps the
 REM user's rows. ANY OTHER VALUE IS AN ERROR - an unknown state is NEVER
 REM treated as an empty database (that could seed over existing data).
+REM v1.9.1: the branch dispatch uses goto labels (NO delayed expansion) so a
+REM path with "!" or the interactive answers work exactly the same.
 echo.
 echo [7/8] Initializing database ...
 set "DB_STATE="
@@ -183,36 +243,39 @@ if not defined DB_STATE (
     echo   [ERROR] Database status could not be read.
     goto :fail
 )
-echo   Database state: !DB_STATE!
+echo   Database state: %DB_STATE%
 
-if "!DB_STATE!"=="DATA" (
-    echo.
-    echo   An existing database was found ^(persons / punches / attendance^).
-    echo   Default: your data is KEPT - nothing is deleted.
-    set "ASK="
-    set /p "ASK=   Reset the database and load fresh DEMO data? [y/N]: "
-    if /i "!ASK!"=="y" (
-        call npx tsx scripts\db-admin.ts seed --yes
-        if errorlevel 1 goto :fail
-        set "DBMODE=DEMO"
-    ) else (
-        echo   Keeping the existing data untouched.
-        set "DBMODE=KEEP"
-    )
-) else if "!DB_STATE!"=="EMPTY" (
-    goto :freshdb
-) else if "!DB_STATE!"=="NO_SCHEMA" (
-    echo   ^(database schema not created yet - treated as a fresh database^)
-    goto :freshdb
-) else if "!DB_STATE!"=="NO_FILE" (
-    echo   ^(no database file yet - treated as a fresh database^)
-    goto :freshdb
+if "%DB_STATE%"=="DATA" goto :statedata
+if "%DB_STATE%"=="EMPTY" goto :freshdb
+if "%DB_STATE%"=="NO_SCHEMA" goto :noschema
+if "%DB_STATE%"=="NO_FILE" goto :nofile
+echo.
+echo   [ERROR] Unknown database state: %DB_STATE%
+echo           The installer only proceeds on a state it understands
+echo           ^(DATA / EMPTY / NO_SCHEMA / NO_FILE^). Nothing was changed.
+goto :fail
+
+:noschema
+echo   ^(database schema not created yet - treated as a fresh database^)
+goto :freshdb
+
+:nofile
+echo   ^(no database file yet - treated as a fresh database^)
+goto :freshdb
+
+:statedata
+echo.
+echo   An existing database was found ^(persons / punches / attendance^).
+echo   Default: your data is KEPT - nothing is deleted.
+set "ASK="
+set /p "ASK=   Reset the database and load fresh DEMO data? [y/N]: "
+if /i "%ASK%"=="y" (
+    call npx tsx scripts\db-admin.ts seed --yes
+    if errorlevel 1 goto :fail
+    set "DBMODE=DEMO"
 ) else (
-    echo.
-    echo   [ERROR] Unknown database state: !DB_STATE!
-    echo           The installer only proceeds on a state it understands
-    echo           ^(DATA / EMPTY / NO_SCHEMA / NO_FILE^). Nothing was changed.
-    goto :fail
+    echo   Keeping the existing data untouched.
+    set "DBMODE=KEEP"
 )
 goto :afterdb
 
@@ -223,7 +286,7 @@ echo     [1] Empty database  ^(recommended - schema ready, no sample data^)
 echo     [2] Demo data       ^(sample organization for trying the software^)
 set "DBMODE="
 set /p "DBMODE=   Enter 1 or 2 [default 1]: "
-if "!DBMODE!"=="2" (
+if "%DBMODE%"=="2" (
     call npx tsx scripts\db-admin.ts seed --yes
     if errorlevel 1 goto :fail
     set "DBMODE=DEMO"
@@ -249,14 +312,14 @@ if errorlevel 1 (
 REM ================== done ==================
 echo.
 echo ==========================================================
-echo   INSTALLATION COMPLETE  -  HozorPlus v!APPVER!
+echo   INSTALLATION COMPLETE  -  HozorPlus v%APPVER%
 echo ==========================================================
 echo.
 echo   1.  Double-click  START.bat  to run the application
 echo   2.  The browser opens at  http://localhost:3000
-if "!DBMODE!"=="DEMO" (
+if "%DBMODE%"=="DEMO" (
     echo   3.  Demo login:  admin / admin123      ^(more in README.md^)
-) else if "!DBMODE!"=="EMPTY" (
+) else if "%DBMODE%"=="EMPTY" (
     echo   3.  First login: open the file  db\FIRST-LOGIN.txt
     echo       ^(a random admin password was generated for you^)
 ) else (
