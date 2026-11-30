@@ -72,13 +72,16 @@ jobs:
       - name: S6/S7 — seed a real personnel row (business data) and an .env secret
         shell: powershell
         run: |
-          # the DATABASE_URL INSTALL.bat itself computed and wrote to .env
+          # v1.9.1: EVERY seed statement is exit-code checked — a seed that
+          # silently failed made the later "preserved" assertion vacuous
           $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
           # a PERSONNEL row is BUSINESS data — db-admin only reports DATA for
           # business rows (persons/punches/...), so this is what makes the
           # re-install take the keep branch
           node scripts/test-db-raw.mjs "INSERT INTO Personnel (id,personnelCode,firstName,lastName,pin,qrToken,createdAt,updatedAt) VALUES ('p-e2e','E2E-1','کاربر','آزمون','9191','e2e-qr-token','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+          if ($LASTEXITCODE -ne 0) { Write-Error "personnel seed failed (exit $LASTEXITCODE)"; exit 1 }
           node scripts/test-db-raw.mjs "INSERT INTO User (id,username,passwordHash,role,fullName,active,createdAt,updatedAt) VALUES ('u-e2e','e2e-user','x','EMPLOYEE','E2E',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+          if ($LASTEXITCODE -ne 0) { Write-Error "user seed failed (exit $LASTEXITCODE)"; exit 1 }
           Add-Content .env "SECRET_KEY=e2e-secret-12345"
           if (-not (Select-String -Path .env -Pattern 'SECRET_KEY=e2e-secret-12345' -Quiet)) { Write-Error 'secret not written'; exit 1 }
           exit 0
@@ -90,11 +93,27 @@ jobs:
       - name: S6/S7/S8 assertions — row + secret + DATA state + lock
         shell: powershell
         run: |
+          # v1.9.1 — THE V1.9.0 AUDIT FIX in this workflow: the old assertions
+          # were `$out -notmatch 'n:\s*1'` on the RAW output of test-db-raw.mjs.
+          # In v1.9.0 the SELECT was routed through $executeRawUnsafe (which
+          # SQLite rejects for row-returning statements) → the query FAILED with
+          # exit 1 and EMPTY stdout → PowerShell's -notmatch on empty/`$null`
+          # silently evaluated falsy → the step stayed GREEN while it had
+          # verified NOTHING (proven in the v1.9.0 run logs). The assertions
+          # below are exit-code checked AND parse the exact RAW_JSON count.
+          function Assert-RawCount([string]$Sql, [int]$Expect, [string]$What) {
+            $out = @(node scripts/test-db-raw.mjs $Sql)
+            if ($LASTEXITCODE -ne 0) { Write-Error "$What query FAILED (exit $LASTEXITCODE): $Sql`n$($out -join "`n")"; exit 1 }
+            $joined = $out -join ' '
+            $m = [regex]::Match($joined, '"n"\s*:\s*(\d+)')
+            if (-not $m.Success) { Write-Error "$What — no count in RAW_JSON output: $joined"; exit 1 }
+            $n = [int]$m.Groups[1].Value
+            if ($n -ne $Expect) { Write-Error "$What — expected exactly $Expect row(s), got $n: $joined"; exit 1 }
+            Write-Host "  OK $What = $n"
+          }
           $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
-          $outP = node scripts/test-db-raw.mjs "SELECT COUNT(*) AS n FROM Personnel WHERE personnelCode='E2E-1'"
-          if ($outP -notmatch 'n:\s*1') { Write-Error "personnel row lost: $outP"; exit 1 }
-          $outU = node scripts/test-db-raw.mjs "SELECT COUNT(*) AS n FROM User WHERE username='e2e-user'"
-          if ($outU -notmatch 'n:\s*1') { Write-Error "user row lost: $outU"; exit 1 }
+          Assert-RawCount "SELECT COUNT(*) AS n FROM Personnel WHERE personnelCode='E2E-1'" 1 'personnel row preserved'
+          Assert-RawCount "SELECT COUNT(*) AS n FROM User WHERE username='e2e-user'" 1 'user row preserved'
           if ((Get-Content .env -Raw) -notmatch 'SECRET_KEY=e2e-secret-12345') { Write-Error '.env secret lost'; exit 1 }
           if (Test-Path '.build-lock.json') { Write-Error 'lock not released after re-install'; exit 1 }
           $st = npx tsx scripts/db-admin.ts status | Select-String 'DB_STATE=DATA'
@@ -249,14 +268,29 @@ jobs:
       - name: Re-install over data (answer n) + .env + lock assertions
         shell: powershell
         run: |
+          # v1.9.1: exit-code-checked seeds + exact-count RAW_JSON assertions
+          # (the v1.9.0 `-notmatch 'n:\s*1'` pattern silently passed on the
+          # empty output of a failed query — see the install job for details)
+          function Assert-RawCount([string]$Sql, [int]$Expect, [string]$What) {
+            $out = @(node scripts/test-db-raw.mjs $Sql)
+            if ($LASTEXITCODE -ne 0) { Write-Error "$What query FAILED (exit $LASTEXITCODE): $Sql`n$($out -join "`n")"; exit 1 }
+            $joined = $out -join ' '
+            $m = [regex]::Match($joined, '"n"\s*:\s*(\d+)')
+            if (-not $m.Success) { Write-Error "$What — no count in RAW_JSON output: $joined"; exit 1 }
+            $n = [int]$m.Groups[1].Value
+            if ($n -ne $Expect) { Write-Error "$What — expected exactly $Expect row(s), got $n: $joined"; exit 1 }
+            Write-Host "  OK $What = $n"
+          }
           $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
           node scripts/test-db-raw.mjs "INSERT INTO Personnel (id,personnelCode,firstName,lastName,pin,qrToken,createdAt,updatedAt) VALUES ('p-e2e','E2E-1','کاربر','آزمون','9191','e2e-qr-token','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+          if ($LASTEXITCODE -ne 0) { Write-Error "personnel seed failed (exit $LASTEXITCODE)"; exit 1 }
           node scripts/test-db-raw.mjs "INSERT INTO User (id,username,passwordHash,role,fullName,active,createdAt,updatedAt) VALUES ('u-e2e','e2e-user','x','EMPLOYEE','E2E',1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')"
+          if ($LASTEXITCODE -ne 0) { Write-Error "user seed failed (exit $LASTEXITCODE)"; exit 1 }
           Add-Content .env "SECRET_KEY=e2e-secret-12345"
           cmd /c "install-run.bat n" | Out-Null
           if ($LASTEXITCODE -ne 0) { Write-Error "re-install failed: $LASTEXITCODE"; exit 1 }
-          $out = node scripts/test-db-raw.mjs "SELECT COUNT(*) AS n FROM Personnel WHERE personnelCode='E2E-1'"
-          if ($out -notmatch 'n:\s*1') { Write-Error "personnel row lost: $out"; exit 1 }
+          Assert-RawCount "SELECT COUNT(*) AS n FROM Personnel WHERE personnelCode='E2E-1'" 1 'personnel row preserved'
+          Assert-RawCount "SELECT COUNT(*) AS n FROM User WHERE username='e2e-user'" 1 'user row preserved'
           if ((Get-Content .env -Raw) -notmatch 'SECRET_KEY=e2e-secret-12345') { Write-Error '.env secret lost'; exit 1 }
           if (Test-Path '.build-lock.json') { Write-Error 'lock not released'; exit 1 }
           if (-not (Test-Path '.next\standalone\server.js')) { Write-Error 'no standalone build'; exit 1 }
