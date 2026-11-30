@@ -106,9 +106,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { Write-Error "$What query FAILED (exit $LASTEXITCODE): $Sql`n$($out -join "`n")"; exit 1 }
             $joined = $out -join ' '
             $m = [regex]::Match($joined, '"n"\s*:\s*(\d+)')
-            if (-not $m.Success) { Write-Error "$What — no count in RAW_JSON output: $joined"; exit 1 }
+            if (-not $m.Success) { Write-Error "$What - no count in RAW_JSON output: $joined"; exit 1 }
             $n = [int]$m.Groups[1].Value
-            if ($n -ne $Expect) { Write-Error "$What — expected exactly $Expect row(s), got $n: $joined"; exit 1 }
+            if ($n -ne $Expect) { Write-Error "$What - expected exactly $Expect row(s), got ${n} | raw: $joined"; exit 1 }
             Write-Host "  OK $What = $n"
           }
           $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
@@ -276,9 +276,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { Write-Error "$What query FAILED (exit $LASTEXITCODE): $Sql`n$($out -join "`n")"; exit 1 }
             $joined = $out -join ' '
             $m = [regex]::Match($joined, '"n"\s*:\s*(\d+)')
-            if (-not $m.Success) { Write-Error "$What — no count in RAW_JSON output: $joined"; exit 1 }
+            if (-not $m.Success) { Write-Error "$What - no count in RAW_JSON output: $joined"; exit 1 }
             $n = [int]$m.Groups[1].Value
-            if ($n -ne $Expect) { Write-Error "$What — expected exactly $Expect row(s), got $n: $joined"; exit 1 }
+            if ($n -ne $Expect) { Write-Error "$What - expected exactly $Expect row(s), got ${n} | raw: $joined"; exit 1 }
             Write-Host "  OK $What = $n"
           }
           $env:DATABASE_URL = (Select-String -Path .env -Pattern '^DATABASE_URL=(.+)$').Matches[0].Groups[1].Value.Trim()
