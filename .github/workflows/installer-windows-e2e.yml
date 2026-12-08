@@ -481,9 +481,11 @@ jobs:
           $dir = 'C:\Ho!zor Plus\Installer (E2e)'
           $fail = @()
           # the installer's generated admin credential lives in FIRST-LOGIN.txt
+          # FIRST-LOGIN.txt carries PERSIAN labels:
+          #   'نام کاربری: admin'  /  'رمز عبور:  <password>'
           $cred = Get-Content "$dir\db\FIRST-LOGIN.txt" -Raw
-          if ($cred -notmatch '(?<user>admin\S*)\s+(?<pass>\S+)') { Write-Error 'cannot read FIRST-LOGIN.txt'; exit 1 }
-          $user = $Matches.user; $pass = $Matches.pass
+          if ($cred -notmatch 'رمز عبور:\s*(\S+)') { Write-Error 'cannot read FIRST-LOGIN.txt (password line)'; exit 1 }
+          $user = 'admin'; $pass = $Matches[1]
           Write-Host "credential file read (user: $user)"
           # START.bat opens a console; run the LAUNCHER (start-windows.js) in a
           # detached background process instead — same code path, no window.
@@ -510,10 +512,15 @@ jobs:
             if (-not $loginOk) { $fail += 'login with the installer-generated credential FAILED (launcher opened a different database?)' }
           }
           # exactly ONE database file; no percent-encoded junk names anywhere
-          $dbs = Get-ChildItem "$dir" -Recurse -Filter *.db -File | Select-Object -ExpandProperty FullName
-          if ($dbs.Count -ne 1 -or $dbs[0] -ne "$dir\db\custom.db") { $fail += "expected exactly one db at db\custom.db, found: $($dbs -join ' | ')" }
-          $junk = Get-ChildItem 'C:\' -Directory | Where-Object { $_.Name -match '%' }
-          if ($junk) { $fail += "percent-encoded junk directory at drive root: $($junk.Name -join ', ')" }
+          # the app's database lives in db\ — search THERE (and the install root
+          # level); node_modules may legitimately contain unrelated .db files
+          $dbs = @(Get-ChildItem "$dir\db" -Recurse -Filter *.db -File | Select-Object -ExpandProperty FullName)
+          $rootDb = @(Get-ChildItem "$dir" -Filter *.db -File)
+          if ($dbs.Count -ne 1 -or $dbs[0] -ne "$dir\db\custom.db" -or $rootDb.Count -gt 0) { $fail += "expected exactly one db at db\custom.db, found: $($dbs -join ' | ') (+$($rootDb.Count) at root)" }
+          # junk directories: check the INSTALL TREE (a C:\-wide scan would
+          # flag unrelated runner artifacts)
+          $junk = Get-ChildItem $dir -Recurse -Directory | Where-Object { $_.Name -match '%' } | Select-Object -First 3
+          if ($junk) { $fail += "percent-encoded junk directory in the install tree: $($junk.Name -join ', ')" }
           # stop the launcher tree
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
