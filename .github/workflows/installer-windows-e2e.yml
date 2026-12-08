@@ -400,6 +400,12 @@ jobs:
           cmd /c ".\INSTALL.bat < s11-answers.txt > install-run.log 2>&1"
           $code = $LASTEXITCODE
           $log = Get-Content install-run.log -Raw
+          # diagnostics: the log tail + the answers bytes (CRLF visibility)
+          Write-Host '--- install-run.log (tail 60) ---'
+          Get-Content install-run.log -Tail 60
+          Write-Host '--- s11-answers.txt (hex head) ---'
+          $bytes = [System.IO.File]::ReadAllBytes('s11-answers.txt')[0..40]
+          Write-Host (($bytes | ForEach-Object { $_.ToString('X2') }) -join ' ')
           Write-Host "exit code: $code"
           if ($code -eq 0) { Write-Error 'install must FAIL after 5 invalid answers'; exit 1 }
           if ($log -notmatch [regex]::Escape('The answer was not understood')) { Write-Error 'the invalid-answer guidance message is missing'; exit 1 }
