@@ -1,0 +1,83 @@
+# v1.9.3 — UI Browser E2E + the v1.9.3 engine/backend suites, on every push
+# to develop. Complements installer-matrix.yml (install stages), the REAL
+# Windows installer E2E (installer-windows-e2e.yml — INSTALL.bat end to end
+# from C:\Ho!zor Plus\Installer (E2e)) and calendar-live-check.yml.
+#
+# This workflow proves, on the LIVE built app (headless Chromium):
+#   * every table-bearing view renders with aligned header/body columns at
+#     1366x768, 1920x1080 and 375x812 (task §1.4/§11)
+#   * the 3-state smart sorting cycle works on the real daily table (§2)
+#   * the status-color legend exists ONLY in the daily tab (§3)
+#   * the payroll module and SMS settings views render (§7/§9)
+#   * the §1.1 database-path E2E: the REAL launcher boots from a path with
+#     spaces/!/parens and opens the installer's database (no second .db)
+# plus the mandatory engine suites (attendance, direction, payroll, SMS).
+#
+# NO step may hide a failure (no || true, no swallowed exit codes); every
+# step's name states exactly what it proves.
+name: ui-browser-e2e
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+jobs:
+  ui:
+    name: ubuntu · node 24 · build + engine suites + browser E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund --ignore-scripts=false
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: TypeScript — zero errors
+        run: npx tsc --noEmit
+
+      - name: ESLint — the whole repo
+        run: npm run lint
+
+      - name: Attendance engine suite (196 assertions — §4/§5/§6 + effective direction)
+        run: npx tsx scripts/test-attendance.ts
+
+      - name: Direction suite (NP756+ semantics + §1.3 chain)
+        run: npx tsx scripts/test-direction.ts
+
+      - name: Payroll suite (engine + rules/runs/sick-leave — §7/§10)
+        run: npx tsx scripts/test-payroll.ts
+
+      - name: SMS suite (ParsGreen client per the official docs + outbox dedupe/backoff — §9)
+        run: npx tsx scripts/test-sms.ts
+
+      - name: Attendance DB suite (upgrade chain incl. migrate-v1.9.3 — §1.2/§13)
+        run: npx tsx scripts/test-attendance-db.ts
+
+      - name: Production build (standalone)
+        run: npm run build
+
+      - name: Database-path E2E — REAL launcher boot from 'Ho!zor Plus/Installer (E2e)' (§1.1)
+        run: node scripts/test-dburl-e2e.mjs
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: UI Browser E2E — 3 resolutions, all table views, sorting, colors, payroll/SMS (§1.4/§2/§3/§11)
+        run: node scripts/verify-ui-v193.mjs
+
+      - name: Upload UI screenshots (evidence)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-evidence-v193
+          path: /tmp/v193-e2e/
+          if-no-files-found: warn

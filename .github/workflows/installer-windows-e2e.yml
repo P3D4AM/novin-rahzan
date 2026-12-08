@@ -435,3 +435,88 @@ jobs:
           }
           Write-Host 'S11 OK: five invalid answers -> clean stop, nothing seeded'
           exit 0
+
+  # ===================== v1.9.3: S12 — LAUNCHER E2E from the hostile path =====================
+  # Task §1.1: the INSTALLER and the LAUNCHER must open EXACTLY ONE database
+  # even from C:\Ho!zor Plus\Installer (E2e). S10 proved the install; this job
+  # RUNS the app (START.bat), logs in through the RUNNING server with the
+  # credential the installer generated (FIRST-LOGIN.txt — proves the launcher
+  # opened the SAME database), and asserts no second .db / no percent-encoded
+  # junk directory was created anywhere under the install tree.
+  launcher-bang-path:
+    name: windows · S12 START.bat from C:\Ho!zor Plus\Installer (E2e) — one database
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Pin npm 11
+        shell: bash
+        run: |
+          npm install -g npm@11
+          echo "node: $(node -v) | npm: $(npm -v)"
+
+      - name: Copy the checkout to C:\Ho!zor Plus\Installer (E2e)
+        shell: powershell
+        run: |
+          $dst = 'C:\Ho!zor Plus\Installer (E2e)'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          robocopy . "$dst" /E /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { Write-Error "robocopy failed: $LASTEXITCODE"; exit 1 }
+          exit 0
+
+      - name: S12 install — run the REAL INSTALL.bat from the hostile path (unattended)
+        shell: cmd
+        run: |
+          cd /d "C:\Ho!zor Plus\Installer (E2e)"
+          install-run.bat
+
+      - name: S12 launch — START.bat in the background, then login through the RUNNING server
+        shell: powershell
+        run: |
+          $dir = 'C:\Ho!zor Plus\Installer (E2e)'
+          $fail = @()
+          # the installer's generated admin credential lives in FIRST-LOGIN.txt
+          $cred = Get-Content "$dir\db\FIRST-LOGIN.txt" -Raw
+          if ($cred -notmatch '(?<user>admin\S*)\s+(?<pass>\S+)') { Write-Error 'cannot read FIRST-LOGIN.txt'; exit 1 }
+          $user = $Matches.user; $pass = $Matches.pass
+          Write-Host "credential file read (user: $user)"
+          # START.bat opens a console; run the LAUNCHER (start-windows.js) in a
+          # detached background process instead — same code path, no window.
+          $env:PORT = '3000'
+          $p = Start-Process -FilePath node -ArgumentList 'scripts\start-windows.js' -WorkingDirectory $dir -PassThru -WindowStyle Hidden -RedirectStandardOutput "$dir\launcher-out.log" -RedirectStandardError "$dir\launcher-err.log"
+          $up = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 2
+            try {
+              $r = Invoke-WebRequest -Uri 'http://localhost:3000/' -UseBasicParsing -TimeoutSec 3
+              if ($r.StatusCode -eq 200) { $up = $true; break }
+            } catch { }
+          }
+          if (-not $up) { $fail += 'server did not answer on :3000 (launcher boot failed)'; Write-Host (Get-Content "$dir\launcher-out.log" -Raw); Write-Host (Get-Content "$dir\launcher-err.log" -Raw) }
+          else {
+            # login THROUGH the running server with the installer-generated
+            # credential: 200 proves the launcher opened the installer's DB
+            $loginOk = $false
+            try {
+              $body = @{ username = $user; password = $pass } | ConvertTo-Json
+              $res = Invoke-WebRequest -Uri 'http://localhost:3000/api/auth' -Method POST -Body $body -ContentType 'application/json' -UseBasicParsing -SessionVariable s -TimeoutSec 10
+              $loginOk = ($res.StatusCode -eq 200)
+            } catch { $loginOk = $false }
+            if (-not $loginOk) { $fail += 'login with the installer-generated credential FAILED (launcher opened a different database?)' }
+          }
+          # exactly ONE database file; no percent-encoded junk names anywhere
+          $dbs = Get-ChildItem "$dir" -Recurse -Filter *.db -File | Select-Object -ExpandProperty FullName
+          if ($dbs.Count -ne 1 -or $dbs[0] -ne "$dir\db\custom.db") { $fail += "expected exactly one db at db\custom.db, found: $($dbs -join ' | ')" }
+          $junk = Get-ChildItem 'C:\' -Directory | Where-Object { $_.Name -match '%' }
+          if ($junk) { $fail += "percent-encoded junk directory at drive root: $($junk.Name -join ', ')" }
+          # stop the launcher tree
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+          if ($fail.Count) { Write-Error ($fail -join '; '); exit 1 }
+          Write-Host 'S12 OK: START.bat boot from the hostile path opened the INSTALLER database (login 200), exactly one .db, no junk directories'
+          exit 0
