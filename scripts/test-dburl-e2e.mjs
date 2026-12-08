@@ -91,6 +91,10 @@ if (SKIP_BOOT) {
     copyFileSync(path.join(ROOT, 'package.json'), path.join(APP, 'package.json'))
     writeFileSync(path.join(APP, '.env'), `DATABASE_URL=${dbUrlFromPath(DB)}\n`)
     spawnSync('cp', ['-r', path.join(ROOT, 'mini-services'), path.join(APP, 'mini-services')])
+    // a real install has node_modules (INSTALL.bat stage 2) — the realtime
+    // service resolves socket.io from it; the standalone web server keeps its
+    // own bundled copy. A symlink stands in for the installed tree.
+    spawnSync('ln', ['-s', path.join(ROOT, 'node_modules'), path.join(APP, 'node_modules')])
     spawnSync('cp', ['-r', path.join(ROOT, '.next', 'standalone'), path.join(APP, '.next-standalone')])
     mkdirSync(path.join(APP, '.next'), { recursive: true })
     spawnSync('mv', [path.join(APP, '.next-standalone'), path.join(APP, '.next', 'standalone')])
@@ -127,7 +131,7 @@ if (SKIP_BOOT) {
     const RT_PORT = String(3600 + Math.floor(Math.random() * 300))
     launcher = spawn(process.execPath, ['scripts/start-windows.js'], {
       cwd: APP,
-      env: { ...process.env, PORT, RT_PORT, NODE_ENV: 'production' },
+      env: { ...process.env, PORT, RT_PORT, RT_EMIT_PORT: String(3900 + Math.floor(Math.random() * 90)), NODE_ENV: 'production' },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let bootLog = ''
