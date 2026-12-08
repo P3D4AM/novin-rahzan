@@ -13,6 +13,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Switch } from '@/components/ui/switch'
 import { SessionUser, Bootstrap, api, Person, full_name, STATUS_COLOR } from './types'
 import { JalaliDateInput } from './jalali-ui'
+import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
 import { Plus, Search, Pencil, Trash2, Building2, Briefcase, BadgeCheck, Upload, Download, Loader2 } from 'lucide-react'
 
@@ -143,6 +144,16 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
     return Array.from(m.entries()).sort((a, b) => b[1] - a[1])
   }, [persons])
 
+  // v1.9.3 (§2): client-side smart sorting (default: name asc)
+  const { sorted, sortState, onHeaderClick } = useTableSort(persons, {
+    code: (p) => p.personnelCode,
+    person: (p) => `${p.lastName} ${p.firstName}`,
+    department: (p) => p.department?.name ?? '',
+    jobTitle: (p) => p.jobTitle?.name ?? '',
+    phone: (p) => p.phone ?? '',
+    status: (p) => p.status,
+  }, 'person', 'asc')
+
   return (
     <Tabs defaultValue="personnel" dir="rtl">
       <TabsList className="mb-4">
@@ -178,18 +189,18 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
               <Table>
                 <TableHeader className="sticky top-0 bg-background z-10">
                   <TableRow>
-                    <TableHead>کد</TableHead>
-                    <TableHead>نام و نام خانوادگی</TableHead>
-                    <TableHead className="hidden md:table-cell">دپارتمان</TableHead>
-                    <TableHead className="hidden lg:table-cell">عنوان شغلی</TableHead>
+                    <SortableHead label="کد" sortKey="code" sortState={sortState} onHeaderClick={onHeaderClick} />
+                    <SortableHead label="نام و نام خانوادگی" sortKey="person" sortState={sortState} onHeaderClick={onHeaderClick} />
+                    <SortableHead label="دپارتمان" sortKey="department" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden md:table-cell" />
+                    <SortableHead label="عنوان شغلی" sortKey="jobTitle" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden lg:table-cell" />
                     <TableHead className="hidden lg:table-cell">شیفت</TableHead>
-                    <TableHead className="hidden sm:table-cell">موبایل</TableHead>
-                    <TableHead>وضعیت</TableHead>
+                    <SortableHead label="موبایل" sortKey="phone" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden sm:table-cell" />
+                    <SortableHead label="وضعیت" sortKey="status" sortState={sortState} onHeaderClick={onHeaderClick} />
                     {isAdmin && <TableHead>عملیات</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {persons.map((p) => (
+                  {sorted.map((p) => (
                     <TableRow key={p.id} className="cursor-pointer" onClick={() => openEdit(p)}>
                       <TableCell dir="ltr" className="font-mono text-xs">{p.personnelCode}</TableCell>
                       <TableCell className="font-medium">{full_name(p)}</TableCell>
@@ -219,7 +230,7 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
                       )}
                     </TableRow>
                   ))}
-                  {persons.length === 0 && (
+                  {sorted.length === 0 && (
                     <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-10">موردی یافت نشد</TableCell></TableRow>
                   )}
                 </TableBody>

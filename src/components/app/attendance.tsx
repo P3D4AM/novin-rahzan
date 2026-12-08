@@ -18,6 +18,8 @@ import { RefreshCw, Pencil, Search, Loader2, Trash2, Plus, Calculator, CheckSqua
 import { Checkbox } from '@/components/ui/checkbox'
 import { Textarea } from '@/components/ui/textarea'
 import { useCalendar, CalendarDayBadge } from './calendar-ui'
+import { useTableSort, useServerSort, SortableHead } from './sort-utils'
+import { DAY_DISPLAY_COLOR, DAY_DISPLAY_FA, dayDisplayStatus, REVIEW_OUTCOME_FA, REVIEW_OUTCOMES } from './types'
 
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
 
@@ -127,6 +129,8 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   const [ovNote, setOvNote] = useState('')
   const [bulkReason, setBulkReason] = useState('')
   const toggleSel = (id: string) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n })
+  // v1.9.3 (§4): manager review of an abnormal day
+  const [reviewRow, setReviewRow] = useState<DailyRecordT | null>(null)
 
   // v1.9.0 — local calendar decoration for the visible range (offline-safe;
   // occasions/holidays NEVER alter the computed values shown here)
@@ -200,7 +204,20 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
     }
     return true
   })
-  const paged = filtered.slice((page - 1) * pageSize, page * pageSize)
+  // v1.9.3 (§2): smart sorting over the WHOLE filtered dataset (dates by
+  // temporal value, names with the Persian locale, empties always last),
+  // applied BEFORE pagination so every page shows the true order.
+  const { sorted, sortState, onHeaderClick } = useTableSort(filtered, {
+    date: (r) => new Date(r.date).getTime(),
+    person: (r) => `${r.person?.lastName ?? ''} ${r.person?.firstName ?? ''}`,
+    firstIn: (r) => (r.firstIn ? new Date(r.firstIn).getTime() : null),
+    lastOut: (r) => (r.lastOut ? new Date(r.lastOut).getTime() : null),
+    worked: (r) => r.workedMinutes,
+    late: (r) => r.lateMinutes,
+    ot: (r) => r.overtimeMinutes,
+    status: (r) => r.status,
+  }, 'date', 'desc')
+  const paged = sorted.slice((page - 1) * pageSize, page * pageSize)
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
 
   const totals = {
@@ -321,6 +338,17 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
         <Badge variant="secondary">روزهای غیبت: {faDigits(totals.absent)}</Badge>
       </div>
 
+      {/* v1.9.3 (§3): the color legend of the daily-work statuses — shown ONLY
+          in this tab; wraps on mobile so every chip stays readable. */}
+      <div className="rounded-lg border bg-muted/30 p-2.5">
+        <div className="text-[11px] font-medium text-muted-foreground mb-1.5">راهنمای رنگ وضعیت‌ها</div>
+        <div className="flex flex-wrap gap-1.5">
+          {(['NORMAL', 'LATE', 'EARLY', 'ABSENT', 'HOLIDAY', 'OFF', 'LEAVE_ANNUAL', 'LEAVE_SICK', 'MISSION', 'INCOMPLETE', 'PENDING', 'REVIEW'] as const).map((k) => (
+            <span key={k} className={`px-2 py-0.5 rounded-full text-[10px] ${DAY_DISPLAY_COLOR[k]}`}>{DAY_DISPLAY_FA[k]}</span>
+          ))}
+        </div>
+      </div>
+
       <Card>
         <CardContent className="p-0">
           <div className="max-h-[65vh] overflow-auto">
@@ -328,15 +356,15 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
               <TableHeader className="sticky top-0 bg-background z-10">
                 <TableRow>
                   {isAdmin && <TableHead className="w-8"><Checkbox checked={paged.length > 0 && paged.every((r) => selected.has(r.id))} onCheckedChange={(v) => (v ? setSelected(new Set(paged.map((r) => r.id))) : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>}
-                  <TableHead>تاریخ</TableHead>
-                  <TableHead>پرسنل</TableHead>
+                  <SortableHead label="تاریخ" sortKey="date" sortState={sortState} onHeaderClick={onHeaderClick} />
+                  <SortableHead label="پرسنل" sortKey="person" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <TableHead className="hidden md:table-cell">شیفت</TableHead>
-                  <TableHead>ورود</TableHead>
-                  <TableHead>خروج</TableHead>
-                  <TableHead>کارکرد</TableHead>
-                  <TableHead className="hidden sm:table-cell">تأخیر</TableHead>
-                  <TableHead className="hidden sm:table-cell">اضافه‌کاری</TableHead>
-                  <TableHead>وضعیت</TableHead>
+                  <SortableHead label="ورود" sortKey="firstIn" sortState={sortState} onHeaderClick={onHeaderClick} />
+                  <SortableHead label="خروج" sortKey="lastOut" sortState={sortState} onHeaderClick={onHeaderClick} />
+                  <SortableHead label="کارکرد" sortKey="worked" sortState={sortState} onHeaderClick={onHeaderClick} />
+                  <SortableHead label="تأخیر" sortKey="late" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden sm:table-cell" />
+                  <SortableHead label="اضافه‌کاری" sortKey="ot" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden sm:table-cell" />
+                  <SortableHead label="وضعیت" sortKey="status" sortState={sortState} onHeaderClick={onHeaderClick} />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -361,8 +389,25 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                     <TableCell className="hidden sm:table-cell text-xs">{r.lateMinutes ? <span className="text-orange-600">{durationFa(r.lateMinutes)}</span> : '—'}</TableCell>
                     <TableCell className="hidden sm:table-cell text-xs">{r.overtimeMinutes ? <span className="text-teal-600">{durationFa(r.overtimeMinutes)}</span> : '—'}</TableCell>
                     <TableCell>
-                      <span className={`px-2 py-0.5 rounded-full text-[11px] ${STATUS_COLOR[r.status] ?? ''}`}>{STATUS_FA[r.status] ?? r.status}</span>
+                      {/* v1.9.3 (§3): the status cell is colored by the DISPLAY
+                          status (delay/early/sick-annual separation/review) — each
+                          cell keeps its own color, never a whole-row wash. */}
+                      {(() => {
+                        const ds = dayDisplayStatus({ status: r.status, lateMinutes: r.lateMinutes, earlyLeaveMinutes: r.earlyLeaveMinutes, leaveTypeSick: (r.leaveType as { isSick?: boolean } | null)?.isSick })
+                        return <span className={`px-2 py-0.5 rounded-full text-[11px] ${DAY_DISPLAY_COLOR[ds]}`} title={DAY_DISPLAY_FA[ds]}>{DAY_DISPLAY_FA[ds]}</span>
+                      })()}
                       {r.leaveMinutes > 0 && r.status !== 'LEAVE' && <div className="text-[10px] text-amber-600 mt-0.5">مرخصی {durationFa(r.leaveMinutes)}</div>}
+                      {r.reviewStatus === 'NEEDED' && (
+                        <span className="mt-0.5 inline-flex items-center gap-1">
+                          <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-fuchsia-100 text-fuchsia-800 dark:bg-fuchsia-900 dark:text-fuchsia-200">نیازمند بازبینی</span>
+                          {isAdmin && <Button variant="ghost" size="sm" className="h-6 px-2 text-[10px]" onClick={() => setReviewRow(r)}>بازبینی</Button>}
+                        </span>
+                      )}
+                      {r.reviewStatus === 'RESOLVED' && (
+                        <div className="text-[10px] text-muted-foreground mt-0.5" title={r.reviewNote ?? undefined}>
+                          بازبینی‌شده{r.reviewOutcome ? ` · ${REVIEW_OUTCOME_FA[r.reviewOutcome] ?? r.reviewOutcome}` : ''}{r.reviewedBy ? ` · ${r.reviewedBy}` : ''}
+                        </div>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -380,7 +425,118 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
           <Button variant="outline" size="sm" disabled={page >= pages} onClick={() => setPage(page + 1)}>بعدی</Button>
         </div>
       )}
+
+      <ReviewDialog row={reviewRow} onClose={() => setReviewRow(null)} onSaved={() => { setReviewRow(null); load() }} />
     </div>
+  )
+}
+
+/**
+ * v1.9.3 (§4) — the manager-review dialog of an abnormal day: shows the day's
+ * punches (with their EFFECTIVE direction + source), the engine's anomaly
+ * codes, and lets the manager record a conclusion (free text + an outcome
+ * CATEGORY chosen by the manager — the categories are suggestions, never an
+ * automatic diagnosis). Saving marks the day RESOLVED (survives recalcs).
+ */
+function ReviewDialog({ row, onClose, onSaved }: { row: DailyRecordT | null; onClose: () => void; onSaved: () => void }) {
+  const [punches, setPunches] = useState<Array<{ id: string; timestamp: string; effectiveDirection?: string | null; directionSource?: string | null; deviceDirection?: string | null; source: string }>>([])
+  const [note, setNote] = useState('')
+  const [outcome, setOutcome] = useState('')
+  const [busy, setBusy] = useState(false)
+  const { toast } = useToast()
+
+  useEffect(() => {
+    if (!row) return
+    setNote(row.reviewNote ?? '')
+    setOutcome(row.reviewOutcome ?? '')
+    const dayKey = row.date.slice(0, 10)
+    api<{ punches: typeof punches }>(`/api/punches?from=${dayKey}&to=${dayKey}&personId=${row.personId}&pageSize=100`)
+      .then((res) => setPunches(res.punches))
+      .catch(() => setPunches([]))
+  }, [row])
+
+  if (!row) return null
+  const anomalies = (row.note ?? '').split('|').filter(Boolean)
+
+  const save = async (clear: boolean) => {
+    setBusy(true)
+    try {
+      await api('/api/attendance', {
+        method: 'PUT',
+        body: JSON.stringify(clear ? { id: row.id, action: 'clear-review' } : { id: row.id, action: 'review', note: note.trim() || null, outcome: outcome || null }),
+      })
+      toast({ title: clear ? 'بازبینی پاک شد' : 'نتیجهٔ بازبینی ثبت شد', description: 'در AuditLog ثبت شد و در بازمحاسبه‌های بعدی حفظ می‌شود.' })
+      onSaved()
+    } catch (err) {
+      toast({ title: 'خطا در ثبت بازبینی', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setBusy(false) }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => { if (!o && !busy) onClose() }}>
+      <DialogContent dir="rtl" className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>بازبینی روز {gregKeyToJalali(row.date)} — {full_name(row.person)}</DialogTitle>
+        </DialogHeader>
+        <div className="text-sm space-y-3">
+          <div className="grid grid-cols-2 gap-2 text-xs">
+            <div className="rounded-md border p-2">وضعیت: <b>{STATUS_FA[row.status] ?? row.status}</b></div>
+            <div className="rounded-md border p-2">کارکرد: <b>{durationFa(row.workedMinutes)}</b></div>
+            <div className="rounded-md border p-2">اولین ورود: <b>{faTime(row.firstIn)}</b></div>
+            <div className="rounded-md border p-2">آخرین خروج: <b>{faTime(row.lastOut)}</b></div>
+          </div>
+          {anomalies.length > 0 && (
+            <div className="rounded-md bg-fuchsia-500/10 border border-fuchsia-500/30 p-2 text-xs leading-5">
+              کدهای موتور برای این روز: <span dir="ltr" className="font-mono">{anomalies.join(' | ')}</span>
+              <div className="text-[10px] text-muted-foreground mt-1">این‌ها توصیف دادهٔ خام‌اند؛ علت واقعی را مدیر تعیین می‌کند (هیچ قضاوت خودکاری انجام نمی‌شود).</div>
+            </div>
+          )}
+          <div className="rounded-md border p-2">
+            <div className="text-xs font-medium mb-1.5">ترددهای این روز ({faDigits(punches.length)})</div>
+            <div className="space-y-1 max-h-40 overflow-auto">
+              {punches.map((pu) => (
+                <div key={pu.id} className="flex items-center justify-between text-xs">
+                  <span dir="ltr" className="font-mono">{faTime(pu.timestamp)}</span>
+                  <span className="flex items-center gap-1.5">
+                    <span className={`px-1.5 py-0.5 rounded-full text-[10px] ${pu.effectiveDirection === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : pu.effectiveDirection === 'OUT' ? 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200' : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300'}`}>
+                      {pu.effectiveDirection === 'IN' ? 'ورود' : pu.effectiveDirection === 'OUT' ? 'خروج' : 'نامشخص'}
+                    </span>
+                    <span className="text-[10px] text-muted-foreground">
+                      {pu.directionSource === 'DEVICE' ? 'دستگاه' : pu.directionSource === 'SEQUENCE' ? 'الگوریتم ترتیبی' : ''}
+                    </span>
+                  </span>
+                </div>
+              ))}
+              {punches.length === 0 && <div className="text-xs text-muted-foreground">ترددی در این روز ثبت نشده است.</div>}
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <Label className="text-xs">نتیجهٔ بررسی (انتخاب مدیر — موارد پیشنهادی، نه تشخیص خودکار)</Label>
+            <Select value={outcome} onValueChange={setOutcome}>
+              <SelectTrigger><SelectValue placeholder="انتخاب کنید" /></SelectTrigger>
+              <SelectContent>
+                {REVIEW_OUTCOMES.map((k) => <SelectItem key={k} value={k}>{REVIEW_OUTCOME_FA[k]}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1.5">
+            <Label className="text-xs">توضیح و نتیجهٔ بررسی مدیر</Label>
+            <textarea
+              className="w-full min-h-20 rounded-md border border-input bg-background px-3 py-2 text-sm"
+              dir="rtl"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="شرح رویداد، تصمیم نهایی و اقدام اصلاحی…"
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onClose()} disabled={busy}>انصراف</Button>
+          {row.reviewStatus === 'RESOLVED' && <Button variant="outline" onClick={() => save(true)} disabled={busy}>پاک‌کردن بازبینی</Button>}
+          <Button onClick={() => save(false)} disabled={busy} className="gap-1.5">{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null} ثبت نتیجه</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -414,11 +570,13 @@ function BulkReasonField({ value, onChange, placeholder }: { value: string; onCh
 
 /* ---------------- raw punches ---------------- */
 function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; user: SessionUser; reloadBoot: () => void; dataVersion?: number }) {
-  const [punches, setPunches] = useState<Array<{ id: string; personId: string; timestamp: string; direction: string; deviceDirection?: string | null; source: string; edited: boolean; editReason?: string | null; person?: { firstName: string; lastName: string; personnelCode: string } }>>([])
+  const [punches, setPunches] = useState<Array<{ id: string; personId: string; timestamp: string; direction: string; deviceDirection?: string | null; effectiveDirection?: string | null; directionSource?: string | null; source: string; edited: boolean; editReason?: string | null; person?: { firstName: string; lastName: string; personnelCode: string } }>>([])
   const [total, setTotal] = useState(0)
   const [q, setQ] = useState('')
   const [source, setSource] = useState('all')
   const [page, setPage] = useState(1)
+  // v1.9.3 (§2): server-side sorting — the API orders the FULL filtered set
+  const { sortState, onHeaderClick } = useServerSort('timestamp', 'desc')
   const [loading, setLoading] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
   const [editPunch, setEditPunch] = useState<{ id: string; personId: string; timestamp: string } | null>(null)
@@ -441,12 +599,12 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
   const load = async () => {
     setLoading(true)
     try {
-      const res = await api<{ punches: typeof punches; total: number }>(`/api/punches?from=${range.from}&to=${range.to}&q=${encodeURIComponent(q)}&source=${source === 'all' ? '' : source}&page=${page}&pageSize=${pageSize}`)
+      const res = await api<{ punches: typeof punches; total: number }>(`/api/punches?from=${range.from}&to=${range.to}&q=${encodeURIComponent(q)}&source=${source === 'all' ? '' : source}&page=${page}&pageSize=${pageSize}&sortBy=${sortState.key}&sortDir=${sortState.dir}`)
       setPunches(res.punches)
       setTotal(res.total)
     } finally { setLoading(false) }
   }
-  useEffect(() => { load()   }, [q, source, page, range])
+  useEffect(() => { load()   }, [q, source, page, range, sortState])
   // v1.4.3: live refresh on device-sync (no manual page reload)
   useEffect(() => { load()   }, [dataVersion])
 
@@ -551,10 +709,10 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
               <TableHeader className="sticky top-0 bg-background z-10">
                 <TableRow>
                   {isAdmin && <TableHead className="w-8"><Checkbox checked={punches.length > 0 && punches.every((p) => selected.has(p.id))} onCheckedChange={(v) => (v ? selAllPage() : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>}
-                  <TableHead>زمان</TableHead>
-                  <TableHead>پرسنل</TableHead>
-                  <TableHead>نوع</TableHead>
-                  <TableHead>منبع</TableHead>
+                  <SortableHead label="زمان" sortKey="timestamp" sortState={sortState} onHeaderClick={onHeaderClick} />
+                  <SortableHead label="پرسنل" sortKey="person" sortState={sortState} onHeaderClick={onHeaderClick} />
+                  <SortableHead label="جهت مؤثر" sortKey="direction" sortState={sortState} onHeaderClick={onHeaderClick} />
+                  <SortableHead label="منبع" sortKey="source" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <TableHead>یادداشت</TableHead>
                   {isAdmin && <TableHead>عملیات</TableHead>}
                 </TableRow>
@@ -570,25 +728,28 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
                     </TableCell>
                     <TableCell className="font-medium text-sm">{full_name(p.person)}</TableCell>
                     <TableCell>
-                      {/* v1.9.2 — the displayed direction is the DEVICE-REPORTED value
-                          (PunchRecord.deviceDirection, mapped with the vendor's own
-                          semantics — src/lib/direction.ts) when the protocol provided
-                          one, else the engine direction. A device that reports no
-                          direction for a record (SBXPC classic frames, unrecognized
-                          statuses) shows «نامشخص» honestly — never a fabricated
-                          ورود/خروج; the pairing layer derives pairs positionally
-                          for computation without writing a direction. Note: the
-                          NP756+ is a single-reader clock that reports ورود (IN) for
-                          EVERY punch (918/918 in the vendor's own runtime log) —
-                          the effective in/out of a day comes from the pairing in
-                          «کارکرد روزانه», not from this per-record value. */}
+                      {/* v1.9.3 (§1.3): the EFFECTIVE direction — derived from the
+                          REAL pairing algorithm (pair-IN → ورود, pair-OUT → خروج,
+                          open session → ورود, unpaired → نامشخص). The SOURCE badge
+                          says HOW it was determined: دستگاه (the device's own value
+                          agrees) or الگوریتم ترتیبی (software inference — e.g. an
+                          NP756+ out-punch whose device value still says IN). The raw
+                          device value stays available via the tooltip. */}
                       {(() => {
-                        const d = p.deviceDirection ?? p.direction
+                        const d = p.effectiveDirection
+                        const srcFa = p.directionSource === 'DEVICE' ? 'دستگاه' : p.directionSource === 'SEQUENCE' ? 'الگوریتم ترتیبی' : ''
+                        const devFa = p.deviceDirection === 'IN' ? 'ورود' : p.deviceDirection === 'OUT' ? 'خروج' : ''
                         return (
-                          <span className={`px-2 py-0.5 rounded-full text-[11px] ${d === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : d === 'OUT' ? 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200' : 'bg-gray-100 dark:bg-gray-800'}`}>
-                            {d === 'IN' ? 'ورود' : d === 'OUT' ? 'خروج' : (
-                              <span title="این رکورد از دستگاه جهت ورود/خروج نیامده است (پروتکل آن را گزارش نمی‌دهد)؛ جهت در محاسبات از جفت‌بندی ترددها تعیین می‌شود، نه ذخیره‌شده">نامشخص</span>
-                            )}
+                          <span className="flex flex-col items-start gap-0.5">
+                            <span className={`px-2 py-0.5 rounded-full text-[11px] ${d === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : d === 'OUT' ? 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200' : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300'}`}>
+                              {d === 'IN' ? 'ورود' : d === 'OUT' ? 'خروج' : (
+                                <span title="این تردد در هیچ جفت معتبری قرار نگرفته است (تکراری/یتیم/ناقص) — جهت با اطمینان اعلام نمی‌شود">نامشخص</span>
+                              )}
+                            </span>
+                            <span className="flex items-center gap-1 text-[9px] text-muted-foreground">
+                              {srcFa && <span className="px-1 rounded bg-muted" title={p.directionSource === 'SEQUENCE' ? 'جهت از الگوریتم جفت‌بندی نرم‌افزار به دست آمده است، نه از خود دستگاه' : 'جهت از خود دستگاه گزارش شده و با جفت‌بندی تأیید شده است'}>{srcFa}</span>}
+                              {devFa && <span title="مقدار خام گزارش‌شده توسط دستگاه">{devFa}</span>}
+                            </span>
                           </span>
                         )
                       })()}
@@ -768,6 +929,8 @@ const MATCH_FA: Record<string, string> = { MATCHED: 'تطبیق‌شده', UNMAT
 const REJECT_FA: Record<string, string> = { INVALID_TIMESTAMP: 'مهر زمانی نامعتبر' }
 
 function RawPunchTab({ dataVersion }: { dataVersion?: number }) {
+  // v1.9.3 (§2): server-side sorting of the raw-punch table
+  const { sortState: rawSort, onHeaderClick: onRawHeaderClick } = useServerSort('punchTime', 'desc')
   const { toast } = useToast()
   const [range, setRange] = useState<RangeSel>({ preset: 'd7', ...rangeForPreset('d7') })
   const [view, setView] = useState<'all' | 'unmatched' | 'ambiguous' | 'rejected' | 'deleted'>('all')
@@ -804,7 +967,7 @@ function RawPunchTab({ dataVersion }: { dataVersion?: number }) {
         setAmbiguousCount(0)
       } else {
         const flag = view === 'unmatched' ? '&unmatched=1' : view === 'ambiguous' ? '&ambiguous=1' : view === 'deleted' ? '&deleted=1' : ''
-        const res = await api<{ rawPunches: RawPunchRow[]; total: number; unmatchedCount: number; ambiguousCount: number }>(`/api/raw-punches?${qs}${flag}`)
+        const res = await api<{ rawPunches: RawPunchRow[]; total: number; unmatchedCount: number; ambiguousCount: number }>(`/api/raw-punches?${qs}${flag}&sortBy=${rawSort.key}&sortDir=${rawSort.dir}`)
         setRows(res.rawPunches)
         setRejectedRows([])
         setTotal(res.total)
@@ -815,7 +978,7 @@ function RawPunchTab({ dataVersion }: { dataVersion?: number }) {
       toast({ title: 'خطا در دریافت ترددهای خام', description: err instanceof Error ? err.message : '', variant: 'destructive' })
     } finally { setLoading(false) }
   }
-  useEffect(() => { load(); setSelected(new Set()) }, [range, view, page, serial])
+  useEffect(() => { load(); setSelected(new Set()) }, [range, view, page, serial, rawSort])
   useEffect(() => { load() }, [dataVersion])
 
   const runBulkDelete = async () => {
@@ -898,7 +1061,7 @@ function RawPunchTab({ dataVersion }: { dataVersion?: number }) {
                 <TableHeader className="sticky top-0 bg-background z-10">
                   <TableRow>
                     <TableHead className="w-8"><Checkbox checked={rows.length > 0 && rows.every((r) => selected.has(r.id))} onCheckedChange={(v) => (v ? setSelected(new Set(rows.map((r) => r.id))) : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>
-                    <TableHead>زمان دستگاه</TableHead><TableHead>شماره پرسنلی دستگاه</TableHead><TableHead>وضعیت تطبیق</TableHead>
+                    <SortableHead label="زمان دستگاه" sortKey="punchTime" sortState={rawSort} onHeaderClick={onRawHeaderClick} /><SortableHead label="شماره پرسنلی دستگاه" sortKey="enroll" sortState={rawSort} onHeaderClick={onRawHeaderClick} /><SortableHead label="وضعیت تطبیق" sortKey="match" sortState={rawSort} onHeaderClick={onRawHeaderClick} />
                     <TableHead>پرسنل نرم‌افزار</TableHead><TableHead>پروتکل</TableHead><TableHead>مقادیر خام</TableHead>
                   </TableRow>
                 </TableHeader>

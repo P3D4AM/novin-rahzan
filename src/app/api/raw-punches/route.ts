@@ -78,12 +78,24 @@ export async function GET(req: NextRequest) {
     }
     const unmatchedWhere = { ...serialFilter, ...windowFilter, ...tombstoneFilter, matchStatus: 'UNMATCHED' }
     const ambiguousWhere = { ...serialFilter, ...windowFilter, ...tombstoneFilter, matchStatus: 'UNMATCHED', matchNote: { not: null } }
+    // v1.9.3 (§2): server-side sorting over the full filtered set (bounded to
+    // 2000 rows like the other read paths), then pagination.
+    const rawSort = sp.get('sortBy') ?? ''
+    const rawDir = sp.get('sortDir') === 'asc' ? 'asc' : 'desc'
+    const SORTABLE_RAW = {
+      punchTime: (a: { punchTime: Date }, b: { punchTime: Date }) => a.punchTime.getTime() - b.punchTime.getTime(),
+      serial: (a: { deviceSerial: string }, b: { deviceSerial: string }) => a.deviceSerial.localeCompare(b.deviceSerial, 'fa'),
+      enroll: (a: { enrollNumber: string }, b: { enrollNumber: string }) => a.enrollNumber.localeCompare(b.enrollNumber, 'en'),
+      match: (a: { matchStatus: string; matchNote: string | null }, b: { matchStatus: string; matchNote: string | null }) =>
+        `${a.matchStatus}${a.matchNote ?? ''}`.localeCompare(`${b.matchStatus}${b.matchNote ?? ''}`, 'en'),
+    } as const
+    const sortKey = (rawSort in SORTABLE_RAW ? rawSort : 'punchTime') as keyof typeof SORTABLE_RAW
     const [rows, total, unmatchedCount, ambiguousCount] = await Promise.all([
       db.rawPunch.findMany({
         where,
         orderBy: { punchTime: 'desc' },
-        take,
-        skip,
+        take: Math.min(2000, skip + take), // sort window covers the requested page, capped
+        skip: 0,
         select: {
           id: true,
           deviceSerial: true,
@@ -111,7 +123,11 @@ export async function GET(req: NextRequest) {
       db.rawPunch.count({ where: unmatchedWhere }),
       db.rawPunch.count({ where: ambiguousWhere }),
     ])
-    return NextResponse.json({ rawPunches: rows, total, unmatchedCount, ambiguousCount })
+    const cmpRaw = SORTABLE_RAW[sortKey]
+    const sortedRows = [...rows].sort((a, b) => (rawDir === 'asc' ? cmpRaw(a, b) : -cmpRaw(a, b)))
+    const pagedRows = sortedRows.slice(skip, skip + take)
+
+    return NextResponse.json({ rawPunches: pagedRows, total, unmatchedCount, ambiguousCount })
   } catch (err) {
     return fail(err)
   }

@@ -22,6 +22,7 @@ import { MonthPicker, monthGrid, monthLabel, WEEKDAY_HEADERS, faDigits, JalaliDa
 // holds an unparseable draft.
 import { crossesMidnight, shiftSegmentSpan, validateShiftSegments, setDraftValidity, hasInvalidDrafts, type DraftValidityMap } from '@/lib/shift-time'
 import { useToast } from '@/hooks/use-toast'
+import { useTableSort, SortableHead } from './sort-utils'
 import { Plus, Trash2, Pencil, Repeat, CalendarDays, Loader2, Sparkles } from 'lucide-react'
 import { toGregorian } from 'jalaali-js'
 
@@ -64,6 +65,10 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
   const newSeg = () => ({ _id: ++segUid.current, startMin: 480, endMin: 720, breakMin: 0 })
   const blankForm = () => ({
     name: '', color: COLORS[0], type: 'FIXED', lateGraceMin: 10, earlyGraceMin: 10, overtimeEligible: true,
+    // v1.9.3 (§5/§6): tolerance rules (threshold gates activation, coefficient
+    // multiplies the FULL real delay) + per-shift OT threshold ('' = global)
+    lateRuleEnabled: true, lateMultiplier: 1, earlyRuleEnabled: true, earlyMultiplier: 1,
+    overtimeThresholdMin: '',
     segments: [newSeg()],
   })
   const [form, setForm] = useState(blankForm)
@@ -85,6 +90,9 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
     setForm({
       name: s.name, color: s.color, type: s.type, lateGraceMin: s.lateGraceMin, earlyGraceMin: s.earlyGraceMin,
       overtimeEligible: s.overtimeEligible,
+      lateRuleEnabled: s.lateRuleEnabled ?? true, lateMultiplier: s.lateMultiplier ?? 1,
+      earlyRuleEnabled: s.earlyRuleEnabled ?? true, earlyMultiplier: s.earlyMultiplier ?? 1,
+      overtimeThresholdMin: s.overtimeThresholdMin == null ? '' : String(s.overtimeThresholdMin),
       segments: s.segments.map((g) => ({ _id: ++segUid.current, startMin: g.startMin, endMin: g.endMin, breakMin: g.breakMin })),
     })
     setInvalidDrafts({}) // fresh ids → fresh pickers → validation starts correctly clean
@@ -106,8 +114,17 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
     }
     setSaving(true)
     try {
-      if (editing) await api('/api/shifts', { method: 'PUT', body: JSON.stringify({ id: editing, ...form }) })
-      else await api('/api/shifts', { method: 'POST', body: JSON.stringify(form) })
+      // v1.9.3 (§5/§6): tolerance rules + per-shift OT threshold (empty → null =
+      // the global ot_threshold_minutes setting); coefficients are clamped to
+      // a sane positive minimum so a cleared input can never persist 0/NaN.
+      const body = {
+        ...form,
+        lateMultiplier: form.lateMultiplier > 0 ? form.lateMultiplier : 1,
+        earlyMultiplier: form.earlyMultiplier > 0 ? form.earlyMultiplier : 1,
+        overtimeThresholdMin: form.overtimeThresholdMin.trim() === '' ? null : Number(form.overtimeThresholdMin),
+      }
+      if (editing) await api('/api/shifts', { method: 'PUT', body: JSON.stringify({ id: editing, ...body }) })
+      else await api('/api/shifts', { method: 'POST', body: JSON.stringify(body) })
       setOpen(false)
       reloadBoot()
       toast({ title: 'ذخیره شد' })
@@ -154,7 +171,9 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
                 </div>
                 <div className="flex flex-wrap gap-1.5 pt-1">
                   <Badge variant="outline" className="text-[10px]">کار مؤثر: {minutesToHM(total)}</Badge>
-                  <Badge variant="outline" className="text-[10px]">تحمل تأخیر: {faDigits(s.lateGraceMin)}د</Badge>
+                  <Badge variant="outline" className="text-[10px]">تحمل تأخیر: {faDigits(s.lateGraceMin)}د (ضریب {faDigits(s.lateMultiplier ?? 1)})</Badge>
+                  <Badge variant="outline" className="text-[10px]">تحمل تعجیل: {faDigits(s.earlyGraceMin)}د (ضریب {faDigits(s.earlyMultiplier ?? 1)})</Badge>
+                  {s.overtimeThresholdMin != null && <Badge variant="outline" className="text-[10px]">آستانهٔ اضافه‌کاری: {faDigits(s.overtimeThresholdMin)}د</Badge>}
                   {s.overtimeEligible && <Badge variant="outline" className="text-[10px]">دارای اضافه‌کاری</Badge>}
                 </div>
                 {isAdmin && (
@@ -186,11 +205,40 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
             </div>
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5"><Label>تحمل تأخیر (دقیقه)</Label><Input type="number" dir="ltr" value={form.lateGraceMin} onChange={(e) => setForm({ ...form, lateGraceMin: Number(e.target.value) })} /></div>
-              <div className="space-y-1.5"><Label>تحمل خروج زود (دقیقه)</Label><Input type="number" dir="ltr" value={form.earlyGraceMin} onChange={(e) => setForm({ ...form, earlyGraceMin: Number(e.target.value) })} /></div>
+              <div className="space-y-1.5"><Label>تحمل تعجیل (دقیقه)</Label><Input type="number" dir="ltr" value={form.earlyGraceMin} onChange={(e) => setForm({ ...form, earlyGraceMin: Number(e.target.value) })} /></div>
               <div className="space-y-1.5 flex items-end gap-2 pb-1">
                 <Switch checked={form.overtimeEligible} onCheckedChange={(v) => setForm({ ...form, overtimeEligible: v })} id="ot" />
                 <Label htmlFor="ot" className="text-xs">محاسبه اضافه‌کاری</Label>
               </div>
+            </div>
+
+            {/* v1.9.3 (§5/§6): tolerance-rule switches + coefficients + per-shift OT threshold */}
+            <div className="rounded-lg bg-muted/40 p-2.5 space-y-2.5">
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Switch checked={form.lateRuleEnabled} onCheckedChange={(v) => setForm({ ...form, lateRuleEnabled: v })} id="lateRule" />
+                  <Label htmlFor="lateRule" className="text-xs">قانون تحمل تأخیر</Label>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-xs whitespace-nowrap">ضریب محاسبهٔ تأخیر</Label>
+                  <Input type="number" dir="ltr" step="0.1" min="0.1" className="w-20" value={form.lateMultiplier} onChange={(e) => setForm({ ...form, lateMultiplier: Number(e.target.value) })} />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Switch checked={form.earlyRuleEnabled} onCheckedChange={(v) => setForm({ ...form, earlyRuleEnabled: v })} id="earlyRule" />
+                  <Label htmlFor="earlyRule" className="text-xs">قانون تحمل تعجیل</Label>
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-xs whitespace-nowrap">ضریب محاسبهٔ تعجیل</Label>
+                  <Input type="number" dir="ltr" step="0.1" min="0.1" className="w-20" value={form.earlyMultiplier} onChange={(e) => setForm({ ...form, earlyMultiplier: Number(e.target.value) })} />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Label className="text-xs whitespace-nowrap">آستانهٔ اضافه‌کاری این شیفت (دقیقه، خالی = تنظیم سراسری)</Label>
+                <Input type="number" dir="ltr" min="0" className="w-24" value={form.overtimeThresholdMin} onChange={(e) => setForm({ ...form, overtimeThresholdMin: e.target.value })} />
+              </div>
+              <p className="text-[11px] text-muted-foreground">ضریب روی کل تأخیر/تعجیل واقعی اعمال می‌شود؛ زمان تحمل فقط تعیین‌کنندهٔ فعال‌شدن قانون است.</p>
             </div>
 
             <div className="space-y-2">
@@ -592,6 +640,12 @@ function HolidaysTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => 
   const [date, setDate] = useState('')
   const [title, setTitle] = useState('')
   const [saving, setSaving] = useState(false)
+  // v1.9.3 (§2): client-side smart sorting (date desc default)
+  const { sorted, sortState, onHeaderClick } = useTableSort(boot.holidays, {
+    date: (h) => new Date(h.date).getTime(),
+    title: (h) => h.title,
+    type: (h) => h.type,
+  }, 'date', 'desc')
 
   const add = async () => {
     if (!date) { toast({ title: 'تاریخ را وارد کنید', variant: 'destructive' }); return }
@@ -617,9 +671,13 @@ function HolidaysTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => 
         </div>
         <div className="max-h-96 overflow-y-auto">
           <Table>
-            <TableHeader><TableRow><TableHead>تاریخ</TableHead><TableHead>عنوان</TableHead><TableHead>نوع</TableHead><TableHead /></TableRow></TableHeader>
+            <TableHeader className="sticky top-0 bg-background z-10"><TableRow>
+              <SortableHead label="تاریخ" sortKey="date" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <SortableHead label="عنوان" sortKey="title" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <SortableHead label="نوع" sortKey="type" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <TableHead /></TableRow></TableHeader>
             <TableBody>
-              {boot.holidays.map((h) => (
+              {sorted.map((h) => (
                 <TableRow key={h.id}>
                   <TableCell>{faDigits(h.date)}</TableCell>
                   <TableCell>{h.title}</TableCell>
@@ -631,7 +689,7 @@ function HolidaysTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => 
                   </TableCell>
                 </TableRow>
               ))}
-              {boot.holidays.length === 0 && <TableRow><TableCell colSpan={4} className="text-center text-muted-foreground py-6">تعطیلی ثبت نشده</TableCell></TableRow>}
+              {sorted.length === 0 && <TableRow><TableCell colSpan={4} className="text-center text-muted-foreground py-6">تعطیلی ثبت نشده</TableCell></TableRow>}
             </TableBody>
           </Table>
         </div>

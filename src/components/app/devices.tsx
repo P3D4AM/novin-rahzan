@@ -14,6 +14,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { SessionUser, Bootstrap, api, DeviceT } from './types'
 import { faDigits, faTime } from './jalali-ui'
+import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
 import { newDeviceFormDefaults, harmonizeTypeSelection, harmonizeProtocolSelection, serverPayloadFamilyFor, isNpProtocolFamily } from '@/lib/device-form-defaults'
 import { Plus, Trash2, Pencil, Loader2, Plug, RefreshCw, Users, Upload, Fingerprint, Wifi, WifiOff, RadioTower, Activity, Download } from 'lucide-react'
@@ -68,6 +69,12 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
   const [form, setForm] = useState<DeviceFormState>({ ...blank })
 
   const [syncRuns, setSyncRuns] = useState<Array<{ id: string; deviceId?: string | null; status: string; mode: string; sourceProtocol: string; startedAt: string; recordsNew: number; recordsDuplicate: number; recordsUnmatched: number; recordsOutOfWindow?: number; recordsAnnounced?: number | null; abnormalEnd?: boolean; retries: number; error?: string | null }>>([])
+  // v1.9.3 (§2): client-side smart sorting of the operation log (newest first)
+  const { sorted: sortedLogs, sortState: logsSort, onHeaderClick: onLogsHeaderClick } = useTableSort(logs, {
+    createdAt: (l) => new Date(l.createdAt).getTime(),
+    level: (l) => l.level,
+    message: (l) => l.message,
+  }, 'createdAt', 'desc')
   const loadLogs = async () => {
     const res = await api<{ logs: typeof logs; syncs?: typeof syncRuns }>('/api/devices?logs=1&syncs=1')
     setLogs(res.logs)
@@ -478,17 +485,21 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
             <div className="max-h-[70vh] overflow-auto">
               <Table>
                 <TableHeader className="sticky top-0 bg-background z-10">
-                  <TableRow><TableHead>زمان</TableHead><TableHead>سطح</TableHead><TableHead>پیام</TableHead></TableRow>
+                  <TableRow>
+                    <SortableHead label="زمان" sortKey="createdAt" sortState={logsSort} onHeaderClick={onLogsHeaderClick} />
+                    <SortableHead label="سطح" sortKey="level" sortState={logsSort} onHeaderClick={onLogsHeaderClick} />
+                    <SortableHead label="پیام" sortKey="message" sortState={logsSort} onHeaderClick={onLogsHeaderClick} />
+                  </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {logs.map((l) => (
+                  {sortedLogs.map((l) => (
                     <TableRow key={l.id}>
                       <TableCell className="text-xs whitespace-nowrap" dir="ltr">{faDigits(l.createdAt.slice(0, 10))} · {faTime(l.createdAt)}</TableCell>
                       <TableCell className={`text-xs font-semibold ${LEVEL_COLOR[l.level] ?? ''}`}>{l.level}</TableCell>
                       <TableCell className="text-sm">{l.message}</TableCell>
                     </TableRow>
                   ))}
-                  {logs.length === 0 && <TableRow><TableCell colSpan={3} className="text-center text-muted-foreground py-10">رکوردی نیست</TableCell></TableRow>}
+                  {sortedLogs.length === 0 && <TableRow><TableCell colSpan={3} className="text-center text-muted-foreground py-10">رکوردی نیست</TableCell></TableRow>}
                 </TableBody>
               </Table>
             </div>

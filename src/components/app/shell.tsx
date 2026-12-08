@@ -12,8 +12,7 @@ import { useToast } from '@/hooks/use-toast'
 import {
   LayoutDashboard, Users, CalendarClock, ClipboardList, Palmtree, Clock4,
   FileBarChart, Fingerprint, Bell, LogOut, Sun, Moon, Sparkles, Settings,
-  CreditCard, Monitor, Menu, X, CheckCheck,
-} from 'lucide-react'
+  CreditCard, Monitor, Menu, X, CheckCheck, Wallet } from 'lucide-react'
 
 import { DashboardView } from './dashboard'
 import { PersonnelView } from './personnel'
@@ -21,6 +20,7 @@ import { ShiftsView } from './shifts'
 import { AttendanceView } from './attendance'
 import { LeaveView, OvertimeView } from './leave'
 import { ReportsView } from './reports'
+import { PayrollView } from './payroll'
 import { DevicesView } from './devices'
 import { AssistantView } from './assistant'
 import { SettingsView } from './settings-view'
@@ -28,7 +28,7 @@ import { MyCardView } from './mycard'
 
 export type ViewId =
   | 'dashboard' | 'personnel' | 'shifts' | 'attendance' | 'leave' | 'overtime'
-  | 'reports' | 'devices' | 'assistant' | 'settings' | 'mycard'
+  | 'payroll' | 'reports' | 'devices' | 'assistant' | 'settings' | 'mycard'
 
 interface NavItem {
   id: ViewId
@@ -46,6 +46,9 @@ const NAV: NavItem[] = [
   { id: 'shifts', label: 'شیفت‌ها و تقویم', icon: CalendarClock, minRole: 'ADMIN' },
   { id: 'leave', label: 'مرخصی‌ها', icon: Palmtree },
   { id: 'overtime', label: 'اضافه‌کاری', icon: Clock4 },
+  // v1.9.3 (§7): the payroll module — ADMIN+ only (salary data never reaches
+  // lower roles; the API enforces the same boundary).
+  { id: 'payroll', label: 'حقوق و دستمزد', icon: Wallet, minRole: 'ADMIN' },
   { id: 'reports', label: 'گزارش‌ها', icon: FileBarChart, minRole: 'ADMIN' },
   { id: 'devices', label: 'دستگاه‌ها و ورود داده', icon: Fingerprint, minRole: 'ADMIN' },
   { id: 'assistant', label: 'دستیار هوشمند', icon: Sparkles, minRole: 'APPROVER' },
@@ -315,6 +318,7 @@ export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () =
               {view === 'attendance' && <AttendanceView {...viewProps} dataVersion={dataVersion} />}
               {view === 'leave' && <LeaveView {...viewProps} />}
               {view === 'overtime' && <OvertimeView {...viewProps} />}
+              {view === 'payroll' && <PayrollView {...viewProps} />}
               {view === 'reports' && <ReportsView {...viewProps} />}
               {view === 'devices' && <DevicesView {...viewProps} />}
               {view === 'assistant' && <AssistantView user={user} />}

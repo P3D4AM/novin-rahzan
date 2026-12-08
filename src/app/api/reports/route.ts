@@ -41,7 +41,9 @@ export async function GET(req: NextRequest) {
       where: { personId: { in: personIds }, date: { gte: from, lte: to }, status: 'APPROVED' },
     })
 
-    if (sp.get('export') === 'xlsx') {
+    // v1.9.3: type=attendance exports its OWN punch-level workbook inside
+    // its branch below — the early return here must not swallow it.
+    if (sp.get('export') === 'xlsx' && type !== 'attendance') {
       return exportXlsx(type, persons, byPerson, overtimeReqs, from, to)
     }
 

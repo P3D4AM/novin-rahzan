@@ -12,10 +12,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { SessionUser, Bootstrap, api, Person, ROLE_FA, full_name, Role } from './types'
-import { faDigits, jFormatFa } from './jalali-ui'
+import { faDigits, jFormatFa, faTime } from './jalali-ui'
+import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
-import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw } from 'lucide-react'
+import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users } from 'lucide-react'
 import { JalaliDatePicker } from './jalali-ui'
+import { Textarea } from '@/components/ui/textarea'
 import { categoryFa } from './calendar-ui'
 
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
@@ -29,11 +31,13 @@ const RULE_FA: Record<string, string> = {
 }
 
 export function SettingsView({ user, boot, reloadBoot }: Props) {
+  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
   return (
     <Tabs defaultValue="general" dir="rtl">
       <TabsList className="mb-4 flex-wrap">
         <TabsTrigger value="general">عمومی</TabsTrigger>
         <TabsTrigger value="notifications">اعلان‌های هوشمند</TabsTrigger>
+        {isAdmin && <TabsTrigger value="sms">تنظیمات پیامک</TabsTrigger>}
         <TabsTrigger value="users">کاربران و نقش‌ها</TabsTrigger>
         <TabsTrigger value="audit">گزارش فعالیت</TabsTrigger>
         {user.role !== 'EMPLOYEE' && <TabsTrigger value="calendar">تقویم و تعطیلات</TabsTrigger>}
@@ -41,6 +45,7 @@ export function SettingsView({ user, boot, reloadBoot }: Props) {
       </TabsList>
       <TabsContent value="general"><GeneralTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
       <TabsContent value="notifications"><RulesTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
+      {isAdmin && <TabsContent value="sms"><SmsTab /></TabsContent>}
       <TabsContent value="users"><UsersTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
       <TabsContent value="audit"><AuditTab /></TabsContent>
       {user.role !== 'EMPLOYEE' && <TabsContent value="calendar"><CalendarTab /></TabsContent>}
@@ -187,6 +192,12 @@ function UsersTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => voi
   const [saving, setSaving] = useState(false)
   const [persons, setPersons] = useState<Person[]>([])
   const [form, setForm] = useState({ username: '', password: '', role: 'EMPLOYEE', fullName: '', personnelId: '' })
+  // v1.9.3 (§2): client-side smart sorting
+  const { sorted, sortState, onHeaderClick } = useTableSort(boot.users, {
+    username: (u) => u.username,
+    fullName: (u) => u.fullName,
+    role: (u) => u.role,
+  }, 'username', 'asc')
 
   useEffect(() => { api<{ personnel: Person[] }>('/api/personnel').then((r) => setPersons(r.personnel)).catch(() => {}) }, [])
 
@@ -228,10 +239,17 @@ function UsersTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => voi
       <CardContent className="p-0">
         <Table>
           <TableHeader>
-            <TableRow><TableHead>نام کاربری</TableHead><TableHead>نام</TableHead><TableHead>نقش</TableHead><TableHead>پرسنل متصل</TableHead><TableHead>فعال</TableHead><TableHead /></TableRow>
+            <TableRow>
+              <SortableHead label="نام کاربری" sortKey="username" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <SortableHead label="نام" sortKey="fullName" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <SortableHead label="نقش" sortKey="role" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <TableHead>پرسنل متصل</TableHead>
+              <TableHead>فعال</TableHead>
+              <TableHead />
+            </TableRow>
           </TableHeader>
           <TableBody>
-            {boot.users.map((u) => (
+            {sorted.map((u) => (
               <TableRow key={u.id}>
                 <TableCell dir="ltr" className="font-mono text-xs">{u.username}</TableCell>
                 <TableCell className="text-sm">{u.fullName}</TableCell>
@@ -506,6 +524,12 @@ function AuditTab() {
     api<{ logs: typeof logs }>('/api/users').then((r) => setLogs(r.logs)).catch(() => {})
   }, [])
 
+  // v1.9.3 (§2): client-side smart sorting (newest first by default)
+  const { sorted, sortState, onHeaderClick } = useTableSort(logs, {
+    createdAt: (l) => new Date(l.createdAt).getTime(),
+    action: (l) => l.action,
+  }, 'createdAt', 'desc')
+
   const ACTION_FA: Record<string, string> = { PUNCH_CREATE: 'ثبت تردد', PUNCH_EDIT: 'ویرایش تردد', PUNCH_DELETE: 'حذف تردد' }
 
   return (
@@ -514,16 +538,20 @@ function AuditTab() {
       <CardContent className="p-0">
         <div className="max-h-[60vh] overflow-auto">
           <Table>
-            <TableHeader><TableRow><TableHead>زمان</TableHead><TableHead>عملیات</TableHead><TableHead>جزئیات</TableHead></TableRow></TableHeader>
+            <TableHeader className="sticky top-0 bg-background z-10"><TableRow>
+              <SortableHead label="زمان" sortKey="createdAt" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <SortableHead label="عملیات" sortKey="action" sortState={sortState} onHeaderClick={onHeaderClick} />
+              <TableHead>جزئیات</TableHead>
+            </TableRow></TableHeader>
             <TableBody>
-              {logs.map((l) => (
+              {sorted.map((l) => (
                 <TableRow key={l.id}>
                   <TableCell className="text-xs" dir="ltr">{faDigits(l.createdAt.replace('T', ' ').slice(0, 16))}</TableCell>
                   <TableCell className="text-sm">{ACTION_FA[l.action] ?? l.action}</TableCell>
                   <TableCell className="text-xs text-muted-foreground truncate max-w-60">{l.details ?? '—'}</TableCell>
                 </TableRow>
               ))}
-              {logs.length === 0 && <TableRow><TableCell colSpan={3} className="text-center text-muted-foreground py-8">رکوردی نیست</TableCell></TableRow>}
+              {sorted.length === 0 && <TableRow><TableCell colSpan={3} className="text-center text-muted-foreground py-8">رکوردی نیست</TableCell></TableRow>}
             </TableBody>
           </Table>
         </div>
@@ -893,6 +921,369 @@ function CalendarTab() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+    </div>
+  )
+}
+
+/* -------- SMS settings (v1.9.3 §9 — تنظیمات پیامک، parsgreen) -------- */
+interface SmsSettingsMap {
+  sms_provider?: string; sms_enabled?: string; sms_sender?: string; sms_api_key?: string
+  sms_template_in?: string; sms_template_out?: string; sms_max_attempts?: string
+}
+
+interface SmsSubscriptionRow {
+  id: string; personnelId: string; targetPhone: string; onIn: boolean; onOut: boolean; enabled: boolean
+  note?: string | null
+  personnel: { id: string; firstName: string; lastName: string; personnelCode: string }
+}
+
+interface SmsOutboxRow {
+  id: string; phone: string; body: string; direction: string; status: string
+  attempts: number; maxAttempts: number; nextAttemptAt?: string | null
+  providerMessageId?: string | null; error?: string | null; createdAt: string; sentAt?: string | null
+}
+
+const SMS_STATUS_FA: Record<string, string> = { PENDING: 'در صف', SENT: 'ارسال‌شده', FAILED: 'ناموفق', SKIPPED: 'ردشده' }
+const SMS_STATUS_COLOR: Record<string, string> = {
+  PENDING: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
+  SENT: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200',
+  FAILED: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
+  SKIPPED: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300',
+}
+
+/** Live template preview: variables → sample Persian values. */
+function smsPreview(tpl: string, direction: 'ورود' | 'خروج'): string {
+  return (tpl || '')
+    .replace(/\{\{firstName\}\}/g, 'علی')
+    .replace(/\{\{lastName\}\}/g, 'رضایی')
+    .replace(/\{\{time\}\}/g, '۰۷:۵۸')
+    .replace(/\{\{date\}\}/g, '۱۴۰۵/۰۹/۱۷')
+    .replace(/\{\{direction\}\}/g, direction)
+    .replace(/\{\{device\}\}/g, 'دفتر مرکزی')
+    .replace(/\{\{department\}\}/g, 'فروش')
+}
+
+function SmsTab() {
+  const { toast } = useToast()
+  // connection + templates (the API key is a server-side secret: the input
+  // starts EMPTY with a masked placeholder and is sent ONLY when re-typed)
+  const [sms, setSms] = useState({ sms_enabled: false, sms_sender: '', sms_template_in: '', sms_template_out: '', sms_max_attempts: '3' })
+  const [apiKey, setApiKey] = useState('')
+  const [hasKey, setHasKey] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [testPhone, setTestPhone] = useState('')
+  const [testing, setTesting] = useState(false)
+  // subscriptions
+  const [persons, setPersons] = useState<Person[]>([])
+  const [subs, setSubs] = useState<SmsSubscriptionRow[]>([])
+  const [newSub, setNewSub] = useState({ personnelId: '', phone: '' })
+  const [subBusy, setSubBusy] = useState(false)
+  // outbox history
+  const [outbox, setOutbox] = useState<SmsOutboxRow[]>([])
+  const [outboxStatus, setOutboxStatus] = useState('all')
+  const [outboxPage, setOutboxPage] = useState(1)
+  const [outboxTotal, setOutboxTotal] = useState(0)
+  const [statusCounts, setStatusCounts] = useState<Record<string, number>>({})
+  const [outboxBusy, setOutboxBusy] = useState(false)
+  const pageSize = 20
+
+  const loadSettings = async () => {
+    try {
+      const r = await api<{ settings: SmsSettingsMap }>('/api/sms/settings')
+      setSms({
+        sms_enabled: r.settings.sms_enabled === 'true',
+        sms_sender: r.settings.sms_sender ?? '',
+        sms_template_in: r.settings.sms_template_in ?? '',
+        sms_template_out: r.settings.sms_template_out ?? '',
+        sms_max_attempts: r.settings.sms_max_attempts || '3',
+      })
+      setHasKey(!!r.settings.sms_api_key)
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setLoaded(true) }
+  }
+
+  const loadSubs = async () => {
+    try {
+      const r = await api<{ items: SmsSubscriptionRow[] }>('/api/sms/subscriptions')
+      setSubs(r.items)
+    } catch { /* ignore */ }
+  }
+
+  const loadOutbox = async () => {
+    setOutboxBusy(true)
+    try {
+      const r = await api<{ items: SmsOutboxRow[]; total: number; statusCounts: Record<string, number> }>(
+        `/api/sms/outbox?status=${outboxStatus === 'all' ? '' : outboxStatus}&page=${outboxPage}&pageSize=${pageSize}`,
+      )
+      setOutbox(r.items)
+      setOutboxTotal(r.total)
+      setStatusCounts(r.statusCounts)
+    } catch { /* ignore */ } finally { setOutboxBusy(false) }
+  }
+
+  useEffect(() => { loadSettings() }, [])
+  useEffect(() => { api<{ personnel: Person[] }>('/api/personnel').then((r) => setPersons(r.personnel)).catch(() => {}) }, [])
+  useEffect(() => { loadSubs() }, [])
+  useEffect(() => { loadOutbox() }, [outboxStatus, outboxPage])
+
+  const saveSettings = async () => {
+    setSaving(true)
+    try {
+      const settings: Record<string, string> = {
+        sms_enabled: sms.sms_enabled ? 'true' : 'false',
+        sms_sender: sms.sms_sender,
+        sms_template_in: sms.sms_template_in,
+        sms_template_out: sms.sms_template_out,
+        sms_max_attempts: String(sms.sms_max_attempts || '3'),
+      }
+      // the stored key is NEVER overwritten with the mask — only a newly
+      // typed value is sent
+      if (apiKey.trim() && apiKey !== '•••') settings.sms_api_key = apiKey.trim()
+      await api('/api/sms/settings', { method: 'PUT', body: JSON.stringify({ settings }) })
+      setApiKey('')
+      await loadSettings()
+      toast({ title: 'تنظیمات پیامک ذخیره شد' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setSaving(false) }
+  }
+
+  const sendTest = async () => {
+    if (!testPhone.trim()) { toast({ title: 'شماره موبایل را وارد کنید', variant: 'destructive' }); return }
+    setTesting(true)
+    try {
+      const r = await api<{ ok: boolean; message: string | null; error: string | null }>('/api/sms/settings', {
+        method: 'POST', body: JSON.stringify({ action: 'test', phone: testPhone.trim() }),
+      })
+      if (r.ok) toast({ title: 'پیامک آزمایشی ارسال شد', description: r.message ?? undefined })
+      else toast({ title: 'ارسال ناموفق بود', description: r.error ?? '', variant: 'destructive' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setTesting(false) }
+  }
+
+  const addSub = async () => {
+    if (!newSub.personnelId || !newSub.phone.trim()) { toast({ title: 'پرسنل و شماره الزامی است', variant: 'destructive' }); return }
+    setSubBusy(true)
+    try {
+      await api('/api/sms/subscriptions', { method: 'POST', body: JSON.stringify({ personnelId: newSub.personnelId, targetPhone: newSub.phone.trim() }) })
+      setNewSub({ personnelId: '', phone: '' })
+      await loadSubs()
+      toast({ title: 'دریافت‌کننده افزوده شد' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setSubBusy(false) }
+  }
+
+  const patchSub = async (id: string, patch: Record<string, unknown>) => {
+    // optimistic toggle; reload (revert) on failure
+    setSubs((rows) => rows.map((s) => (s.id === id ? { ...s, ...patch } as SmsSubscriptionRow : s)))
+    try {
+      await api('/api/sms/subscriptions', { method: 'PUT', body: JSON.stringify({ id, ...patch }) })
+    } catch {
+      toast({ title: 'خطا در ذخیره', variant: 'destructive' })
+      loadSubs()
+    }
+  }
+
+  const removeSub = async (id: string) => {
+    if (!confirm('حذف این دریافت‌کننده؟')) return
+    try {
+      await api(`/api/sms/subscriptions?id=${id}`, { method: 'DELETE' })
+      loadSubs()
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    }
+  }
+
+  const retrySms = async (id: string) => {
+    try {
+      await api('/api/sms/outbox', { method: 'POST', body: JSON.stringify({ action: 'retry', id }) })
+      loadOutbox()
+      toast({ title: 'پیامک برای ارسال مجدد در صف قرار گرفت' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    }
+  }
+
+  const dispatchNow = async () => {
+    try {
+      const r = await api<{ due: number; sent: number; failed: number; scheduledRetry: number; exhausted: number }>('/api/sms/outbox', {
+        method: 'POST', body: JSON.stringify({ action: 'dispatch' }),
+      })
+      toast({
+        title: 'صف ارسال اجرا شد',
+        description: `${faDigits(r.due)} پیامک آماده · ${faDigits(r.sent)} ارسال شد · ${faDigits(r.failed)} ناموفق · ${faDigits(r.scheduledRetry)} برای تلاش مجدد`,
+      })
+      loadOutbox()
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    }
+  }
+
+  const pages = Math.max(1, Math.ceil(outboxTotal / pageSize))
+
+  return (
+    <div className="grid grid-cols-1 gap-4 max-w-4xl">
+      {/* ---- 1) connection ---- */}
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><MessageSquare className="h-4 w-4 text-primary" /> اتصال (پارزگرین)</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          {!loaded && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> در حال خواندن…</div>}
+          {loaded && (
+            <>
+              <label className="flex items-center justify-between text-sm cursor-pointer max-w-xs">
+                <span>فعال‌سازی پیامک</span>
+                <Switch checked={sms.sms_enabled} onCheckedChange={(v) => setSms({ ...sms, sms_enabled: v })} />
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5"><Label>شماره فرستنده</Label><Input dir="ltr" value={sms.sms_sender} onChange={(e) => setSms({ ...sms, sms_sender: e.target.value })} placeholder="مثلاً 1000022" /></div>
+                <div className="space-y-1.5">
+                  <Label>کلید API</Label>
+                  <Input dir="ltr" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={hasKey ? '•••' : 'کلید پارزگرین'} autoComplete="new-password" />
+                  {hasKey && <p className="text-[10px] text-muted-foreground">کلید ذخیره شده است — فقط در صورت تغییر، مقدار جدید را وارد کنید.</p>}
+                </div>
+                <div className="space-y-1.5"><Label>حداکثر تلاش (۱ تا ۱۰)</Label><Input dir="ltr" type="number" min="1" max="10" value={sms.sms_max_attempts} onChange={(e) => setSms({ ...sms, sms_max_attempts: e.target.value })} /></div>
+              </div>
+              <Button onClick={() => saveSettings()} disabled={saving} className="gap-1.5">{saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} ذخیره تنظیمات اتصال</Button>
+              <div className="border-t pt-3 space-y-2">
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="space-y-1.5 flex-1 min-w-44"><Label className="text-xs">شماره موبایل برای تست</Label><Input dir="ltr" value={testPhone} onChange={(e) => setTestPhone(e.target.value)} placeholder="09xxxxxxxxx" /></div>
+                  <Button variant="outline" onClick={sendTest} disabled={testing} className="gap-1.5">{testing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />} ارسال پیامک آزمایشی</Button>
+                </div>
+                <p className="text-[10px] text-muted-foreground">تست اتصال یک پیامک واقعی به شمارهٔ واردشده ارسال می‌کند.</p>
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* ---- 2) templates ---- */}
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Pencil className="h-4 w-4 text-primary" /> قالب پیامک</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <div className="space-y-1.5">
+            <Label className="text-xs">قالب ورود</Label>
+            <Textarea rows={2} value={sms.sms_template_in} onChange={(e) => setSms({ ...sms, sms_template_in: e.target.value })} placeholder="{{firstName}} {{lastName}} در ساعت {{time}} وارد شد ({{device}})" />
+            <div className="text-[11px] text-muted-foreground bg-muted/50 rounded-md px-2 py-1.5">پیش‌نمایش: {smsPreview(sms.sms_template_in, 'ورود') || '—'}</div>
+          </div>
+          <div className="space-y-1.5">
+            <Label className="text-xs">قالب خروج</Label>
+            <Textarea rows={2} value={sms.sms_template_out} onChange={(e) => setSms({ ...sms, sms_template_out: e.target.value })} placeholder="{{firstName}} {{lastName}} در ساعت {{time}} خارج شد ({{device}})" />
+            <div className="text-[11px] text-muted-foreground bg-muted/50 rounded-md px-2 py-1.5">پیش‌نمایش: {smsPreview(sms.sms_template_out, 'خروج') || '—'}</div>
+          </div>
+          <p className="text-[11px] text-muted-foreground">متغیرها: نام کارمند، ساعت، تاریخ شمسی، جهت تردد، نام دستگاه، نام دپارتمان</p>
+          <Button onClick={() => saveSettings()} disabled={saving} className="gap-1.5">{saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} ذخیره قالب‌ها</Button>
+        </CardContent>
+      </Card>
+
+      {/* ---- 3) recipients ---- */}
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Users className="h-4 w-4 text-primary" /> دریافت‌کنندگان</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="space-y-1.5 min-w-52 flex-1">
+              <Label className="text-xs">پرسنل</Label>
+              <Select value={newSub.personnelId || 'none'} onValueChange={(v) => setNewSub({ ...newSub, personnelId: v === 'none' ? '' : v })}>
+                <SelectTrigger><SelectValue placeholder="انتخاب…" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">—</SelectItem>
+                  {persons.map((p) => <SelectItem key={p.id} value={p.id}>{full_name(p)}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5 w-40"><Label className="text-xs">شماره موبایل</Label><Input dir="ltr" value={newSub.phone} onChange={(e) => setNewSub({ ...newSub, phone: e.target.value })} placeholder="09xxxxxxxxx" /></div>
+            <Button onClick={addSub} disabled={subBusy} className="gap-1.5">{subBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />} افزودن</Button>
+          </div>
+          <div className="max-h-80 overflow-auto">
+            <Table>
+              <TableHeader className="sticky top-0 bg-background z-10">
+                <TableRow><TableHead>پرسنل</TableHead><TableHead>شماره</TableHead><TableHead>ورود</TableHead><TableHead>خروج</TableHead><TableHead>فعال</TableHead><TableHead /></TableRow>
+              </TableHeader>
+              <TableBody>
+                {subs.map((s) => (
+                  <TableRow key={s.id}>
+                    <TableCell className="text-sm">{full_name(s.personnel)}</TableCell>
+                    <TableCell dir="ltr" className="text-xs font-mono">{s.targetPhone}</TableCell>
+                    <TableCell><Switch checked={s.onIn} onCheckedChange={(v) => patchSub(s.id, { onIn: v })} aria-label="اعلان ورود" /></TableCell>
+                    <TableCell><Switch checked={s.onOut} onCheckedChange={(v) => patchSub(s.id, { onOut: v })} aria-label="اعلان خروج" /></TableCell>
+                    <TableCell><Switch checked={s.enabled} onCheckedChange={(v) => patchSub(s.id, { enabled: v })} aria-label="فعال" /></TableCell>
+                    <TableCell><Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => removeSub(s.id)}><Trash2 className="h-3.5 w-3.5" /></Button></TableCell>
+                  </TableRow>
+                ))}
+                {subs.length === 0 && <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground py-6">دریافت‌کننده‌ای ثبت نشده</TableCell></TableRow>}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* ---- 4) outbox history ---- */}
+      <Card>
+        <CardHeader className="pb-3 flex flex-row items-center justify-between flex-wrap gap-2">
+          <CardTitle className="text-base flex items-center gap-2"><Send className="h-4 w-4 text-primary" /> تاریخچه پیامک‌ها</CardTitle>
+          <div className="flex items-center gap-2">
+            <Select value={outboxStatus} onValueChange={(v) => { setOutboxStatus(v); setOutboxPage(1) }}>
+              <SelectTrigger className="w-32 h-8"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">همه</SelectItem>
+                <SelectItem value="PENDING">در صف</SelectItem>
+                <SelectItem value="SENT">ارسال‌شده</SelectItem>
+                <SelectItem value="FAILED">ناموفق</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button variant="outline" size="sm" onClick={loadOutbox} disabled={outboxBusy}><RefreshCw className={`h-4 w-4 ${outboxBusy ? 'animate-spin' : ''}`} /></Button>
+            <Button variant="outline" size="sm" onClick={dispatchNow} className="gap-1.5"><RotateCw className="h-4 w-4" /> ارسال صف الآن</Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap gap-1.5 text-xs">
+            {Object.entries(statusCounts).map(([k, v]) => (
+              <Badge key={k} variant="secondary" className="text-[10px]">{SMS_STATUS_FA[k] ?? k}: {faDigits(v)}</Badge>
+            ))}
+            <Badge variant="outline" className="text-[10px]">مجموع: {faDigits(outboxTotal)}</Badge>
+          </div>
+          <div className="max-h-96 overflow-auto">
+            <Table>
+              <TableHeader className="sticky top-0 bg-background z-10">
+                <TableRow><TableHead>تاریخ</TableHead><TableHead>شماره</TableHead><TableHead>جهت</TableHead><TableHead>متن</TableHead><TableHead>وضعیت</TableHead><TableHead>تلاش‌ها</TableHead><TableHead className="hidden md:table-cell">خطا</TableHead><TableHead /></TableRow>
+              </TableHeader>
+              <TableBody>
+                {outbox.map((m) => (
+                  <TableRow key={m.id}>
+                    <TableCell className="text-xs whitespace-nowrap" dir="ltr">{faTime(m.createdAt)}</TableCell>
+                    <TableCell dir="ltr" className="text-xs font-mono">{m.phone}</TableCell>
+                    <TableCell>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] ${m.direction === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200'}`}>
+                        {m.direction === 'IN' ? 'ورود' : 'خروج'}
+                      </span>
+                    </TableCell>
+                    <TableCell className="text-xs max-w-44 truncate" title={m.body}>{m.body}</TableCell>
+                    <TableCell><span className={`px-2 py-0.5 rounded-full text-[10px] ${SMS_STATUS_COLOR[m.status] ?? ''}`}>{SMS_STATUS_FA[m.status] ?? m.status}</span></TableCell>
+                    <TableCell className="text-xs" dir="ltr">{faDigits(m.attempts)}/{faDigits(m.maxAttempts)}</TableCell>
+                    <TableCell className="hidden md:table-cell text-xs text-muted-foreground max-w-32 truncate" title={m.error ?? ''}>{m.error ?? '—'}</TableCell>
+                    <TableCell>
+                      {m.status === 'FAILED' && (
+                        <Button variant="ghost" size="sm" className="h-7 gap-1" onClick={() => retrySms(m.id)}><RotateCw className="h-3.5 w-3.5" /> ارسال مجدد</Button>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {outbox.length === 0 && <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-6">پیامکی ثبت نشده</TableCell></TableRow>}
+              </TableBody>
+            </Table>
+          </div>
+          {pages > 1 && (
+            <div className="flex items-center justify-center gap-2 text-xs">
+              <Button variant="outline" size="sm" disabled={outboxPage <= 1} onClick={() => setOutboxPage((p) => Math.max(1, p - 1))}>قبلی</Button>
+              <span className="text-muted-foreground">صفحهٔ {faDigits(outboxPage)} از {faDigits(pages)}</span>
+              <Button variant="outline" size="sm" disabled={outboxPage >= pages} onClick={() => setOutboxPage((p) => Math.min(pages, p + 1))}>بعدی</Button>
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   )
 }
