@@ -43,6 +43,7 @@ import { ingestRawPunches, quarantineRawPunches, RawPunchInput, RawSourceProtoco
 import { recalcDayForPerson } from '@/lib/attendance'
 import { tehranDayOf } from '@/lib/jalali'
 import { emitRealtime } from '@/lib/notify'
+import { enqueuePunchSmsCatchUp } from '@/lib/sms'
 
 export interface RawPunchRead {
   records: RawPunchInput[]
@@ -92,6 +93,10 @@ export interface RawSyncOptions {
   quiet?: boolean
   /** provenance note recorded on the DeviceSyncRun row (e.g. 'rt-poll') */
   note?: string
+  /** v1.9.3 (§9): disable the post-recalc SMS catch-up enqueue (TEST SEAM —
+   *  production never sets it; the enqueue itself is fire-and-forget and
+   *  structurally deduped, so leaving it on can never duplicate messages). */
+  smsEnqueue?: boolean
   /**
    * TEST SEAM ONLY (never set in production): replaces the per-(personId, day)
    * recalculation step so tests can simulate recalculation failures and verify
@@ -298,6 +303,23 @@ export async function runRawSync(opts: RawSyncOptions): Promise<RawSyncSummary> 
         await recalc(pair.personId, pair.day)
       } catch (err) {
         recalcFailures.push({ personId: pair.personId, day: pair.day.toISOString(), error: errorMessage(err) })
+      }
+    }
+
+    // ---- 7b) v1.9.3 (§9): SMS catch-up enqueue (after recalc, fire-and-forget) ----
+    // The recalc above wrote each new punch's effectiveDirection; NOW the
+    // SMS layer can enqueue notifications with a KNOWN direction (UNKNOWN
+    // punches are skipped — never a guess). Structural dedupe
+    // (unique punchId+phone) makes this idempotent for re-runs. A failure
+    // here can never mark the sync run failed (the punch data is safe).
+    if (opts.smsEnqueue !== false && ingest.newCount > 0) {
+      const distinctPersons = new Set([...pairs.values()].map((x) => x.personId))
+      for (const personId of distinctPersons) {
+        try {
+          await enqueuePunchSmsCatchUp({ personId, since: run.startedAt })
+        } catch {
+          /* never breaks the sync pipeline */
+        }
       }
     }
 

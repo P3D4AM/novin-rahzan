@@ -1,5 +1,6 @@
 import { db } from '@/lib/db'
-import { anomalySummary, pairPunches, type PairingPunchInput } from '@/lib/pairing'
+import { anomalySummary, pairPunches, type PairingPunchInput, type PairingResult } from '@/lib/pairing'
+import { projectEffectiveDirections } from '@/lib/direction'
 import {
   addDaysMarker,
   dayMarkerOf,
@@ -39,7 +40,35 @@ export interface ShiftLite {
   lateGraceMin: number
   earlyGraceMin: number
   overtimeEligible: boolean
+  // ---- v1.9.3 (§5): tolerance RULES (threshold gates; coefficient multiplies
+  // the FULL real delay/early minutes — the employer's explicit formula). ----
+  lateRuleEnabled?: boolean // default true
+  lateMultiplier?: number // default 1
+  earlyRuleEnabled?: boolean // default true
+  earlyMultiplier?: number // default 1
+  // ---- v1.9.3 (§6): per-shift OT activation threshold; null/undefined =>
+  // the global Setting ot_threshold_minutes (min_excess policy unchanged). ----
+  overtimeThresholdMin?: number | null
   segments: ShiftSegmentLite[]
+}
+
+/** v1.9.3 (§5) — apply a tolerance RULE to a REAL delay/early minute count.
+ *  Employer's formula: the tolerance ONLY decides whether the rule activates;
+ *  when activated the WHOLE real amount is multiplied by the coefficient
+ *  (never the excess over the tolerance); when not activated → 0; when the
+ *  rule is DISABLED → the raw amount (no threshold, no factor).
+ *  PURE. */
+export function applyToleranceRule(
+  realMinutes: number,
+  toleranceMin: number,
+  multiplier: number | null | undefined,
+  enabled: boolean | null | undefined,
+): number {
+  if (!Number.isFinite(realMinutes) || realMinutes <= 0) return 0
+  if (enabled === false) return Math.max(0, Math.round(realMinutes)) // rule off → raw minutes
+  if (realMinutes <= Math.max(0, toleranceMin)) return 0 // within tolerance → 0
+  const m = Number.isFinite(multiplier as number) && (multiplier as number) > 0 ? (multiplier as number) : 1
+  return Math.max(0, Math.round(realMinutes * m))
 }
 
 /* ---------------- Phase 3 stage 6 (item 6): manual override ---------------- */
@@ -99,6 +128,17 @@ export interface DailyComputation {
   leaveMinutes: number
   /** Phase 2 S3 (approved_credit): approved mission time credited as valid work time. */
   missionMinutes: number
+  /** v1.9.3 (§6/§7): attendance minutes inside the night window 22:00–06:00
+   *  Tehran local (valid pairs only — mission credit is NOT night work). */
+  nightMinutes: number
+  /** v1.9.3 (§4): the day's punch set is abnormal (pairing anomalies exist —
+   *  odd count, duplicates, orphans, simultaneous) and a manager review is
+   *  suggested. The engine only FLAGS; it never judges the cause. */
+  reviewNeeded: boolean
+  /** v1.9.3 (§1.3): the pairing result this day was computed from (internal —
+   *  lets callers project effective directions WITHOUT recomputing pairing;
+   *  not a persisted column). */
+  pairing: PairingResult
   note: string | null
 }
 
@@ -340,28 +380,48 @@ export function computeDaily(input: {
     for (const iv of leaveCovered) {
       if (iv.start <= winStart && iv.end > winStart) lateDeadline = Math.max(lateDeadline, iv.end)
     }
-    lateMinutes = Math.max(0, Math.round((lateFirstIn.getTime() - lateDeadline - grace * 60000) / 60000))
+    // v1.9.3 (§5): REAL delay first, then the tolerance RULE — the grace
+    // threshold only decides ACTIVATION; the coefficient multiplies the FULL
+    // real delay (employer's explicit formula, applied identically to تعجیل).
+    const lateRealMinutes = Math.max(0, Math.round((lateFirstIn.getTime() - lateDeadline) / 60000))
+    lateMinutes = applyToleranceRule(lateRealMinutes, grace, shift.lateMultiplier, shift.lateRuleEnabled)
     if (earlyLastOut) {
       let earlyDeadline = winEnd
       for (const iv of leaveCovered) {
         if (iv.start < winEnd && iv.end >= winEnd) earlyDeadline = Math.min(earlyDeadline, iv.start)
       }
       if (earlyLastOut.getTime() >= winStart) {
-        earlyLeaveMinutes = Math.max(0, Math.round((earlyDeadline - earlyLastOut.getTime() - earlyGrace * 60000) / 60000))
+        const earlyRealMinutes = Math.max(0, Math.round((earlyDeadline - earlyLastOut.getTime()) / 60000))
+        earlyLeaveMinutes = applyToleranceRule(earlyRealMinutes, earlyGrace, shift.earlyMultiplier, shift.earlyRuleEnabled)
       }
       // else: the last punch lies entirely BEFORE the shift window — an
       // out-of-window stray; no shift session existed to leave early.
     }
   }
 
+  // ---- v1.9.3 (§6/§7): night work minutes (22:00–06:00 Tehran local) ----
+  // Only VALID pair time counts (actual attendance); mission credit is not
+  // night work. The window is anchored to THIS workday's Tehran midnight so
+  // night-shift minutes are exact for overnight segments.
+  const dayStartMs = dayWin.start.getTime()
+  const HOUR = 3600_000
+  const nightWindows: Interval[] = [
+    { start: dayStartMs - 2 * HOUR, end: dayStartMs + 6 * HOUR }, // 22:00 (prev day) – 06:00
+    { start: dayStartMs + 22 * HOUR, end: dayStartMs + 30 * HOUR }, // 22:00 – 06:00 (+1)
+  ]
+  const nightMinutes = totalMinutes(intersectIntervals(attendanceUnion, nightWindows))
+
   // ---- overtime (min_excess) ----
   // The threshold GATES activation (it is never subtracted from the excess);
   // equality stays zero, one minute above it makes the WHOLE excess actual OT.
+  // v1.9.3 (§6): the per-shift Shift.overtimeThresholdMin overrides the global
+  // Setting when set (null → global fallback — same min_excess semantics).
   const standard = shiftStandardMinutes(shift)
+  const otThreshold = shift?.overtimeThresholdMin ?? otThresholdMinutes
   let overtimeMinutes = 0
   if (isHoliday || isOff) {
     overtimeMinutes = worked // all valid work time on off days counts as actual OT
-  } else if (shift?.overtimeEligible && worked > standard + otThresholdMinutes) {
+  } else if (shift?.overtimeEligible && worked > standard + otThreshold) {
     overtimeMinutes = worked - standard
   }
   // payable = min(actual, approved); PENDING/REJECTED contribute nothing and
@@ -416,6 +476,9 @@ export function computeDaily(input: {
     leaveTypeId,
     leaveMinutes,
     missionMinutes,
+    nightMinutes,
+    reviewNeeded: pairing.anomalies.length > 0,
+    pairing,
     // Phase 2 S4 (provenance, D15): deterministic note = pairing anomaly
     // codes, then the EDITED_PUNCHES code (n = edited punches among THIS
     // workday's input punches — audit-grade traceability without free text;
@@ -453,6 +516,11 @@ async function loadShiftMap(): Promise<Map<string, ShiftLite>> {
         lateGraceMin: s.lateGraceMin,
         earlyGraceMin: s.earlyGraceMin,
         overtimeEligible: s.overtimeEligible,
+        lateRuleEnabled: s.lateRuleEnabled,
+        lateMultiplier: s.lateMultiplier,
+        earlyRuleEnabled: s.earlyRuleEnabled,
+        earlyMultiplier: s.earlyMultiplier,
+        overtimeThresholdMin: s.overtimeThresholdMin,
         segments: s.segments
           .sort((a, b) => a.order - b.order)
           .map((seg) => ({ startMin: seg.startMin, endMin: seg.endMin, breakMin: seg.breakMin })),
@@ -544,11 +612,13 @@ export async function recalcRange(personIds: string[], start: Date, end: Date): 
   // and compute purely.
   const existingRows = await db.dailyAttendance.findMany({
     where: { personId: { in: personIds }, date: { gte: dayStart, lte: dayEnd } },
-    select: { personId: true, date: true, manualOverride: true },
+    select: { personId: true, date: true, manualOverride: true, reviewStatus: true },
   })
   const overrideMap = new Map<string, DailyOverrideJson | null>()
+  const reviewStatusMap = new Map<string, string>()
   for (const r of existingRows) {
     if (r.manualOverride) overrideMap.set(`${r.personId}|${r.date.toISOString().slice(0, 10)}`, parseOverrideJson(r.manualOverride))
+    reviewStatusMap.set(`${r.personId}|${r.date.toISOString().slice(0, 10)}`, r.reviewStatus)
   }
 
   // approved overtime minutes per (person, workday) — PENDING/REJECTED excluded.
@@ -604,9 +674,32 @@ export async function recalcRange(personIds: string[], start: Date, end: Date): 
     // corrected punches. No raw punch is ever mutated by this (read-only).
     const punches = await db.punchRecord.findMany({
       where: { personId: p.id, timestamp: { gte: punchFrom, lt: punchTo } },
-      select: { timestamp: true, direction: true, source: true, edited: true },
+      select: {
+        id: true,
+        timestamp: true,
+        direction: true,
+        source: true,
+        edited: true,
+        deviceDirection: true,
+        effectiveDirection: true,
+        directionSource: true,
+      },
     })
-    const byWorkday = new Map<string, { punches: PairingPunchInput[]; attributions: WorkdayAttribution[]; editedCount: number }>()
+    const byWorkday = new Map<
+      string,
+      {
+        punches: Array<
+          PairingPunchInput & {
+            id: string
+            deviceDirection: string | null
+            effectiveDirection: string | null
+            directionSource: string | null
+          }
+        >
+        attributions: WorkdayAttribution[]
+        editedCount: number
+      }
+    >()
     for (const pu of punches) {
       const attr = attributePunchWorkday(pu.timestamp, shiftOf, pu.direction)
       const k = markerKey(attr.workday)
@@ -696,9 +789,48 @@ export async function recalcRange(personIds: string[], start: Date, end: Date): 
       }
       const note = finalNote
 
+      // ---- v1.9.3 (§1.3): persist the EFFECTIVE direction + source of every
+      // punch of this workday — a projection of the pairing result computed
+      // INSIDE computeDaily (no second algorithm). Only changed rows are
+      // written (idempotent recalc). Punch timestamps/direction/device values
+      // are NEVER touched here.
+      if (dayPunches.length > 0) {
+        const projection = projectEffectiveDirections(dayPunches, result.pairing)
+        const groups = new Map<string, { eff: string | null; src: string | null; ids: string[] }>()
+        dayPunches.forEach((pu, i) => {
+          const proj = projection[i]
+          const eff = proj.direction
+          const src = proj.source
+          if (pu.effectiveDirection === eff && pu.directionSource === src) return // unchanged
+          const gk = `${eff ?? 'NULL'}|${src}`
+          const g = groups.get(gk) ?? { eff, src, ids: [] }
+          g.ids.push(pu.id)
+          groups.set(gk, g)
+        })
+        for (const g of groups.values()) {
+          await db.punchRecord.updateMany({
+            where: { id: { in: g.ids } },
+            data: { effectiveDirection: g.eff, directionSource: g.src },
+          })
+        }
+      }
+
+      // ---- v1.9.3 (§4): review status is DERIVED from the current data
+      // (anomalies → NEEDED), but a manager's RESOLVED decision and its
+      // note/outcome/auditor fields are never overwritten by a recalc.
+      const existingReview = reviewStatusMap.get(`${p.id}|${key}`)
+      const reviewStatus = result.reviewNeeded
+        ? existingReview === 'RESOLVED'
+          ? 'RESOLVED'
+          : 'NEEDED'
+        : 'NONE'
+
+      // strip engine-only fields before persisting (pairing/reviewNeeded are
+      // computation artifacts, not DailyAttendance columns)
+      const { pairing: _pairing, reviewNeeded: _rn, ...dbRow } = row
       await db.dailyAttendance.upsert({
         where: { personId_date: { personId: p.id, date: d } },
-        create: { ...row, note },
+        create: { ...dbRow, reviewStatus, note },
         update: {
           status: row.status,
           shiftId: row.shiftId,
@@ -712,6 +844,8 @@ export async function recalcRange(personIds: string[], start: Date, end: Date): 
           leaveTypeId: row.leaveTypeId,
           leaveMinutes: row.leaveMinutes,
           missionMinutes: row.missionMinutes,
+          nightMinutes: row.nightMinutes,
+          reviewStatus,
           note,
         },
       })

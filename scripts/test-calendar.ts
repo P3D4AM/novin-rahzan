@@ -212,12 +212,20 @@ async function main() {
       // Sandbox fallback: this working copy may carry a rewritten/truncated git
       // history where the pinned v1.8.1 commit object no longer exists. Any
       // pre-v1.9.0 schema with the original 5-column Holiday model is an
-      // equivalent base for this purely-additive migration test — origin/develop
-      // (last pre-v1.9.0 ref available here) has exactly that shape.
-      const fallback = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
-      if (fallback.status === 0 && fallback.stdout.includes('model Holiday') && !fallback.stdout.includes('jYear')) {
-        old = fallback
-        oldSrc = 'origin/develop (pre-v1.9.0 fallback)'
+      // equivalent base for this purely-additive migration test. The LOCAL
+      // v1.6.0 TAG is the stable such baseline (origin/develop itself advances
+      // and now carries jYear — the guard below rejects it); in the real repo
+      // the pinned commit resolves and is used.
+      const tag = sh('git', ['show', 'v1.6.0:prisma/schema.prisma'], {})
+      if (tag.status === 0 && tag.stdout.includes('model Holiday') && !tag.stdout.includes('jYear')) {
+        old = tag
+        oldSrc = 'v1.6.0 tag (pre-v1.9.0 fallback)'
+      } else {
+        const fallback = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
+        if (fallback.status === 0 && fallback.stdout.includes('model Holiday') && !fallback.stdout.includes('jYear')) {
+          old = fallback
+          oldSrc = 'origin/develop (pre-v1.9.0 fallback)'
+        }
       }
     }
     check(`اسکیمای قدیمی از گیت خوانده شد (${oldSrc})`, old.status === 0 && old.stdout.length > 1000)

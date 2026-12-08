@@ -41,6 +41,7 @@
  */
 import { db } from '@/lib/db'
 import { SyncBusyError } from '@/lib/sync-mutex'
+import { dispatchSmsOutbox } from '@/lib/sms'
 
 export interface SchedulerDeviceRow {
   id: string
@@ -219,6 +220,19 @@ export function startDeviceScheduler(opts: SchedulerOptions = {}): SchedulerHand
           // the poll attempt happened (success OR failure) → advance the stamp
           await db.device.update({ where: { id: d.id }, data: { rtLastPollAt: new Date() } }).catch(() => {})
         }
+      }
+
+      // ---- v1.9.3 (§9): SMS outbox dispatch ------------------------------
+      // One bounded pass per tick: due messages get sent with backoff. The
+      // dispatch never throws into the tick (internally guarded) and is
+      // disabled entirely while Setting sms_enabled ≠ 'true'.
+      try {
+        const sms = await dispatchSmsOutbox(new Date())
+        if (sms.due > 0) {
+          console.log(`[scheduler] sms dispatch: due=${sms.due} sent=${sms.sent} retry=${sms.scheduledRetry} failed=${sms.failed} exhausted=${sms.exhausted}`)
+        }
+      } catch {
+        /* guarded inside dispatchSmsOutbox — never breaks the tick */
       }
     } catch (err) {
       console.error('[scheduler] tick error:', (err as Error)?.message ?? String(err))

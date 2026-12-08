@@ -24,6 +24,7 @@ import { addDays, faWeekday, tehranDate, jalaaliMonthLength, toGregorianObject }
 import { tehranTodayMarker, jalaliOfMarker } from './time'
 import { hashPassword } from './auth-hash'
 import type { DbAdminClient } from './db-admin'
+import { seedPayrollYearRules } from './payroll-seed'
 
 function rand(min: number, max: number) {
   return Math.floor(Math.random() * (max - min + 1)) + min
@@ -101,8 +102,11 @@ export async function seedDemoData(tx: DbAdminClient): Promise<SeedResult> {
 
   /* leave types & holidays ------------------------------------------- */
   const leaveTypes = await Promise.all([
+    // v1.9.3 (10): the sick type carries isSick=true - sick leave is fully
+    // separated from the annual balance in reports and payroll (paid=true keeps
+    // the day payable; countsTowardsBalance=false - no annual-quota consumption).
     tx.leaveType.create({ data: { name: 'استحقاقی', paid: true, color: '#10b981', countsTowardsBalance: true } }),
-    tx.leaveType.create({ data: { name: 'استعلاجی', paid: true, color: '#ef4444', countsTowardsBalance: false } }),
+    tx.leaveType.create({ data: { name: 'استعلاجی', paid: true, color: '#ef4444', countsTowardsBalance: false, isSick: true } }),
     tx.leaveType.create({ data: { name: 'بدون حقوق', paid: false, color: '#6b7280', countsTowardsBalance: false } }),
     tx.leaveType.create({ data: { name: 'مأموریت', paid: true, color: '#3b82f6', countsTowardsBalance: false, isMission: true } }),
   ])
@@ -226,9 +230,22 @@ export async function seedDemoData(tx: DbAdminClient): Promise<SeedResult> {
     // Phase 2 S3 (min_excess): overtime activation threshold in minutes —
     // gates activation, never subtracted; validated integer ≥ 0, default 30.
     ['ot_threshold_minutes', '30'],
-    ['sms_provider', 'kavenegar'],
+    // v1.9.3 (7): night-work premium multiplier (22:00-06:00) - company
+    // POLICY default (labor law article 58 cites a 35% premium; editable,
+    // never claimed as this year's verified bulletin number).
+    ['ot_rate_night', '1.35'],
+    ['sms_provider', 'parsgreen'],
     ['sms_api_key', ''],
     ['sms_sender', ''],
+    // v1.9.3 (9): SMS defaults - OFF until the admin configures a real account.
+    ['sms_enabled', 'false'],
+    ['sms_template_in', '\u06a9\u0627\u0631\u0645\u0646\u062f: {{firstName}} {{lastName}}\n\u0648\u0631\u0648\u062f: {{time}}\n\u062a\u0627\u0631\u06cc\u062e: {{date}}\n\u062f\u0633\u062a\u06af\u0627\u0647: {{device}}'],
+    ['sms_template_out', '\u06a9\u0627\u0631\u0645\u0646\u062f: {{firstName}} {{lastName}}\n\u062e\u0631\u0648\u062c: {{time}}\n\u062a\u0627\u0631\u06cc\u062e: {{date}}\n\u062f\u0633\u062a\u06af\u0627\u0647: {{device}}'],
+    ['sms_max_attempts', '5'],
+    // v1.9.3 (6): default overtime PAY method for the payroll engine
+    // (company policy; per-employee profiles can override).
+    ['ot_pay_method', 'WAGE_MULTIPLIER'],
+    ['ot_fixed_hourly', '0'],
   ]
   for (const [id, value] of settingsSpec) {
     const existing = await tx.setting.findUnique({ where: { id }, select: { id: true } })
@@ -236,6 +253,14 @@ export async function seedDemoData(tx: DbAdminClient): Promise<SeedResult> {
     await tx.setting.create({ data: { id, value } })
     settingsCreated.push(id)
   }
+
+  /* v1.9.3 (7) - annual payroll rules, DRAFT proposals with sources -------- */
+  // Only MISSING (jYear, key) rows are created, always status=DRAFT: the
+  // admin must review + approve them in the payroll UI before any
+  // computation uses them. Existing/edited rows are never overwritten.
+  const currentJy = jy
+  await seedPayrollYearRules(currentJy, tx)
+  if (currentJy > 1404) await seedPayrollYearRules(currentJy - 1, tx)
 
   /* demo punches for the last 30 days --------------------------------- */
   const shiftsDef: Record<string, { start: number; end: number; cross: boolean }> = {

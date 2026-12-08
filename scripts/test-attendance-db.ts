@@ -124,17 +124,22 @@ function sh(cmd: string, args: string[], env: Record<string, string>) {
   return spawnSync(cmd, args, { cwd: ROOT, encoding: 'utf8', env: { ...process.env, ...env } })
 }
 
-/** Read a pinned historical schema from git, falling back to origin/develop
- *  (v1.6.0 — the last pre-v1.7.0 ref) when the pinned commit object is absent.
- *  This working copy can carry a rewritten/truncated git history in sandbox
- *  environments; the v1.6.0 schema is field-for-field identical to the pinned
- *  pre-S3 state for every table these migration sections touch (verified: the
- *  v1.6.0→current diff is exactly the chain of migration scripts run here), so
- *  the assertions are unaffected — only the provenance of the baseline file
- *  changes. In the real repository the pinned commit resolves and is used. */
+/** Read a pinned historical schema from git. Fallback chain (for working
+ *  copies with rewritten/truncated histories — sandbox environments):
+ *  the pinned commit, then the LOCAL v1.6.0 TAG (the last release that predates
+ *  v1.7.0 phase-2 S3 — field-for-field the same baseline these migration
+ *  sections expect), then origin/develop ONLY when it still lacks the marker.
+ *  NOTE: origin/develop itself advances (it is v1.9.x now), so the tag is the
+ *  stable pre-S3 baseline; in the real repository the pinned commit resolves
+ *  and is used. */
 function showPinnedSchema(commit: string, expectMissing?: string): { stdout: string; src: string; fallback: boolean } {
   const pinned = sh('git', ['show', `${commit}:prisma/schema.prisma`], {})
   if (pinned.status === 0 && pinned.stdout.length > 1000) return { stdout: pinned.stdout, src: commit, fallback: false }
+  const tag = sh('git', ['show', 'v1.6.0:prisma/schema.prisma'], {})
+  if (tag.status === 0 && tag.stdout.length > 1000 && tag.stdout.includes('model Personnel')
+      && (!expectMissing || !tag.stdout.includes(expectMissing))) {
+    return { stdout: tag.stdout, src: `${commit} unavailable → v1.6.0 tag fallback`, fallback: true }
+  }
   const fb = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
   if (fb.status === 0 && fb.stdout.length > 1000 && fb.stdout.includes('model Personnel')
       && (!expectMissing || !fb.stdout.includes(expectMissing))) {
@@ -188,8 +193,14 @@ async function main() {
       sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MIG_URL })
       const up192 = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG_URL })
       check('v1.9.2 migration (PunchRecord.deviceDirection) exits 0 in the chain', up192.status === 0, (up192.stderr || '').slice(-200))
+      // v1.9.3 (§1.2): the upgrade chain continues — every version's migration
+      // must run cleanly on the previous version's real data.
+      const up193 = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
+      check('v1.9.3 migration (payroll/sick/review/sms columns + tables) exits 0 in the chain', up193.status === 0, (up193.stderr || up193.stdout || '').slice(-300))
       const up2 = sh('node', ['scripts/migrate-v1.7.0-phase2-s3.mjs'], { DATABASE_URL: MIG_URL })
       check('migration up is idempotent (second run exits 0, no changes)', up2.status === 0, (up2.stderr || '').slice(-300))
+      const up193b = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
+      check('v1.9.3 migration is IDEMPOTENT (second run exits 0, nothing changed)', up193b.status === 0, (up193b.stderr || '').slice(-300))
 
       const db = new PrismaClient({ datasources: { db: { url: MIG_URL } } })
       try {
@@ -655,6 +666,11 @@ async function main() {
       check('v1.9.2 migration in the chain exits 0', upL192.status === 0, (upL192.stderr || '').slice(-200))
       const upL192b = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG2_URL })
       check('v1.9.2 migration is IDEMPOTENT (second run exits 0)', upL192b.status === 0, (upL192b.stderr || '').slice(-200))
+      // v1.9.3 chain step + idempotency (payroll/sick/review/sms additions)
+      const upL193 = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG2_URL })
+      check('v1.9.3 migration in the chain exits 0', upL193.status === 0, (upL193.stderr || upL193.stdout || '').slice(-300))
+      const upL193b = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG2_URL })
+      check('v1.9.3 migration is IDEMPOTENT (second run exits 0)', upL193b.status === 0, (upL193b.stderr || '').slice(-300))
 
       const dbL = new PrismaClient({ datasources: { db: { url: MIG2_URL } } })
       try {
@@ -737,7 +753,7 @@ async function main() {
       ] })
       await recalcRange([pD.id], MK(2026, 12, 5), MK(2026, 12, 6))
       const n1 = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pD.id, date: MK(2026, 12, 5) } } })
-      check('night shift: IN 23:00 → lateMinutes 50 (1h − 10 grace), earlyMinutes 0 (OUT at window end)', n1 !== null && n1.lateMinutes === 50 && n1.earlyLeaveMinutes === 0 && n1.workedMinutes === 420, JSON.stringify({ late: n1?.lateMinutes, early: n1?.earlyLeaveMinutes, worked: n1?.workedMinutes }))
+      check('v1.9.3 §5 (real engine): night shift IN 23:00 → lateMinutes 60 (full 1h, tolerance only gates), earlyMinutes 0 (OUT at window end)', n1 !== null && n1.lateMinutes === 60 && n1.earlyLeaveMinutes === 0 && n1.workedMinutes === 420, JSON.stringify({ late: n1?.lateMinutes, early: n1?.earlyLeaveMinutes, worked: n1?.workedMinutes }))
       check('night-shift after-midnight pair fully on the shift-START workday (no split, no double count)', n1 !== null && n1.firstIn?.toISOString() === TEHRAN(2026, 12, 5, 23, 0).toISOString() && n1.lastOut?.toISOString() === TEHRAN(2026, 12, 6, 6, 0).toISOString())
       const n1sun = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pD.id, date: MK(2026, 12, 6) } } })
       check('SUNDAY row carries no trace of the night pair', n1sun !== null && n1sun.firstIn === null && n1sun.workedMinutes === 0)
@@ -768,7 +784,7 @@ async function main() {
       ] })
       await recalcRange([pJ.id], MK(2026, 12, 12), MK(2026, 12, 12))
       const n3 = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pJ.id, date: MK(2026, 12, 12) } } })
-      check('S4 hotfix A (real engine): stray 02:30–02:50 + real 15:30–23:30 → lateMinutes 20 (was 0), early 0, worked 500', n3 !== null && n3.lateMinutes === 20 && n3.earlyLeaveMinutes === 0 && n3.workedMinutes === 500, JSON.stringify({ late: n3?.lateMinutes, early: n3?.earlyLeaveMinutes, worked: n3?.workedMinutes }))
+      check('v1.9.3 §5 (real engine): stray 02:30–02:50 + real 15:30–23:30 → lateMinutes 30 (full real delay), early 0, worked 500', n3 !== null && n3.lateMinutes === 30 && n3.earlyLeaveMinutes === 0 && n3.workedMinutes === 500, JSON.stringify({ late: n3?.lateMinutes, early: n3?.earlyLeaveMinutes, worked: n3?.workedMinutes }))
       check('S4 hotfix (real engine): punch truth intact — note OUT_OF_WINDOW:2, raw firstIn the 02:30 stray, lastOut the real 23:30', n3 !== null && n3.note === 'OUT_OF_WINDOW:2' && n3.firstIn?.getTime() === TEHRAN(2026, 12, 12, 2, 30).getTime() && n3.lastOut?.getTime() === TEHRAN(2026, 12, 12, 23, 30).getTime())
 
       // N4: stray pair AFTER the window end must not hide a real early
@@ -783,7 +799,7 @@ async function main() {
       ] })
       await recalcRange([pK.id], MK(2026, 12, 13), MK(2026, 12, 13))
       const n4 = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pK.id, date: MK(2026, 12, 13) } } })
-      check('S4 hotfix D (real engine): real 15:00–20:00 + stray 23:35–23:55 → earlyLeaveMinutes 200 (was 0), late 0', n4 !== null && n4.earlyLeaveMinutes === 200 && n4.lateMinutes === 0, JSON.stringify({ late: n4?.lateMinutes, early: n4?.earlyLeaveMinutes }))
+      check('v1.9.3 §5 (real engine): real 15:00–20:00 + stray 23:35–23:55 → earlyLeaveMinutes 210 (full real amount), late 0', n4 !== null && n4.earlyLeaveMinutes === 210 && n4.lateMinutes === 0, JSON.stringify({ late: n4?.lateMinutes, early: n4?.earlyLeaveMinutes }))
       check('S4 hotfix D (real engine): worked 320 (real 300 + stray 20, stray minutes still counted), note OUT_OF_WINDOW:2', n4 !== null && n4.workedMinutes === 320 && n4.note === 'OUT_OF_WINDOW:2', JSON.stringify({ worked: n4?.workedMinutes, note: n4?.note }))
     })
 

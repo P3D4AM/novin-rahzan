@@ -1,6 +1,7 @@
 import { db } from '@/lib/db'
 import { addDays, tehranDayOf } from '@/lib/jalali'
 import { recalcDayForPerson } from '@/lib/attendance'
+import { enqueuePunchSmsCatchUp } from '@/lib/sms'
 
 // internal emit endpoint (localhost only). HOZOR_RT_URL allows tests to
 // point emitRealtime at their own listener without touching production code.
@@ -72,6 +73,11 @@ export async function onPunchRecorded(input: {
       )
     }
   }
+
+  // v1.9.3 (§9): SMS catch-up enqueue AFTER the recalc (the effective
+  // direction is then known). Fire-and-forget, structurally deduped and
+  // internally guarded — an SMS problem can never fail the punch request.
+  await enqueuePunchSmsCatchUp({ personId, since: new Date(timestamp.getTime() - 60_000) }).catch(() => {})
 }
 
 /** Daily absence sweep: called manually or by cron-like endpoint */

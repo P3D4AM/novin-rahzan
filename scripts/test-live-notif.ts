@@ -122,6 +122,10 @@ async function main() {
   // device-reported direction on every ingested record, so the chain needs
   // this step or the first import fails with P2022 (column does not exist).
   sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  // v1.9.3: recalcDayForPerson (triggered by the sync path under test) now
+  // writes effectiveDirection/directionSource/nightMinutes/reviewStatus — the
+  // columns must exist before any recalc runs.
+  sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 
   /* ---- users + personnel ---- */
   const { hashPassword } = await import('../src/lib/auth')

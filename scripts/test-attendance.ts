@@ -563,13 +563,13 @@ section('12. computeDaily integration: statuses, note provenance, unchanged late
     assert.equal(d.overtimeMinutes, 0)
     assert.equal(d.note, null)
   })
-  check('late arrival 08:20 with grace 10 → late 10; early leave 15:30 → early 20 (formulas untouched by S2)', () => {
+  check('v1.9.3 §5 rule (tol 10, coeff 1): 08:20 → late 20 (FULL real delay — tolerance only gates); 15:30 → early 30', () => {
     const d = daily([
       { timestamp: T(8, 20), direction: 'IN' },
       { timestamp: T(15, 30), direction: 'OUT' },
     ])
-    assert.equal(d.lateMinutes, 10)
-    assert.equal(d.earlyLeaveMinutes, 20)
+    assert.equal(d.lateMinutes, 20)
+    assert.equal(d.earlyLeaveMinutes, 30)
     assert.equal(d.workedMinutes, 430)
   })
   check('2 punches but zero valid pairs (IN,IN): INCOMPLETE, worked 0 — the fake PRESENT of the old engine is gone', () => {
@@ -1331,13 +1331,13 @@ const splitShift: ShiftLite = {
 
 // [36] Late/Early on REAL instants — day shift parity + grace edges -----------
 section('36. S4 late/early on real instants: day-shift parity and grace edges', () => {
-  check('parity: 08:20 IN with grace 10 → late 10; 15:30 OUT → early 20 (unchanged numbers)', () => {
+  check('v1.9.3 §5: 08:20 IN (real 20 > tol 10) → late 20; 15:30 OUT (real 30) → early 30', () => {
     const d = daily([
       { timestamp: T(8, 20), direction: 'IN' },
       { timestamp: T(15, 30), direction: 'OUT' },
     ])
-    assert.equal(d.lateMinutes, 10)
-    assert.equal(d.earlyLeaveMinutes, 20)
+    assert.equal(d.lateMinutes, 20)
+    assert.equal(d.earlyLeaveMinutes, 30)
   })
   check('grace 0 shift: 08:01 IN → late 1; 15:59 OUT → early 1 (grace meaning preserved exactly)', () => {
     const g0: ShiftLite = { ...dayShift, lateGraceMin: 0, earlyGraceMin: 0 }
@@ -1399,41 +1399,41 @@ section('37. S4 D13 regression: stray 02:30 punch on a 15:00–23:30 shift — n
         { timestamp: T(23, 10), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 0) // 15:10 within 10-min grace
-    assert.equal(d.earlyLeaveMinutes, 10) // 23:10 vs 23:30 end
+    assert.equal(d.lateMinutes, 0) // 15:10 within 10-min tolerance → rule not activated
+    assert.equal(d.earlyLeaveMinutes, 20) // 23:10 vs 23:30 end — real 20 > tol 10 → 20 (§5: full amount)
     assert.equal(d.workedMinutes, 20 + 8 * 60)
   })
-  check('punch AFTER the window end keeps the old parity: IN 23:59 → late 529 (real punch after shift start, no wrap involved)', () => {
+  check('punch AFTER the window end keeps the old parity: IN 23:59 → late 539 (full real delay, §5)', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: eveningShift, punches: [
         { timestamp: T(23, 59), direction: 'IN' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 8 * 60 + 59 - 10)
+    assert.equal(d.lateMinutes, 8 * 60 + 59)
   })
 })
 
 // [38] Night shift late/early across midnight ----------------------------------
 section('38. S4 night shift: late/early exact across midnight (true instants)', () => {
-  check('IN 23:00 (1h after 22:00 start, grace 10) → late 50; OUT 05:00 → early 10 (window ends 06:00)', () => {
+  check('v1.9.3 §5: IN 23:00 (real 60 > tol 10) → late 60; OUT 05:00 (real 60) → early 60 (window ends 06:00)', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: nightShift, punches: [
         { timestamp: T(23), direction: 'IN' },
         { timestamp: T(5, 0, 18), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 60 - 10)
-    assert.equal(d.earlyLeaveMinutes, 60 - 10)
+    assert.equal(d.lateMinutes, 60)
+    assert.equal(d.earlyLeaveMinutes, 60)
     assert.equal(d.workedMinutes, 6 * 60)
   })
-  check('after-midnight arrival IN 02:30 (day 18) → late 270−10=260 vs the 22:00 start (4h30m late)', () => {
+  check('after-midnight arrival IN 02:30 (day 18) → late 270 (full 4h30m, §5) vs the 22:00 start', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: nightShift, punches: [
         { timestamp: T(2, 30, 18), direction: 'IN' },
         { timestamp: T(6, 0, 18), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 270 - 10)
+    assert.equal(d.lateMinutes, 270)
     assert.equal(d.earlyLeaveMinutes, 0) // OUT exactly at window end
   })
   check('early arrival 21:00 BEFORE the 22:00 start → late 0 (old ±1440 wrap fabricated 22h50m fake lateness here)', () => {
@@ -1451,15 +1451,15 @@ section('38. S4 night shift: late/early exact across midnight (true instants)', 
 
 // [39] Multi-segment shift late/early ------------------------------------------
 section('39. S4 multi-segment shift: late vs first segment start, early vs last segment end', () => {
-  check('split 08–12+13–17: IN 08:15 → late 5; OUT 16:40 → early 10 (vs 17:00 end, grace 10)', () => {
+  check('v1.9.3 §5 split 08–12+13–17: IN 08:15 (real 15) → late 15; OUT 16:40 (real 20) → early 20', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: splitShift, punches: [
         { timestamp: T(8, 15), direction: 'IN' },
         { timestamp: T(16, 40), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 15 - 10)
-    assert.equal(d.earlyLeaveMinutes, 20 - 10)
+    assert.equal(d.lateMinutes, 15)
+    assert.equal(d.earlyLeaveMinutes, 20)
   })
   check('mid-gap punch 12:30 (between segments) stays in-window: no late/early fabrication', () => {
     const d = computeDaily({
@@ -1488,8 +1488,8 @@ section('40. S4 Jalali month/year boundary: night shift Esfand 29 → Farvardin 
       { timestamp: M3(6, 0, 21), direction: 'OUT' },    // Farvardin 1 06:00
     ], isHoliday: false, isOff: false, now: new Date(Date.UTC(2027, 2, 22, 12, 0)),
   })
-  check('late measured across the Jalali year boundary: IN 23:00 → late 50; duplicate IN reported, OUT at end → early 0', () => {
-    assert.equal(d.lateMinutes, 60 - 10)
+  check('late measured across the Jalali year boundary: IN 23:00 → late 60 (§5 full); duplicate IN reported, OUT at end → early 0', () => {
+    assert.equal(d.lateMinutes, 60)
     assert.equal(d.earlyLeaveMinutes, 0)
     assert.equal(d.note, 'DUPLICATE_IN:1')
   })
@@ -1509,14 +1509,14 @@ section('41. S4 leave attached to window start/end moves the late/early deadline
     assert.equal(d.leaveMinutes, 120)
     assert.equal(d.workedMinutes, 360) // 10:00–16:00 only — leave carved from worked
   })
-  check('same punches WITHOUT the leave → late 110 (the leave is what excuses it)', () => {
+  check('same punches WITHOUT the leave → late 120 (real 120 > tol 10 → full amount, §5)', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: dayShift, punches: [
         { timestamp: T(10), direction: 'IN' },
         { timestamp: T(16), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 110)
+    assert.equal(d.lateMinutes, 120)
   })
   check('leave 07:00–08:30 straddling the 08:00 start: deadline = 08:30 → IN 08:35 late 0 (5 < grace)', () => {
     const d = computeDaily({
@@ -1541,14 +1541,14 @@ section('41. S4 leave attached to window start/end moves the late/early deadline
     assert.equal(d.leaveMinutes, 180)
     assert.equal(d.workedMinutes, 420) // 08:00–15:00 — the leave tail replaces work
   })
-  check('same punches WITHOUT the leave → early 50 (the leave is what excuses it)', () => {
+  check('same punches WITHOUT the leave → early 60 (real 60 > tol 10 → full amount, §5)', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: dayShift, punches: [
         { timestamp: T(8), direction: 'IN' },
         { timestamp: T(15), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.earlyLeaveMinutes, 50)
+    assert.equal(d.earlyLeaveMinutes, 60)
   })
   check('leave ending exactly at the start (07:00–08:00) does NOT excuse lateness (deadline stays 08:00)', () => {
     const d = computeDaily({
@@ -1558,7 +1558,7 @@ section('41. S4 leave attached to window start/end moves the late/early deadline
       ], leaveSpans: [{ start: T(7), end: T(8), leaveTypeId: 'lt-before' }],
       isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 10)
+    assert.equal(d.lateMinutes, 20) // real 20 > tol 10 → 20 (§5)
   })
   check('mid-shift leave 10:00–12:00 has NO documented late/early effect (current behavior kept, ambiguity recorded)', () => {
     const d = computeDaily({
@@ -1568,8 +1568,8 @@ section('41. S4 leave attached to window start/end moves the late/early deadline
       ], leaveSpans: [{ start: T(10), end: T(12), leaveTypeId: 'lt-mid' }],
       isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 10)     // unchanged by the mid-shift leave
-    assert.equal(d.earlyLeaveMinutes, 20) // unchanged
+    assert.equal(d.lateMinutes, 20)     // unchanged by the mid-shift leave (real 20, §5)
+    assert.equal(d.earlyLeaveMinutes, 30) // unchanged (real 30)
   })
 })
 
@@ -1864,11 +1864,11 @@ section('48. S4 status precedence: LEAVE > MISSION > HOLIDAY/OFF; MISSION never 
 
 section('49. S4 hotfix: stray pairs never hide the real Late/Early (window-related anchors)', () => {
   // Test A (mandate): shift 15:00–23:30, grace 10; stray pair 02:30–02:50
-  // (unrelated visit); real pair 15:30–23:30 → lateMinutes === 20. Before the
+  // (unrelated visit); real pair 15:30–23:30 → real delay 30 → lateMinutes === 30 (§5 full). Before the
   // fix the stray pair was pairs[0], so firstIn=02:30 collapsed late to 0.
   // workedMinutes keeps counting the stray minutes (500) and the raw firstIn
   // column keeps the honest 02:30 — punch truth is never faked or removed.
-  check('A: stray 02:30–02:50 + real 15:30–23:30 → late 20 (was 0 before the fix), early 0, worked 500', () => {
+  check('A: stray 02:30–02:50 + real 15:30–23:30 → late 30 (§5 full real delay), early 0, worked 500', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: eveningShift, punches: [
         { timestamp: T(2, 30), direction: 'IN' },
@@ -1877,7 +1877,7 @@ section('49. S4 hotfix: stray pairs never hide the real Late/Early (window-relat
         { timestamp: T(23, 30), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 20)
+    assert.equal(d.lateMinutes, 30)
     assert.equal(d.earlyLeaveMinutes, 0)
     assert.equal(d.workedMinutes, 20 + 8 * 60) // stray minutes still counted (unchanged)
     assert.equal(iso(d.firstIn), iso(T(2, 30))) // raw punch truth kept verbatim
@@ -1912,24 +1912,25 @@ section('49. S4 hotfix: stray pairs never hide the real Late/Early (window-relat
     assert.equal(d.lateMinutes, 0)
     assert.equal(d.workedMinutes, 20 + 9 * 60)
   })
-  // Test C (mandate): the existing after-window-end arrival contract is kept
-  // EXACTLY — a lone IN 23:59 (no pairs, open session) → late 529.
-  check('C: lone IN 23:59 after the window end → late 529 unchanged (existing contract)', () => {
+  // Test C (mandate): a lone IN after the window end is measured against the
+  // shift start on TRUE instants. v1.9.3 §5: the FULL real delay counts (the
+  // tolerance only gates) — 23:59 vs 15:00 start = 539 minutes.
+  check('C: lone IN 23:59 after the window end → late 539 (§5 full real delay)', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: eveningShift, punches: [
         { timestamp: T(23, 59), direction: 'IN' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 8 * 60 + 59 - 10)
-    assert.equal(d.lateMinutes, 529)
+    assert.equal(d.lateMinutes, 8 * 60 + 59)
+    assert.equal(d.lateMinutes, 539)
     assert.equal(d.status, 'INCOMPLETE')
   })
   // Test D (mandate): a stray pair AFTER the window end must not hide a real
-  // early departure. Expected value per the engine's CURRENT policy:
-  //   earlyLeaveMinutes = max(0, winEnd − latestRelatedOut − earlyGrace)
-  //                    = 23:30 − 20:00 − 10 = 200  (the real pair; the
-  //   23:35–23:55 stray is not window-related and never moves the anchor).
-  check('D: real 15:00–20:00 + stray 23:35–23:55 after the window end → early 200 (was 0), late 0', () => {
+  // early departure. Expected value per the v1.9.3 §5 rule:
+  //   earlyLeaveMinutes = real(23:30 − 20:00) = 210 > tol 10 → 210 (the real
+  //   pair; the 23:35–23:55 stray is not window-related and never moves the
+  //   anchor).
+  check('D: real 15:00–20:00 + stray 23:35–23:55 after the window end → early 210 (§5), late 0', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: eveningShift, punches: [
         { timestamp: T(15, 0), direction: 'IN' },
@@ -1938,7 +1939,7 @@ section('49. S4 hotfix: stray pairs never hide the real Late/Early (window-relat
         { timestamp: T(23, 55), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.earlyLeaveMinutes, 200)
+    assert.equal(d.earlyLeaveMinutes, 210)
     assert.equal(d.lateMinutes, 0)
     assert.equal(d.workedMinutes, 300 + 20)
     assert.equal(iso(d.lastOut), iso(T(23, 55))) // raw column keeps the honest last punch
@@ -1956,8 +1957,8 @@ section('49. S4 hotfix: stray pairs never hide the real Late/Early (window-relat
         { timestamp: T(23, 0), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.lateMinutes, 20)        // 15:30 (first related IN), not the 02:30 stray
-    assert.equal(d.earlyLeaveMinutes, 20)   // 23:00 vs the 23:30 end − grace 10
+    assert.equal(d.lateMinutes, 30)        // 15:30 (first related IN) — real 30 (§5), not the 02:30 stray
+    assert.equal(d.earlyLeaveMinutes, 30)   // 23:00 vs the 23:30 end — real 30 > tol 10
   })
   // stray-only day: no related pair at all → the previous S4 fallback
   // contract applies verbatim (late 0, early 0, PRESENT, worked 20).
@@ -1975,7 +1976,7 @@ section('49. S4 hotfix: stray pairs never hide the real Late/Early (window-relat
   })
   // night shift (pure-layer robustness): a post-window stray pair must not
   // hide the real early departure there either.
-  check('night shift: stray 06:30–06:50 after the 06:00 end does not hide the real 05:00 departure (early 50)', () => {
+  check('night shift: stray 06:30–06:50 after the 06:00 end does not hide the real 05:00 departure (early 60, §5)', () => {
     const d = computeDaily({
       personId: 'p1', day: D17(), shift: nightShift, punches: [
         { timestamp: T(22, 0), direction: 'IN' },
@@ -1984,8 +1985,395 @@ section('49. S4 hotfix: stray pairs never hide the real Late/Early (window-relat
         { timestamp: T(6, 50, 18), direction: 'OUT' },
       ], isHoliday: false, isOff: false, now: NOW18(),
     })
-    assert.equal(d.earlyLeaveMinutes, 50) // 06:00 − 05:00 − 10 grace, measured on the real OUT
+    assert.equal(d.earlyLeaveMinutes, 60) // 06:00 − 05:00 = real 60 > tol 10, measured on the real OUT
     assert.equal(d.lateMinutes, 0)
+  })
+})
+
+
+/* =====================================================================
+ * v1.9.3 additions — §5 tolerance rules, §6 per-shift OT threshold,
+ * night minutes, review flag, effective-direction projection.
+ * ===================================================================== */
+import { projectEffectiveDirections } from '../src/lib/direction'
+import { applyToleranceRule } from '../src/lib/attendance'
+
+section('50. v1.9.3 §5: tolerance rule matrix (threshold gates, coefficient multiplies the FULL amount)', () => {
+  check('employer example: shift 08:00, tolerance 15, coefficient 1.5, arrival 08:20 → late 20×1.5 = 30', () => {
+    const s: ShiftLite = { ...dayShift, lateGraceMin: 15, lateMultiplier: 1.5 }
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: s, punches: [
+        { timestamp: T(8, 20), direction: 'IN' },
+        { timestamp: T(16), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.lateMinutes, 30) // NOT (20−15)×1.5 — the whole 20 is multiplied
+  })
+  check('arrival exactly AT the tolerance (08:15, tol 15) → rule not activated → 0', () => {
+    const s: ShiftLite = { ...dayShift, lateGraceMin: 15, lateMultiplier: 1.5 }
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: s, punches: [
+        { timestamp: T(8, 15), direction: 'IN' },
+        { timestamp: T(16), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.lateMinutes, 0)
+  })
+  check('arrival 1 min BELOW the tolerance → 0', () => {
+    const s: ShiftLite = { ...dayShift, lateGraceMin: 15, lateMultiplier: 1.5 }
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: s, punches: [
+        { timestamp: T(8, 14), direction: 'IN' },
+        { timestamp: T(16), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.lateMinutes, 0)
+  })
+  check('rule DISABLED → raw real delay (no threshold, no coefficient)', () => {
+    const s: ShiftLite = { ...dayShift, lateGraceMin: 15, lateMultiplier: 1.5, lateRuleEnabled: false }
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: s, punches: [
+        { timestamp: T(8, 20), direction: 'IN' },
+        { timestamp: T(16), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.lateMinutes, 20)
+  })
+  check('early-leave rule is INDEPENDENT: tol 10 coeff 2 → departure 30 early → early 60', () => {
+    const s: ShiftLite = { ...dayShift, earlyGraceMin: 10, earlyMultiplier: 2 }
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: s, punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(15, 30), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.earlyLeaveMinutes, 60) // real 30 × 2 — late coefficient stays 1
+  })
+  check('early rule disabled → raw early minutes', () => {
+    const s: ShiftLite = { ...dayShift, earlyGraceMin: 10, earlyMultiplier: 2, earlyRuleEnabled: false }
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: s, punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(15, 30), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.earlyLeaveMinutes, 30)
+  })
+  check('applyToleranceRule unit matrix: negative/zero real → 0; multiplier ≤ 0 or non-finite falls back to 1', () => {
+    assert.equal(applyToleranceRule(-5, 10, 1.5, true), 0)
+    assert.equal(applyToleranceRule(0, 10, 1.5, true), 0)
+    assert.equal(applyToleranceRule(20, 10, 0, true), 20) // bad multiplier → 1
+    assert.equal(applyToleranceRule(20, 10, -3, true), 20)
+    assert.equal(applyToleranceRule(20, 10, Number.NaN, true), 20)
+    assert.equal(applyToleranceRule(20, 10, 1.5, undefined), 30) // enabled defaults true
+    assert.equal(applyToleranceRule(20, -5, 1.5, true), 30) // negative tolerance → any delay activates
+  })
+  check('rounding: coefficient 1.5 on 21 real minutes → 31.5 → 32 (round)', () => {
+    assert.equal(applyToleranceRule(21, 10, 1.5, true), 32)
+  })
+})
+
+section('51. v1.9.3 §6: per-shift overtime activation threshold (gate only, never subtracted)', () => {
+  const otShift = (threshold: number | null): ShiftLite => ({
+    ...dayShift,
+    overtimeThresholdMin: threshold,
+  })
+  // dayShift standard = 8*60 = 480
+  check('per-shift threshold 60: worked 480+45 → OT 0 (45 ≤ 60 — not activated)', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: otShift(60), punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(15, 45), direction: 'OUT' }, // worked 465 = 480 − 15
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    // 465 < 480 → no OT at all in this setup; use +45 excess instead:
+    const d2 = computeDaily({
+      personId: 'p1', day: D17(), shift: otShift(60), punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(16, 45), direction: 'OUT' }, // worked 525 = 480 + 45
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.workedMinutes, 465)
+    assert.equal(d.overtimeMinutes, 0)
+    assert.equal(d2.workedMinutes, 525)
+    assert.equal(d2.overtimeMinutes, 0) // 45 ≤ 60
+  })
+  check('per-shift threshold 60: worked 480+61 → OT 61 (FULL excess — threshold NOT subtracted)', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: otShift(60), punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(18, 1), direction: 'OUT' }, // worked 601 = 480 + 121
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.workedMinutes, 601)
+    assert.equal(d.overtimeMinutes, 121)
+  })
+  check('per-shift threshold 0: worked 480+1 → OT 1', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: otShift(0), punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(16, 1), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.overtimeMinutes, 1)
+  })
+  check('threshold NULL → global fallback (otThresholdMinutes input, default 30)', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: otShift(null), punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(16, 30), direction: 'OUT' }, // 510 = 480 + 30
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.overtimeMinutes, 0) // 30 ≤ global 30
+    const d2 = computeDaily({
+      personId: 'p1', day: D17(), shift: otShift(null), otThresholdMinutes: 45, punches: [
+        { timestamp: T(8), direction: 'IN' },
+        { timestamp: T(16, 46), direction: 'OUT' }, // 526 = 480 + 46
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d2.overtimeMinutes, 46) // 46 > 45 → full excess
+  })
+})
+
+section('52. v1.9.3 §6/§7: night minutes (22:00–06:00 Tehran local, valid pairs only)', () => {
+  check('day shift 08–16 → night 0', () => {
+    const d = daily([
+      { timestamp: T(8), direction: 'IN' },
+      { timestamp: T(16), direction: 'OUT' },
+    ])
+    assert.equal(d.nightMinutes, 0)
+  })
+  check('evening shift 15–23:30 → night = 22:00→23:30 = 90', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: eveningShift, punches: [
+        { timestamp: T(15), direction: 'IN' },
+        { timestamp: T(23, 30), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.nightMinutes, 90)
+  })
+  check('night shift 22–06(+1) → night = 480 (the whole session)', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: nightShift, punches: [
+        { timestamp: T(22), direction: 'IN' },
+        { timestamp: T(6, 0, 18), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.nightMinutes, 480)
+  })
+  check('session crossing INTO the night: 20:00–02:00(+1) → night = 22:00→02:00 = 240', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: dayShift, punches: [
+        { timestamp: T(20), direction: 'IN' },
+        { timestamp: T(2, 0, 18), direction: 'OUT' },
+      ], isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.nightMinutes, 240)
+  })
+  check('mission time is NOT night work: mission 22–24 (clipped to the day coverage) with no punches → night 0', () => {
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: null, punches: [],
+      missionSpans: [{ start: T(22), end: T(6, 0, 18) }],
+      isHoliday: false, isOff: false, now: NOW18(),
+    })
+    // mission credit is clipped to this workday's coverage (its Tehran day):
+    // 22:00→24:00 = 120 minutes here; the after-midnight part belongs to the
+    // NEXT workday bucket in the real engine (coverageWindowsByDay).
+    assert.equal(d.missionMinutes, 120)
+    assert.equal(d.nightMinutes, 0) // mission credit is never counted as night work
+  })
+})
+
+section('53. v1.9.3 §4: review-needed flag (engine flags, never judges)', () => {
+  check('normal 2-punch day → reviewNeeded false', () => {
+    const d = daily([
+      { timestamp: T(8), direction: 'IN' },
+      { timestamp: T(16), direction: 'OUT' },
+    ])
+    assert.equal(d.reviewNeeded, false)
+  })
+  check('odd punch count (3 AUTO punches) → reviewNeeded true (IN_WITHOUT_OUT)', () => {
+    const d = daily([
+      { timestamp: T(8), direction: 'AUTO' },
+      { timestamp: T(12), direction: 'AUTO' },
+      { timestamp: T(16), direction: 'AUTO' },
+    ])
+    assert.equal(d.reviewNeeded, true)
+    assert.ok(d.note && d.note.includes('IN_WITHOUT_OUT'))
+  })
+  check('duplicate IN → reviewNeeded true', () => {
+    const d = daily([
+      { timestamp: T(8), direction: 'IN' },
+      { timestamp: T(9), direction: 'IN' },
+      { timestamp: T(16), direction: 'OUT' },
+    ])
+    assert.equal(d.reviewNeeded, true)
+    assert.ok(d.note && d.note.includes('DUPLICATE_IN'))
+  })
+  check('simultaneous punches → reviewNeeded true', () => {
+    const d = daily([
+      { timestamp: T(8), direction: 'AUTO' },
+      { timestamp: T(8), direction: 'AUTO' },
+    ])
+    assert.equal(d.reviewNeeded, true)
+    assert.ok(d.note && d.note.includes('SIMULTANEOUS'))
+  })
+  check('no punches at all → reviewNeeded false', () => {
+    const d = daily([])
+    assert.equal(d.reviewNeeded, false)
+  })
+})
+
+section('54. v1.9.3 §1.3: effective direction = pairing projection (DEVICE/SEQUENCE/UNKNOWN)', () => {
+  check('4 AUTO punches 08/12/13/17 (mid-shift break) → IN/OUT/IN/OUT, source SEQUENCE', () => {
+    const punches = [
+      { timestamp: T(8), direction: 'AUTO' },
+      { timestamp: T(12), direction: 'AUTO' },
+      { timestamp: T(13), direction: 'AUTO' },
+      { timestamp: T(17), direction: 'AUTO' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN', 'OUT', 'IN', 'OUT'])
+    assert.ok(proj.every((p) => p.source === 'SEQUENCE')) // no device value → software inference
+  })
+  check('NP756+ day: ALL punches report deviceDirection IN — effective still alternates IN/OUT/IN/OUT', () => {
+    const punches = [
+      { timestamp: T(8), direction: 'AUTO', deviceDirection: 'IN' },
+      { timestamp: T(12), direction: 'AUTO', deviceDirection: 'IN' },
+      { timestamp: T(13), direction: 'AUTO', deviceDirection: 'IN' },
+      { timestamp: T(17), direction: 'AUTO', deviceDirection: 'IN' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN', 'OUT', 'IN', 'OUT'])
+    // source: agreement → DEVICE; contradiction → SEQUENCE (the device said IN, the pairing says OUT)
+    assert.deepEqual(proj.map((p) => p.source), ['DEVICE', 'SEQUENCE', 'DEVICE', 'SEQUENCE'])
+  })
+  check('918 punches, all raw direction IN (the real NP756+ sample size): 459 pairs, alternating, no all-ورود day', () => {
+    const punches = Array.from({ length: 918 }, (_, i) => ({
+      // one punch every 2 minutes starting 00:00 → 30.6 hours... use 47s spacing
+      // inside one day instead: 918 × 47s ≈ 12h
+      timestamp: new Date(Date.UTC(2026, 10, 17, 0, 0, 0) + i * 47_000),
+      direction: 'AUTO',
+      deviceDirection: 'IN',
+    }))
+    const result = pairPunches(punches)
+    assert.equal(result.pairs.length, 459)
+    const proj = projectEffectiveDirections(punches, result)
+    const dirs = proj.map((p) => p.direction)
+    assert.equal(dirs.filter((x) => x === 'IN').length, 459)
+    assert.equal(dirs.filter((x) => x === 'OUT').length, 459)
+    // strict alternation by time order
+    const byTime = proj.map((p, i) => ({ t: punches[i].timestamp.getTime(), d: p.direction }))
+    for (let i = 0; i < byTime.length; i++) {
+      assert.equal(byTime[i].d, i % 2 === 0 ? 'IN' : 'OUT')
+    }
+    const srcs = proj.map((p) => p.source)
+    assert.equal(srcs.filter((x) => x === 'DEVICE').length, 459)
+    assert.equal(srcs.filter((x) => x === 'SEQUENCE').length, 459)
+  })
+  check('5 punches (odd) → IN/OUT/IN/OUT/IN, the 5th is the open session; day flagged for review', () => {
+    const punches = [
+      { timestamp: T(8), direction: 'AUTO' },
+      { timestamp: T(12), direction: 'AUTO' },
+      { timestamp: T(13), direction: 'AUTO' },
+      { timestamp: T(17), direction: 'AUTO' },
+      { timestamp: T(18), direction: 'AUTO' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN', 'OUT', 'IN', 'OUT', 'IN'])
+    assert.equal(result.openPairIndex, 4)
+    const d = computeDaily({
+      personId: 'p1', day: D17(), shift: dayShift, punches, isHoliday: false, isOff: false, now: NOW18(),
+    })
+    assert.equal(d.reviewNeeded, true)
+  })
+  check('incomplete day (single punch) → the lone punch is IN (open session) + reviewNeeded', () => {
+    const punches = [{ timestamp: T(8), direction: 'AUTO' }]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN'])
+    const d = computeDaily({ personId: 'p1', day: D17(), shift: dayShift, punches, isHoliday: false, isOff: false, now: NOW18() })
+    assert.equal(d.status, 'INCOMPLETE')
+    assert.equal(d.reviewNeeded, true)
+  })
+  check('duplicate punch → UNKNOWN (never a confident direction for unpaired punches)', () => {
+    const punches = [
+      { timestamp: T(8), direction: 'IN' },
+      { timestamp: T(8, 5), direction: 'IN' }, // DUPLICATE_IN
+      { timestamp: T(16), direction: 'OUT' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.equal(proj[0].direction, 'IN')
+    assert.equal(proj[1].direction, null)
+    assert.equal(proj[1].source, 'UNKNOWN')
+    assert.equal(proj[2].direction, 'OUT')
+  })
+  check('FKATTEND reader with TRUE in/out values → every source is DEVICE', () => {
+    const punches = [
+      { timestamp: T(8), direction: 'AUTO', deviceDirection: 'IN' },
+      { timestamp: T(12), direction: 'AUTO', deviceDirection: 'OUT' },
+      { timestamp: T(13), direction: 'AUTO', deviceDirection: 'IN' },
+      { timestamp: T(17), direction: 'AUTO', deviceDirection: 'OUT' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN', 'OUT', 'IN', 'OUT'])
+    assert.ok(proj.every((p) => p.source === 'DEVICE'))
+  })
+  check('night shift 22:00 / 06:00(+1) → IN / OUT', () => {
+    const punches = [
+      { timestamp: T(22), direction: 'AUTO' },
+      { timestamp: T(6, 0, 18), direction: 'AUTO' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN', 'OUT'])
+  })
+  check('same-instant punches: the 0-minute WILD pair gets IN/OUT roles; the later orphan OUT stays UNKNOWN', () => {
+    const punches = [
+      { timestamp: T(8), direction: 'AUTO' },
+      { timestamp: T(8), direction: 'AUTO' },
+      { timestamp: T(16), direction: 'OUT' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    // deterministic tie-break: the two same-instant WILDs form a 0-minute pair
+    // (first opens, second closes) → IN/OUT; the 16:00 OUT arrives with no open
+    // session → OUT_WITHOUT_IN orphan → UNKNOWN (never a confident direction).
+    assert.equal(proj[0].direction, 'IN')
+    assert.equal(proj[1].direction, 'OUT')
+    assert.equal(proj[2].direction, null)
+    assert.equal(proj[2].source, 'UNKNOWN')
+    assert.ok(result.anomalies.some((a) => a.reason === 'SIMULTANEOUS'))
+    assert.ok(result.anomalies.some((a) => a.reason === 'OUT_WITHOUT_IN'))
+  })
+  check('out-of-shift-window punches still pair → direction from the pairing, not the clock time', () => {
+    // a 02:30–02:50 stray visit on an evening 15:00–23:30 shift: effective IN/OUT
+    // comes from the PAIRING (never a hour-of-day guess), and the real session
+    // 15:10/23:10 also pairs → IN/OUT/IN/OUT.
+    const punches = [
+      { timestamp: T(2, 30), direction: 'AUTO' },
+      { timestamp: T(2, 50), direction: 'AUTO' },
+      { timestamp: T(15, 10), direction: 'AUTO' },
+      { timestamp: T(23, 10), direction: 'AUTO' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN', 'OUT', 'IN', 'OUT'])
+  })
+  check('manual punch with explicit IN direction (no device value) → IN with source SEQUENCE', () => {
+    const punches = [
+      { timestamp: T(8), direction: 'IN' },
+      { timestamp: T(16), direction: 'OUT' },
+    ]
+    const result = pairPunches(punches)
+    const proj = projectEffectiveDirections(punches, result)
+    assert.deepEqual(proj.map((p) => p.direction), ['IN', 'OUT'])
+    assert.ok(proj.every((p) => p.source === 'SEQUENCE'))
   })
 })
 

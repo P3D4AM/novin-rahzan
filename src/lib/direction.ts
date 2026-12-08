@@ -128,3 +128,77 @@ export function deviceDirectionFa(d: DeviceDirection | null | undefined): string
   if (d === 'OUT') return 'خروج'
   return 'نامشخص'
 }
+
+/* =====================================================================
+ * v1.9.3 (§1.3) — EFFECTIVE direction: a projection of the REAL pairing
+ * algorithm's output, never a second algorithm.
+ * =====================================================================
+ * The engine's pairing state machine (src/lib/pairing.ts) already decides
+ * which punch opens a work session and which closes it — including
+ * positional (WILD/AUTO) pairing for single-reader clocks like the NP756+
+ * that report IN for every punch. The effective direction of a punch is
+ * exactly the role the pairing gave it:
+ *
+ *   - the IN member of a valid pair        → IN
+ *   - the OUT member of a valid pair       → OUT
+ *   - the punch of a still-open session    → IN (its session never closed)
+ *   - every OTHER punch (unpaired, duplicate, orphan, simultaneous-extra)
+ *     → UNKNOWN — never a confident guess ("ترددهای جفت‌نشده، مبهم و ناقص
+ *       نباید با اطمینان کاذب تعیین جهت شوند").
+ *
+ * The SOURCE says how that direction was determined:
+ *   DEVICE   — the device itself reported this exact direction (agreement)
+ *   SEQUENCE — the software's pairing/order algorithm inferred it (device
+ *              value was absent, or contradicted the pairing result — e.g.
+ *              an NP756+ OUT-punch that still reports IN)
+ *   UNKNOWN  — no confident direction at all
+ *
+ * The raw device value is NEVER replaced: it stays in deviceDirection /
+ * RawPunch.inOutModeRaw exactly as received. There is no timestamp-of-day
+ * heuristic here — only the pairing output and the device's own claim.
+ */
+
+/** How an effective direction was determined (§1.3). */
+export type EffectiveDirectionSource = 'DEVICE' | 'SEQUENCE' | 'UNKNOWN'
+
+/** Effective direction + its source for one punch. */
+export interface EffectiveDirectionInfo {
+  direction: DeviceDirection | null // null = UNKNOWN
+  source: EffectiveDirectionSource
+}
+
+/** Persian label for the source (UI). */
+export function directionSourceFa(s: EffectiveDirectionSource | string | null | undefined): string {
+  if (s === 'DEVICE') return 'دستگاه'
+  if (s === 'SEQUENCE') return 'الگوریتم ترتیبی'
+  return 'نامشخص'
+}
+
+/**
+ * Project the pairing result onto the ORIGINAL punch array (same order):
+ * punches[i] gets the effective direction the pairing assigned to it.
+ * PURE — reads only its inputs. Accepts the same punch shape the pairing
+ * consumed (plus the optional device-reported direction).
+ */
+export function projectEffectiveDirections(
+  punches: Array<{ timestamp: Date; direction?: string | null; deviceDirection?: string | null }>,
+  result: {
+    pairs: Array<{ inIndex: number; outIndex: number }>
+    openPairIndex: number | null
+  },
+): EffectiveDirectionInfo[] {
+  // role per ORIGINAL input index (pairing indexes refer to the same array)
+  const role = new Map<number, DeviceDirection>()
+  for (const p of result.pairs) {
+    role.set(p.inIndex, 'IN')
+    role.set(p.outIndex, 'OUT')
+  }
+  if (result.openPairIndex !== null) role.set(result.openPairIndex, 'IN')
+  return punches.map((p, i) => {
+    const d = role.get(i) ?? null
+    if (!d) return { direction: null, source: 'UNKNOWN' as const }
+    const dd: DeviceDirection | null =
+      p.deviceDirection === 'IN' || p.deviceDirection === 'OUT' ? p.deviceDirection : null
+    return { direction: d, source: dd === d ? ('DEVICE' as const) : ('SEQUENCE' as const) }
+  })
+}
