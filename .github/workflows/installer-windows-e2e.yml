@@ -391,35 +391,47 @@ jobs:
           # five invalid answers for the DBMODE prompt; the installer must
           # consume exactly five, print the re-ask message each time, then
           # STOP with the "Too many invalid answers" error and exit code 1.
-          # PS 5.1 hazard: piping INTO a native command turns every stderr line
+          # PS 5.1 hazard 1: piping INTO a native command turns every stderr line
           # of the whole child tree (npm deprecation warnings!) into an
           # ErrorRecord (NativeCommandError) and fails the step. So: answers
           # go to a FILE and CMD does stdin AND all output redirection itself
           # - PowerShell never touches the streams.
-          Set-Content -Path s11-answers.txt -Value "not-a-number`n3`nx`nyes`n42`n" -NoNewline -Encoding Ascii
+          # PS 5.1 hazard 2 + cmd semantics: the answers file MUST be CRLF.
+          # `set /p` terminates a line on CR+LF - an LF-only file made it read
+          # the WHOLE file as one line, the answer then expanded multi-line
+          # inside `if "%DBMODE%"=="1"` and the batch died with "The syntax of
+          # the command is incorrect." (exit 255) BEFORE the validation loop
+          # (proven: hex dump of the Set-Content output showed bare 0A).
+          # Windows PowerShell Set-Content writes embedded `n as LF - so the
+          # CRLF pair is spelled out explicitly per line.
+          $answers = "not-a-number`r`n3`r`nx`r`nyes`r`n42`r`n"
+          [System.IO.File]::WriteAllBytes('s11-answers.txt', [System.Text.Encoding]::ASCII.GetBytes($answers))
           cmd /c ".\INSTALL.bat < s11-answers.txt > install-run.log 2>&1"
           $code = $LASTEXITCODE
           $log = Get-Content install-run.log -Raw
-          # diagnostics: the log tail + the answers bytes (CRLF visibility)
-          Write-Host '--- install-run.log (tail 60) ---'
-          Get-Content install-run.log -Tail 60
-          Write-Host '--- s11-answers.txt (hex head) ---'
-          $bytes = [System.IO.File]::ReadAllBytes('s11-answers.txt')[0..40]
-          Write-Host (($bytes | ForEach-Object { $_.ToString('X2') }) -join ' ')
-          Write-Host "exit code: $code"
-          if ($code -eq 0) { Write-Error 'install must FAIL after 5 invalid answers'; exit 1 }
-          if ($log -notmatch [regex]::Escape('The answer was not understood')) { Write-Error 'the invalid-answer guidance message is missing'; exit 1 }
+          # assertions collect failures FIRST; the log tail is dumped only when
+          # something failed (keeps green runs lean, red runs debuggable)
+          $fail = @()
+          if ($code -eq 0) { $fail += "install must FAIL after 5 invalid answers (exit was $code)" }
+          if ($log -notmatch [regex]::Escape('The answer was not understood')) { $fail += 'the invalid-answer guidance message is missing' }
           $reasks = ([regex]::Matches($log, [regex]::Escape('The answer was not understood'))).Count
-          if ($reasks -lt 5) { Write-Error "expected at least 5 re-ask messages, saw $reasks"; exit 1 }
-          if ($log -notmatch [regex]::Escape('Too many invalid answers')) { Write-Error 'the final stop message is missing'; exit 1 }
+          if ($reasks -lt 5) { $fail += "expected at least 5 re-ask messages, saw $reasks" }
+          if ($log -notmatch [regex]::Escape('Too many invalid answers')) { $fail += 'the final stop message is missing' }
           # nothing must have been seeded or bootstrapped on the invalid path
           if ($log -notmatch [regex]::Escape('Loading demo data') -and $log -notmatch 'Database state: DATA') {
             if (Test-Path 'db\custom.db') {
               # the file itself may exist (stage 5 created the schema); what
               # must NOT exist is the bootstrap of the empty-install admin
-              if (Test-Path 'db\FIRST-LOGIN.txt') { Write-Error 'FIRST-LOGIN.txt was written despite the invalid answers'; exit 1 }
+              if (Test-Path 'db\FIRST-LOGIN.txt') { $fail += 'FIRST-LOGIN.txt was written despite the invalid answers' }
             }
           }
-          if ($log -match 'INSTALLATION COMPLETE') { Write-Error 'the installer must NOT report success'; exit 1 }
+          if ($log -match 'INSTALLATION COMPLETE') { $fail += 'the installer must NOT report success' }
+          if ($fail.Count) {
+            Write-Host "exit code: $code"
+            Write-Host '--- install-run.log (tail 40) ---'
+            Get-Content install-run.log -Tail 40
+            Write-Error ($fail -join '; ')
+            exit 1
+          }
           Write-Host 'S11 OK: five invalid answers -> clean stop, nothing seeded'
           exit 0
