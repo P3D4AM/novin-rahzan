@@ -288,11 +288,11 @@ section('ساختار Batch — پرانتز، بدون Delayed Expansion، مس
 
 section('برچسب‌ها و کنترل جریان (goto امن با CRLF)')
 {
-  const labels = [...bat.matchAll(/^:([a-z]+)\s*$/gim)].map((m) => m[1])
+  const labels = [...bat.matchAll(/^:([a-z_]+)\s*$/gim)].map((m) => m[1])
   check('برچسب‌های مورد نیاز موجودند: freshdb و dbempty و dbdemo و afterdb و fail و statedata و noschema و nofile', ['freshdb', 'dbempty', 'dbdemo', 'afterdb', 'fail', 'statedata', 'noschema', 'nofile'].every((l) => labels.includes(l)), JSON.stringify(labels))
   const dup = labels.filter((l, i) => labels.indexOf(l) !== i)
   check('برچسب تکراری وجود ندارد', dup.length === 0, JSON.stringify(dup))
-  const gotoTargets = [...bat.matchAll(/goto :([a-z]+)/gi)].map((m) => m[1].toLowerCase())
+  const gotoTargets = [...bat.matchAll(/goto :([a-z_]+)/gi)].map((m) => m[1].toLowerCase())
   const missing = [...new Set(gotoTargets)].filter((t) => !labels.includes(t))
   check('همهٔ مقصدهای goto دارای برچسب هستند', missing.length === 0, JSON.stringify(missing))
   // a label line inside a parenthesized block is unreachable garbage — cmd
@@ -348,7 +348,7 @@ section('dburl-from-path.mjs — کدگذاری واقعی مسیر (اجرا ر
   check('هیچ کاراکتر خامِ نیازمند کدگذاری در خروجی نیست', asciiOut.status === 0 && !/[ ()!&]/.test(asciiOut.stdout.trim()), JSON.stringify(asciiOut.stdout))
 }
 
-section('نگهبان مسیر غیرASCII در INSTALL.bat (v1.9.1)')
+section('نگهبان مسیر غیرASCII در INSTALL.bat (v1.9.1) + برچسب‌های goto (hotfix v1.9.2)')
 {
   const guardAt = bat.indexOf('NON_ASCII_PATH')
   check('بررسی غیرASCII بودن مسیر با node انجام می‌شود (پیش از هر نوشتن)', guardAt >= 0)
@@ -357,10 +357,61 @@ section('نگهبان مسیر غیرASCII در INSTALL.bat (v1.9.1)')
   // from a path the installer cannot handle
   const npmInstallAt = bat.indexOf('call npm install')
   check('نگهبان قبل از نصب بسته‌ها اجرا می‌شود', guardAt >= 0 && npmInstallAt >= 0 && guardAt < npmInstallAt, `guard=${guardAt} npm=${npmInstallAt}`)
-  const msgSlice = bat.slice(guardAt, guardAt + 1200)
-  check('پیام روشن به کاربر: پوشه را به مسیر انگلیسی ساده ببرد', /move the extracted folder to a simple English path/i.test(msgSlice))
-  check('پیام خطا چیزی تغییر نداده را اعلام می‌کند (نصب ناقص نمی‌سازد)', /Nothing was changed yet/i.test(msgSlice))
-  check('پس از پیام، توقف با کد خطا (نه ادامهٔ نصب)', /exit \/b 1/.test(msgSlice))
+
+  // v1.9.2 hotfix: the failure handling must be GOTO LABELS (top-level echo,
+  // where %ROOT% expands exactly), never a nested if-block — see the next
+  // section for the why (the ")" paren-injection hazard).
+  const nonasciiLabelAt = bat.search(/^:pathfail_nonascii\s*$/im)
+  const unknownLabelAt = bat.search(/^:pathfail_unknown\s*$/im)
+  check('شاخه‌های شکستِ نگهبان، برچسب goto هستند (:pathfail_unknown/:pathfail_nonascii)', nonasciiLabelAt > 0 && unknownLabelAt > 0)
+  check('پس از نگهبان، انشعاب با goto تک‌خطی است (نه بلوک if تودرتو)', /if errorlevel 3 goto :pathfail_nonascii\nif errorlevel 1 goto :pathfail_unknown/.test(bat))
+  check('ترتیب تست errorlevel: اول ۳ (غیرASCII) بعد ۱ — وگرنه ۳ در شاخهٔ ۱ می‌افتد', bat.indexOf('if errorlevel 3 goto :pathfail_nonascii') < bat.indexOf('if errorlevel 1 goto :pathfail_unknown'))
+
+  // message assertions point at the LABEL section (top level), not a block
+  const labelSlice = bat.slice(nonasciiLabelAt, nonasciiLabelAt + 900)
+  check('پیام روشن به کاربر: پوشه را به مسیر انگلیسی ساده ببرد', /move the extracted folder to a simple English path/i.test(labelSlice))
+  check('پیام خطا چیزی تغییر نداده را اعلام می‌کند (نصب ناقص نمی‌سازد)', /Nothing was changed yet/i.test(labelSlice))
+  check('پس از پیام، توقف با کد خطا (نه ادامهٔ نصب)', /exit \/b 1/.test(labelSlice))
+  check('مسیر واقعی در پیام دیده می‌شود (echo %ROOT% در سطح بالا)', /echo\s+%ROOT%/.test(labelSlice))
+}
+
+section('خطر تزریق پرانتز: هیچ echoمسیری داخل بلوک پرانتزی (hotfix v1.9.2)')
+{
+  // ROOT CAUSE (proven on a real windows runner, workflow scenario S10):
+  // when a %-variable that can contain ")" (ROOT = install path, DBURL) is
+  // expanded INSIDE a parenthesized batch block, the injected ")" CLOSES the
+  // block early and re-associates the following ") else (" — a PASSED path
+  // check (exit 0) then printed "could not be verified" and stopped the
+  // install from C:\Ho!zor Plus\Installer (E2e).
+  // Static rule: REM lines aside, no %ROOT% / %DBURL% / %~dp0 expansion may
+  // appear on a line nested inside ( ) — top-level lines are exact and safe.
+  const lines = bat.split('\n')
+  let depth = 0
+  const offenders: Array<[number, string]> = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const s = line.trim()
+    if (!s || s.toUpperCase().startsWith('REM')) continue // REM lines are skipped by cmd's block scanner
+    let inQ = false, opens = 0, closes = 0, j = 0
+    while (j < line.length) {
+      const c = line[j]
+      if (c === '"') inQ = !inQ
+      else if (!inQ) {
+        if (c === '(') opens++
+        else if (c === ')') closes++
+        else if (c === '^' && j + 1 < line.length) j++ // escaped char
+      }
+      j++
+    }
+    if (depth > 0 && /%ROOT%|%DBURL%|%~dp0/.test(line)) offenders.push([i + 1, s.slice(0, 80)])
+    depth += opens - closes
+  }
+  check('هیچ بسط %ROOT%/%DBURL%/%~dp0 داخل بلوک پرانتزی نیست', offenders.length === 0, offenders.map(([n, l]) => `line ${n}: ${l}`).join(' | '))
+  check('ساختار بلوک‌ها متوازن است (عمق نهایی صفر)', depth === 0, `depth=${depth}`)
+  // and the delayed-expansion rules from v1.9.1 still hold
+  check('setlocal DisableDelayedExpansion سر فایل است', /^\s*setlocal DisableDelayedExpansion/m.test(bat))
+  const noRem = bat.split('\n').filter((l) => !l.trim().toUpperCase().startsWith('REM')).join('\n')
+  check('هیچ !VAR! تمدیدشده در فایل نیست (خطوط REM مستثنا)', !/![A-Z_][A-Z0-9_]*!/.test(noRem))
 }
 
 section('test-db-raw — مسیریابی SELECT صحیح (اصلاح ممیزی v1.9.0)')

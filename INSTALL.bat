@@ -113,27 +113,16 @@ REM NON-ASCII characters in the install path (Persian, Arabic, ...) cannot be
 REM handled reliably by the Windows batch language: this file is parsed in the
 REM console code page, so the path would corrupt somewhere in the 8 stages
 REM below. Refuse LOUDLY before anything is written - never half-install.
+REM v1.9.2 hotfix: the failure branches are GOTO LABELS, never nested
+REM if-blocks. When %ROOT% expands INSIDE a parenthesized block and the path
+REM contains ")" (e.g. "C:\Ho!zor Plus\Installer (E2e)"), that injected paren
+REM CLOSES the block early and re-associates the "else" with the outer if -
+REM so a PASSED check (exit 0) printed "could not be verified" and stopped
+REM the install (proven on a real Windows runner - workflow scenario S10).
+REM At top level %ROOT% expands exactly, like the "Install folder:" line above.
 node -e "if(/[^\x20-\x7E]/.test(process.argv[1]||'')){console.error('NON_ASCII_PATH');process.exit(3)}" "%ROOT%"
-if errorlevel 1 (
-    echo.
-    if errorlevel 3 (
-        echo   [ERROR] The install folder path contains non-English characters:
-        echo           %ROOT%
-        echo.
-        echo           The Windows command interpreter cannot run the installer
-        echo           from such a folder - the path would be corrupted and the
-        echo           installation would fail halfway.
-        echo.
-        echo           FIX: move the extracted folder to a simple English path,
-        echo           for example:   C:\HozorPlus
-        echo           then run INSTALL.bat again. Nothing was changed yet.
-    ) else (
-        echo   [ERROR] The install folder path could not be verified.
-    )
-    echo.
-    pause
-    exit /b 1
-)
+if errorlevel 3 goto :pathfail_nonascii
+if errorlevel 1 goto :pathfail_unknown
 
 REM ================== 1c) DATABASE_URL (built by Node - correct for every safe path) ==================
 REM The old batch substitution (spaces only) mangled "%%" and could not handle
@@ -392,6 +381,31 @@ echo       no windows, no tokens. See README.md for details.
 echo.
 pause
 exit /b 0
+
+REM ================== path-safety failure labels (v1.9.2 hotfix) ==================
+REM Top-level echo of %ROOT% is paren-safe: the "Install folder:" banner at the
+REM top of this file already proves the path echoes exactly from any folder.
+:pathfail_unknown
+echo.
+echo   [ERROR] The install folder path could not be verified.
+echo.
+pause
+exit /b 1
+
+:pathfail_nonascii
+echo.
+echo   [ERROR] The install folder path contains non-English characters:
+echo           %ROOT%
+echo.
+echo           The Windows command interpreter cannot run the installer
+echo           from such a folder - the path would be corrupted and the
+echo           installation would fail halfway.
+echo.
+echo           FIX: move the extracted folder to a simple English path,
+echo           for example:   C:\HozorPlus
+echo           then run INSTALL.bat again. Nothing was changed yet.
+pause
+exit /b 1
 
 :fail
 echo.

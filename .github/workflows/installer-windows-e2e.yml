@@ -12,10 +12,10 @@
 #   S7  .env secrets survive the re-install                       [job: install]
 #   S8  DB-state detection: DATA vs EMPTY via the real CLI         [job: install]
 #   S9  build ran WITH build-with-lock and the lock is released   [job: install]
-#   S2  npm install failure  → stage-2 message, non-zero exit      [job: fail-npm]
-#   S3  prisma generate fail → stage-3 message, non-zero exit      [job: fail-generate]
-#   S4  verify-native failure (allowScripts revoked) → stage-3/4   [job: fail-verify]
-#   S5  database error (path blocked) → stage-5 message            [job: fail-db]
+#   S2  npm install failure  -> stage-2 message, non-zero exit      [job: fail-npm]
+#   S3  prisma generate fail -> stage-3 message, non-zero exit      [job: fail-generate]
+#   S4  verify-native failure (allowScripts revoked) -> stage-3/4   [job: fail-verify]
+#   S5  database error (path blocked) -> stage-5 message            [job: fail-db]
 #
 # v1.9.2 additions:
 #   S10 REAL install from a path with "!", spaces AND parentheses —
@@ -106,9 +106,9 @@ jobs:
           # v1.9.1 — THE V1.9.0 AUDIT FIX in this workflow: the old assertions
           # were `$out -notmatch 'n:\s*1'` on the RAW output of test-db-raw.mjs.
           # In v1.9.0 the SELECT was routed through $executeRawUnsafe (which
-          # SQLite rejects for row-returning statements) → the query FAILED with
-          # exit 1 and EMPTY stdout → PowerShell's -notmatch on empty/`$null`
-          # silently evaluated falsy → the step stayed GREEN while it had
+          # SQLite rejects for row-returning statements) -> the query FAILED with
+          # exit 1 and EMPTY stdout -> PowerShell's -notmatch on empty/`$null`
+          # silently evaluated falsy -> the step stayed GREEN while it had
           # verified NOTHING (proven in the v1.9.0 run logs). The assertions
           # below are exit-code checked AND parse the exact RAW_JSON count.
           function Assert-RawCount([string]$Sql, [int]$Expect, [string]$What) {
@@ -236,7 +236,7 @@ jobs:
       - name: Block the db path and run INSTALL.bat
         shell: powershell
         run: |
-          # a FILE named `db` where the directory must be → db push cannot write.
+          # a FILE named `db` where the directory must be -> db push cannot write.
           # (the checkout ships db/.gitkeep — remove the DIRECTORY first)
           if (Test-Path db) { Remove-Item -Recurse -Force db }
           'blocker' | Out-File -Encoding ascii db
@@ -410,5 +410,5 @@ jobs:
             }
           }
           if ($log -match 'INSTALLATION COMPLETE') { Write-Error 'the installer must NOT report success'; exit 1 }
-          Write-Host 'S11 OK: five invalid answers → clean stop, nothing seeded'
+          Write-Host 'S11 OK: five invalid answers -> clean stop, nothing seeded'
           exit 0
