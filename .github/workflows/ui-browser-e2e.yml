@@ -68,7 +68,7 @@ jobs:
         run: node scripts/test-dburl-e2e.mjs
 
       - name: Install Playwright (test-only, --no-save keeps the shipped package.json clean)
-        run: npm install --no-save playwright@1.57.0
+        run: npm install --no-save playwright@latest
 
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
