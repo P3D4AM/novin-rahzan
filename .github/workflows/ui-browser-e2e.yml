@@ -67,6 +67,9 @@ jobs:
       - name: Database-path E2E — REAL launcher boot from 'Ho!zor Plus/Installer (E2e)' (§1.1)
         run: node scripts/test-dburl-e2e.mjs
 
+      - name: Install Playwright (test-only, --no-save keeps the shipped package.json clean)
+        run: npm install --no-save playwright@1.57.0
+
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
