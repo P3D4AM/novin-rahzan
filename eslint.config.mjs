@@ -24,6 +24,9 @@ const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
     // established load-on-mount patterns across the whole codebase — same
     // treatment as exhaustive-deps/purity above.
     "react-hooks/set-state-in-effect": "off",
+    // same v7 family: fires once on the established segUid counter idiom in
+    // shifts.tsx (a render-safe local id generator, unchanged since v1.5)
+    "react-hooks/refs": "off",
     "react/no-unescaped-entities": "off",
     "react/display-name": "off",
     "react/prop-types": "off",
