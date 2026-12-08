@@ -391,8 +391,13 @@ jobs:
           # five invalid answers for the DBMODE prompt; the installer must
           # consume exactly five, print the re-ask message each time, then
           # STOP with the "Too many invalid answers" error and exit code 1.
-          $answers = "not-a-number`n3`nx`nyes`n42`n"
-          $answers | cmd /c ".\INSTALL.bat" > install-run.log 2>&1
+          # PS 5.1 hazard: piping INTO a native command turns every stderr line
+          # of the whole child tree (npm deprecation warnings!) into an
+          # ErrorRecord (NativeCommandError) and fails the step. So: answers
+          # go to a FILE and CMD does stdin AND all output redirection itself
+          # - PowerShell never touches the streams.
+          Set-Content -Path s11-answers.txt -Value "not-a-number`n3`nx`nyes`n42`n" -NoNewline -Encoding Ascii
+          cmd /c ".\INSTALL.bat < s11-answers.txt > install-run.log 2>&1"
           $code = $LASTEXITCODE
           $log = Get-Content install-run.log -Raw
           Write-Host "exit code: $code"

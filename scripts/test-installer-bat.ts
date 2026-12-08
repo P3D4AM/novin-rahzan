@@ -314,19 +314,27 @@ section('برچسب‌ها و کنترل جریان (goto امن با CRLF)')
 
 // ===================== v1.9.1 functional sections =====================
 
-section('dburl-from-path.mjs — کدگذاری واقعی مسیر (اجرا روی لینوکس)')
+section('dburl-from-path.mjs — مسیر خام (بدون کدگذاری) — hotfix 2 v1.9.2 (اجرا روی لینوکس)')
 {
   // The helper runs on every platform — test it FOR REAL here.
+  // v1.9.2 hotfix 2: the output is the RAW path (forward slashes, NO
+  // percent-encoding). The v1.9.1 percent-encoding was based on the assumption
+  // "Prisma percent-decodes the file: path" — DISPROVEN against Prisma
+  // 6.19.2: `file:/tmp/Ho%21zor%20Plus/…` creates a LITERAL `Ho%21zor%20Plus`
+  // directory, while the raw `file:/tmp/Ho!zor Plus/Installer (E2e)/…` lands
+  // the file exactly where it belongs. Raw is batch-safe at every INSTALL.bat
+  // use site (for-variable capture + top-level quoted lines; see the block
+  // rule below) — and it is the only form Prisma and db-admin agree on.
   function runDbUrl(p: string) {
     return sh('node', ['scripts/dburl-from-path.mjs', p], {})
   }
   const cases: Array<{ input: string; expect: string; name: string }> = [
     { input: 'C:\\HozorPlus\\db\\custom.db', expect: 'file:C:/HozorPlus/db/custom.db', name: 'مسیر ساده: بک‌اسلش → اسلش' },
-    { input: 'C:\\Some Folder\\HozorPlus\\db\\custom.db', expect: 'file:C:/Some%20Folder/HozorPlus/db/custom.db', name: 'مسیر با فاصله: %20' },
-    { input: 'C:\\Program Files (x86)\\HozorPlus\\db\\custom.db', expect: 'file:C:/Program%20Files%20%28x86%29/HozorPlus/db/custom.db', name: 'پرانتز: %28 و %29' },
-    { input: 'C:\\Ho!zor Plus\\db\\custom.db', expect: 'file:C:/Ho%21zor%20Plus/db/custom.db', name: 'علامت ! کد می‌شود (%21) — دیگر با Delayed Expansion هم خراب نمی‌شود' },
-    { input: 'C:\\100%\\HozorPlus\\db\\custom.db', expect: 'file:C:/100%25/HozorPlus/db/custom.db', name: 'علامت % درست کد می‌شود (%25)' },
-    { input: "C:\\a'b&c=d,e;f\\db\\custom.db", expect: 'file:C:/a%27b%26c%3Dd%2Ce%3Bf/db/custom.db', name: 'کاراکترهای خاص cmd (&=,;!\') همه کد می‌شوند — خروجی برای batch بی‌خطر' },
+    { input: 'C:\\Some Folder\\HozorPlus\\db\\custom.db', expect: 'file:C:/Some Folder/HozorPlus/db/custom.db', name: 'مسیر با فاصله: خام (Prisma آن را decode نمی‌کند — اثبات‌شده)' },
+    { input: 'C:\\Program Files (x86)\\HozorPlus\\db\\custom.db', expect: 'file:C:/Program Files (x86)/HozorPlus/db/custom.db', name: 'پرانتز: خام (جهت for-variable امن است — بسط پس از پارس بلوک)' },
+    { input: 'C:\\Ho!zor Plus\\db\\custom.db', expect: 'file:C:/Ho!zor Plus/db/custom.db', name: 'علامت ! خام — با Delayed Expansion خاموش بی‌خطر' },
+    { input: 'C:\\100%\\HozorPlus\\db\\custom.db', expect: 'file:C:/100%/HozorPlus/db/custom.db', name: 'علامت % خام (بسط تک‌پاس، بازاسکن نمی‌شود)' },
+    { input: "C:\\a'b&c=d,e;f\\db\\custom.db", expect: "file:C:/a'b&c=d,e;f/db/custom.db", name: 'کاراکترهای خاص cmd خام — فقط در خطوط نقل‌قولی سطح‌بالا استفاده می‌شوند (قاعدهٔ بلوک پایین)' },
   ]
   for (const c of cases) {
     const r = runDbUrl(c.input)
@@ -342,10 +350,9 @@ section('dburl-from-path.mjs — کدگذاری واقعی مسیر (اجرا ر
   // the output is ALWAYS pure ASCII (safe for the batch for /f capture)
   const asciiOut = runDbUrl('C:\\Some Folder (x86)!\\db\\custom.db')
   check('خروجی همیشه خالص ASCII است (برای for /f)', asciiOut.status === 0 && /^[\x20-\x7e]*$/.test(asciiOut.stdout.trim()), JSON.stringify(asciiOut.stdout))
-  // every byte outside the conservative SAFE set is percent-encoded — the
-  // output never carries a raw space, paren, ! or & to the batch variable
-  // (`%` itself is the escape marker and necessarily present)
-  check('هیچ کاراکتر خامِ نیازمند کدگذاری در خروجی نیست', asciiOut.status === 0 && !/[ ()!&]/.test(asciiOut.stdout.trim()), JSON.stringify(asciiOut.stdout))
+  // the output never contains a double quote — the ONLY character that could
+  // break the `set "DBURL=%%L"` capture (illegal in Windows file names anyway)
+  check('خروجی هرگز " ندارد (تنها کاراکتری که set نقل‌قولی را می‌شکند)', asciiOut.status === 0 && !asciiOut.stdout.includes('"'), JSON.stringify(asciiOut.stdout))
 }
 
 section('نگهبان مسیر غیرASCII در INSTALL.bat (v1.9.1) + برچسب‌های goto (hotfix v1.9.2)')
@@ -403,10 +410,10 @@ section('خطر تزریق پرانتز: هیچ echoمسیری داخل بلوک
       }
       j++
     }
-    if (depth > 0 && /%ROOT%|%DBURL%|%~dp0/.test(line)) offenders.push([i + 1, s.slice(0, 80)])
+    if (depth > 0 && /%ROOT%|%DBURL%|%DATABASE_URL%|%~dp0/.test(line)) offenders.push([i + 1, s.slice(0, 80)])
     depth += opens - closes
   }
-  check('هیچ بسط %ROOT%/%DBURL%/%~dp0 داخل بلوک پرانتزی نیست', offenders.length === 0, offenders.map(([n, l]) => `line ${n}: ${l}`).join(' | '))
+  check('هیچ بسط %ROOT%/%DBURL%/%DATABASE_URL%/%~dp0 داخل بلوک پرانتزی نیست (hotfix 2: URL خام همیشه در خطوط سطح‌بالای نقل‌قولی)', offenders.length === 0, offenders.map(([n, l]) => `line ${n}: ${l}`).join(' | '))
   check('ساختار بلوک‌ها متوازن است (عمق نهایی صفر)', depth === 0, `depth=${depth}`)
   // and the delayed-expansion rules from v1.9.1 still hold
   check('setlocal DisableDelayedExpansion سر فایل است', /^\s*setlocal DisableDelayedExpansion/m.test(bat))

@@ -126,8 +126,15 @@ if errorlevel 1 goto :pathfail_unknown
 
 REM ================== 1c) DATABASE_URL (built by Node - correct for every safe path) ==================
 REM The old batch substitution (spaces only) mangled "%%" and could not handle
-REM anything unusual. Node percent-encodes the path properly (UTF-8, %20 for
-REM spaces) - the output is pure ASCII, safe to capture with for /f.
+REM anything unusual. v1.9.2 hotfix 2: the helper now emits the RAW path
+REM (forward slashes, NO percent-encoding) - Prisma does NOT percent-decode
+REM file: URLs (proven against Prisma 6.19.2: an encoded URL creates a
+REM literal "%21"-style junk directory at the drive root), so the URL must
+REM BE the path. Batch-safe at every use site: the for /f capture expands a
+REM for-variable (%%L - expanded AFTER block parsing, so spaces/parens/! in
+REM the value cannot break a block), and both later uses are top-level
+REM QUOTED lines (pinned by test-installer-bat.ts: no %DBURL% expansion
+REM inside a parenthesized block).
 set "DBURL="
 for /f "usebackq delims=" %%L in (`node scripts\dburl-from-path.mjs "%ROOT%\db\custom.db"`) do set "DBURL=%%L"
 if not defined DBURL (
