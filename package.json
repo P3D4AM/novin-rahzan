@@ -32,7 +32,10 @@
     "test:calendar": "tsx scripts/test-calendar.ts",
     "test:build-lock": "tsx scripts/test-build-lock.ts",
     "test:calendar:live": "tsx scripts/test-calendar-live.ts",
-    "test:direction": "tsx scripts/test-direction.ts"
+    "test:direction": "tsx scripts/test-direction.ts",
+    "test:payroll": "tsx scripts/test-payroll.ts",
+    "test:sms": "tsx scripts/test-sms.ts",
+    "test:dburl": "node scripts/test-dburl-e2e.mjs"
   },
   "allowScripts": {
     "prisma": true,

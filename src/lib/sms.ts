@@ -253,6 +253,10 @@ export async function enqueuePunchSmsCatchUp(input: {
         department: pu.person?.department?.name ?? '—',
       })
       for (const sub of targets) {
+        // pre-check avoids the noisy P2002 error log in the common (re-run)
+        // path; the DB unique(punchId, phone) stays as the final safeguard.
+        const already = await db.smsOutbox.findFirst({ where: { punchId: pu.id, phone: sub.targetPhone }, select: { id: true } })
+        if (already) continue
         try {
           await db.smsOutbox.create({
             data: {

@@ -1,0 +1,220 @@
+/**
+ * v1.9.3 test suite — SMS / ParsGreen (§9): client per the official docs,
+ * template rendering, outbox dedupe, backoff dispatch, UNKNOWN-direction
+ * honesty. Automated tests use a LOCAL MOCK HTTP server (HOZOR_SMS_URL) —
+ * a mock pass is never presented as a real send (the release notes state
+ * this explicitly).
+ *
+ * Run: npx tsx scripts/test-sms.ts
+ */
+import { execFileSync } from 'child_process'
+import * as fs from 'fs'
+import * as http from 'http'
+import * as path from 'path'
+import { generateTestDatabasePath, sqliteUrl } from './test-db-guard'
+
+const ROOT = path.resolve(__dirname, '..')
+const TMP = path.resolve(__dirname, '.test-sms-tmp')
+fs.mkdirSync(TMP, { recursive: true })
+
+let assertionsPassed = 0
+let assertionsFailed = 0
+let sectionsPassed = 0
+let sectionsFailed = 0
+let currentSectionFailed = false
+
+function section(t: string) {
+  console.log(`\n━━━ ${t}`)
+  currentSectionFailed = false
+}
+function check(name: string, cond: boolean, detail?: string) {
+  if (cond) { assertionsPassed++; console.log(`  ✔ ${name}`) }
+  else {
+    assertionsFailed++; currentSectionFailed = true
+    console.log(`  ✘ ${name}${detail ? `  (${detail})` : ''}`)
+  }
+}
+async function runSection(t: string, body: () => Promise<void>) {
+  section(t)
+  try { await body() } catch (err) {
+    currentSectionFailed = true
+    console.log(`  ✘ SECTION CRASHED: ${(err as Error)?.stack ?? err}`)
+  }
+  if (currentSectionFailed) sectionsFailed++
+  else sectionsPassed++
+}
+
+const TEHRAN = (y: number, m: number, d: number, h = 0, mi = 0) =>
+  new Date(Date.UTC(y, m - 1, d, h, mi) - 3.5 * 3600 * 1000)
+
+async function main() {
+  /* ---------------- [pure] template + client ---------------- */
+  const { renderSmsTemplate, parseSmsMaxAttempts, smsBackoffSeconds, parsgreenSendSms, PARSGREEN_SEND_URL } = await import('../src/lib/sms')
+
+  await runSection('۱. قالب پیامک: متغیرها جایگزین می‌شوند؛ ناشناخته‌ها دست‌نخورده می‌مانند', async () => {
+    const tpl = 'کارمند: {{firstName}} {{lastName}}\nورود: {{time}}\nتاریخ: {{date}}\nدستگاه: {{device}}\nدپارتمان: {{department}}\nجهت: {{direction}}'
+    const out = renderSmsTemplate(tpl, { firstName: 'علی', lastName: 'رضایی', time: '07:58', date: '1405/09/17', device: 'دفتر مرکزی', department: 'فروش', direction: 'ورود' })
+    check('همهٔ متغیرهای سند جایگزین می‌شوند', out.includes('علی رضایی') && out.includes('07:58') && out.includes('1405/09/17') && out.includes('دفتر مرکزی') && out.includes('فروش') && out.includes('ورود'))
+    check('متغیر ناشناخته دست‌نخورده می‌ماند (مدیر خودش اصلاح می‌کند)', renderSmsTemplate('{{foo}} {{time}}', { time: '08:00' }) === '{{foo}} 08:00')
+    check('قالب خالی → متن خالی', renderSmsTemplate('', { time: 'x' }) === '')
+  })
+
+  await runSection('۲. تنظیمات تلاش مجدد: محدود و قابل‌کنترل', async () => {
+    check('پیش‌فرض ۵ تلاش', parseSmsMaxAttempts(undefined) === 5)
+    check('دامنهٔ ۱..۱۰ اعمال می‌شود', parseSmsMaxAttempts('0') === 1 && parseSmsMaxAttempts('99') === 10 && parseSmsMaxAttempts('3') === 3)
+    check('مقدار خراب → پیش‌فرض امن', parseSmsMaxAttempts('abc') === 5)
+    check('زمان‌بندی Backoff نمایی: 1m/5m/15m/1h/4h', smsBackoffSeconds(1) === 60 && smsBackoffSeconds(2) === 300 && smsBackoffSeconds(3) === 900 && smsBackoffSeconds(4) === 3600 && smsBackoffSeconds(5) === 14400)
+    check('فراتر از جدول → آخرین مقدار', smsBackoffSeconds(9) === 14400)
+  })
+
+  await runSection('۳. کلاینت پارس‌گرین: دقیقاً مطابق مستند رسمی (mock fetch)', async () => {
+    // success shape
+    let captured: { url: string; headers: Record<string, string>; body: unknown } | null = null
+    const okFetch = (async () => ({
+      status: 200, ok: true, text: async () => JSON.stringify({
+        SuccessCount: 1, DataList: [{ SendStatus: 0, Mobile: '09120000000', ReqID: '146205132118171224' }],
+        R_Success: true, R_Code: 0, R_Error: null, R_Message: 'پیام شما در لیست ارسال قرار گرفت',
+      }),
+    })) as unknown as typeof fetch
+    const r1 = await parsgreenSendSms({ apiKey: 'KEY-123', sender: '1000200', body: 'سلام', phones: ['09120000000'], fetchImpl: okFetch })
+    check('ارسال موفق: ok=true و ReqID ثبت می‌شود', r1.ok === true && r1.reqIds['09120000000'] === '146205132118171224')
+    check('آدرس Endpoint رسمی ثابت است (بدون حدس)', PARSGREEN_SEND_URL === 'https://sms.parsgreen.ir/Apiv2/Message/SendSms')
+    // provider-side rejection shape
+    const failFetch = (async () => ({
+      status: 200, ok: true, text: async () => JSON.stringify({ R_Success: false, R_Code: 12, R_Error: 'InvalidApiKey', R_Message: 'کلید نامعتبر' }),
+    })) as unknown as typeof fetch
+    const r2 = await parsgreenSendSms({ apiKey: 'BAD', body: 'x', phones: ['09120000000'], fetchImpl: failFetch })
+    check('خطای سرویس: پیام سرویس بازگردانده می‌شود (بدون کلید)', r2.ok === false && (r2.error ?? '').includes('InvalidApiKey') && !JSON.stringify(r2).includes('BAD'))
+    // transport failure
+    const deadFetch = (async () => { throw new Error('timeout') }) as unknown as typeof fetch
+    const r3 = await parsgreenSendSms({ apiKey: 'K', body: 'x', phones: ['09120000000'], fetchImpl: deadFetch })
+    check('خطای شبکه: sanitized و بدون شکست استثنا', r3.ok === false && (r3.error ?? '').includes('ارتباط'))
+    // validation
+    check('بدون کلید → خطای صریح (ارسال جعلی نمی‌شود)', (await parsgreenSendSms({ apiKey: '', body: 'x', phones: ['09'] , fetchImpl: okFetch })).ok === false)
+    check('بدون گیرنده → خطای صریح', (await parsgreenSendSms({ apiKey: 'K', body: 'x', phones: [], fetchImpl: okFetch })).ok === false)
+    void captured
+  })
+
+  /* ---------------- [db] outbox: dedupe + dispatch ---------------- */
+  const DB_PATH = generateTestDatabasePath(TMP)
+  const DB_URL = sqliteUrl(DB_PATH)
+  execFileSync('npx', ['prisma', 'db', 'push', '--skip-generate'], { cwd: ROOT, env: { ...process.env, DATABASE_URL: DB_URL }, timeout: 180_000, stdio: 'pipe' })
+  process.env.DATABASE_URL = DB_URL
+  const { db } = await import('../src/lib/db')
+  const { enqueuePunchSmsCatchUp, dispatchSmsOutbox } = await import('../src/lib/sms')
+
+  // local mock provider (the REAL endpoint shape, answers configurable)
+  let mockMode: 'ok' | 'fail' = 'ok'
+  let mockRequests = 0
+  const mockServer = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      mockRequests++
+      res.setHeader('Content-Type', 'application/json')
+      if (mockMode === 'ok') {
+        try {
+          const b = JSON.parse(body) as { Mobiles?: string[] }
+          res.end(JSON.stringify({
+            SuccessCount: b.Mobiles?.length ?? 0,
+            DataList: (b.Mobiles ?? []).map((m) => ({ SendStatus: 0, Mobile: m, ReqID: `mock-${mockRequests}-${m}` })),
+            R_Success: true, R_Code: 0, R_Error: null, R_Message: 'mock ok',
+          }))
+        } catch {
+          res.end(JSON.stringify({ R_Success: false, R_Code: -1, R_Error: 'bad json', R_Message: null }))
+        }
+      } else {
+        res.end(JSON.stringify({ R_Success: false, R_Code: 7, R_Error: 'MOCK_UNAVAILABLE', R_Message: 'سرویس موقتاً در دسترس نیست' }))
+      }
+    })
+  })
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve))
+  const mockPort = (mockServer.address() as { port: number }).port
+  process.env.HOZOR_SMS_URL = `http://127.0.0.1:${mockPort}/Apiv2/Message/SendSms`
+
+  try {
+    await runSection('۴. صف ارسال: ضدتکرار ساختاری + صداقت جهت', async () => {
+      // settings + person + subscriptions (two phones) + punches
+      for (const [id, value] of [
+        ['sms_enabled', 'true'], ['sms_api_key', 'TEST-KEY'], ['sms_sender', '1000200'],
+        ['sms_template_in', 'ورود {{firstName}} {{lastName}} - {{time}}'], ['sms_template_out', 'خروج {{firstName}} {{lastName}} - {{time}}'],
+      ] as const) {
+        await db.setting.create({ data: { id, value } })
+      }
+      const person = await db.personnel.create({ data: { personnelCode: 'S100', firstName: 'مریم', lastName: 'حسینی', pin: '9955', qrToken: 'q-sms' } })
+      await db.smsSubscription.create({ data: { personnelId: person.id, targetPhone: '09120000001', onIn: true, onOut: true } })
+      await db.smsSubscription.create({ data: { personnelId: person.id, targetPhone: '09120000002', onIn: true, onOut: false } })
+      const inPunch = await db.punchRecord.create({ data: { personId: person.id, timestamp: TEHRAN(2026, 12, 7, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const outPunch = await db.punchRecord.create({ data: { personId: person.id, timestamp: TEHRAN(2026, 12, 7, 17), direction: 'AUTO', effectiveDirection: 'OUT', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const unknownPunch = await db.punchRecord.create({ data: { personId: person.id, timestamp: TEHRAN(2026, 12, 7, 12), direction: 'AUTO', effectiveDirection: null, directionSource: 'UNKNOWN', source: 'DEVICE' } })
+
+      const r1 = await enqueuePunchSmsCatchUp({ personId: person.id, since: TEHRAN(2026, 12, 7, 0) })
+      // IN punch → both phones (2); OUT punch → phone1 only (onOut=false for phone2); UNKNOWN → none
+      check('صف: ورود به ۲ شماره، خروج به ۱ شماره، نامشخص به هیچ', r1.enqueued === 3 && r1.skippedUnknown === 1, JSON.stringify(r1))
+      // THE core dedupe: re-running the catch-up (a re-sync, a scheduler pass,
+      // a re-received punch) must NOT create a single duplicate row
+      const r2 = await enqueuePunchSmsCatchUp({ personId: person.id, since: TEHRAN(2026, 12, 7, 0) })
+      const total = await db.smsOutbox.count({})
+      check('اجرای مجدد catch-up هیچ پیام تکراری نمی‌سازد', r2.enqueued === 0 && total === 3, `enqueued2=${r2.enqueued} total=${total}`)
+      const bodies = await db.smsOutbox.findMany({})
+      check('متن پیامک از قالب رندر شده است', bodies.every((b) => b.body.includes('مریم حسینی')))
+      check('شناسهٔ یکتا (punchId, phone) رعایت شده', new Set(bodies.map((b) => `${b.punchId}|${b.phone}`)).size === 3)
+      void inPunch; void outPunch; void unknownPunch
+    })
+
+    await runSection('۵. ارسال موفق + Backoff + اتمام تلاش‌ها (mock server)', async () => {
+      mockMode = 'ok'
+      const s1 = await dispatchSmsOutbox(new Date())
+      check('dispatch: هر ۳ پیام ارسال شد (SENT + ReqID)', s1.sent === 3 && s1.due === 3, JSON.stringify(s1))
+      const sent = await db.smsOutbox.findMany({ where: { status: 'SENT' } })
+      check('شناسهٔ سرویس (ReqID) ثبت شد', sent.every((m) => !!m.providerMessageId && m.providerMessageId.startsWith('mock-')))
+      check('زمان ارسال ثبت شد', sent.every((m) => !!m.sentAt))
+
+      // a failing message: backoff then exhaust
+      const person2 = await db.personnel.create({ data: { personnelCode: 'S200', firstName: 'دوم', lastName: 'تست', pin: '9956', qrToken: 'q-sms2' } })
+      await db.smsSubscription.create({ data: { personnelId: person2.id, targetPhone: '09120000009' } })
+      await db.punchRecord.create({ data: { personId: person2.id, timestamp: TEHRAN(2026, 12, 8, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      await enqueuePunchSmsCatchUp({ personId: person2.id, since: TEHRAN(2026, 12, 8, 0) })
+      mockMode = 'fail'
+      const now = new Date()
+      const f1 = await dispatchSmsOutbox(now)
+      const row1 = await db.smsOutbox.findFirstOrThrow({ where: { phone: '09120000009' } })
+      check('شکست اول: attempts=1 و زمان تلاش بعدی با Backoff (۶۰ ثانیه)', f1.failed === 1 && row1.attempts === 1 && row1.status === 'PENDING' && row1.nextAttemptAt.getTime() === now.getTime() + 60_000)
+      check('خطای سرویس ثبت شد (بدون افشای کلید)', (row1.error ?? '').includes('MOCK_UNAVAILABLE') && !(row1.error ?? '').includes('TEST-KEY'))
+      // attempt 2..5 → exhausted (each pass runs at the row's OWN nextAttemptAt)
+      for (let i = 2; i <= 5; i++) {
+        const cur = await db.smsOutbox.findFirstOrThrow({ where: { phone: '09120000009' } })
+        await dispatchSmsOutbox(new Date(cur.nextAttemptAt.getTime() + 1000))
+      }
+      const row2 = await db.smsOutbox.findFirstOrThrow({ where: { phone: '09120000009' } })
+      check('پس از حداکثر تلاش: FAILED (نه حلقهٔ بی‌نهایت)', row2.status === 'FAILED' && row2.attempts === 5)
+      // due-bound: a not-yet-due message is NOT picked
+      mockMode = 'ok'
+      const s2 = await dispatchSmsOutbox(new Date())
+      check('پیام رسیده به FAILED دوباره ارسال نمی‌شود', s2.due === 0, JSON.stringify(s2))
+    })
+
+    await runSection('۶. خاموش بودن سرویس: هیچ صف/ارسالی رخ نمی‌دهد', async () => {
+      await db.setting.update({ where: { id: 'sms_enabled' }, data: { value: 'false' } })
+      const person3 = await db.personnel.create({ data: { personnelCode: 'S300', firstName: 'سوم', lastName: 'تست', pin: '9957', qrToken: 'q-sms3' } })
+      await db.smsSubscription.create({ data: { personnelId: person3.id, targetPhone: '09120000008' } })
+      await db.punchRecord.create({ data: { personId: person3.id, timestamp: TEHRAN(2026, 12, 9, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const r = await enqueuePunchSmsCatchUp({ personId: person3.id, since: TEHRAN(2026, 12, 9, 0) })
+      const s = await dispatchSmsOutbox(new Date())
+      check('با sms_enabled=false: صف خالی و dispatch کاری نمی‌کند', r.enqueued === 0 && s.due === 0)
+    })
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()))
+    await db.$disconnect()
+    fs.rmSync(TMP, { recursive: true, force: true })
+  }
+
+  console.log(`\n== sms assertions: ${assertionsPassed} passed / ${assertionsFailed} failed ==`)
+  console.log(`== sms sections: ${sectionsPassed} passed / ${sectionsFailed} failed ==`)
+  if (assertionsFailed > 0 || sectionsFailed > 0) process.exitCode = 1
+}
+
+main().catch((e) => {
+  console.error(e)
+  process.exit(1)
+})
