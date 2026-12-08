@@ -15,6 +15,9 @@ export interface ZkLog {
   deviceUserId: number
   deviceUserIdStr?: string
   timestamp: Date
+  /** ZK check-in/out state — ABSENT in node-zklib's decoded records (its
+   *  decoders emit userSn/deviceUserId/recordTime only). undefined = the
+   *  library reported no direction — NEVER fabricated as 0 (= IN). */
   state?: number
   type?: number
 }
@@ -84,11 +87,16 @@ export async function zkGetLogs(ip: string, port: number, protocol: 'TCP' | 'UDP
     const list = (logs?.data ?? []) as Array<Record<string, unknown>>
     return list.map((l) => {
       const t = (l.recordTime ?? l.time ?? l.timestamp) as Date | string | undefined
+      // v1.9.2: `state` is kept STRICTLY as the library reports it — the old
+      // `Number(l.state ?? 0)` fabricated 0 (= IN) for every record because
+      // node-zklib's decoders do not emit a state field at all. An absent
+      // state is a direction-unknown punch, not an IN punch.
+      const rawState = l.state
       return {
         deviceUserId: Number(l.deviceUserId ?? l.uid ?? l.userSn ?? 0),
         timestamp: t ? new Date(t) : new Date(),
-        state: Number(l.state ?? 0),
-        type: Number(l.type ?? 0),
+        state: rawState === undefined || rawState === null ? undefined : Number(rawState),
+        type: l.type === undefined || l.type === null ? undefined : Number(l.type),
       }
     })
   } finally {
@@ -145,13 +153,19 @@ async function importDeviceLogsInner(device: { id: string; ipAddress: string; po
       skipped++
       continue
     }
+    // v1.9.2 — ZK state semantics (documented ZKTeco check-in/out state):
+    // 1 → OUT, 0 → IN, ABSENT (node-zklib decoders emit no state) → AUTO —
+    // the direction the device actually reported is ALSO stored on
+    // deviceDirection; an absent state is never fabricated as IN.
     const direction = log.state === 1 ? 'OUT' : log.state === 0 ? 'IN' : 'AUTO'
+    const deviceDirection = log.state === undefined ? null : (direction as 'IN' | 'OUT')
     try {
       await db.punchRecord.create({
         data: {
           personId,
           timestamp: log.timestamp,
           direction,
+          deviceDirection,
           source: 'DEVICE',
           deviceId: device.id,
           deviceUserId: log.deviceUserId,

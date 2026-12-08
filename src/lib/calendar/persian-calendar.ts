@@ -37,7 +37,7 @@ import {
 } from './types'
 
 const BASE = 'https://www.persian-calendar.com/api'
-const USER_AGENT = 'HozorPlus/1.9.0 (+https://github.com/P3D4AM/novin-rahzan)'
+const USER_AGENT = 'HozorPlus/1.9.2 (+https://github.com/P3D4AM/novin-rahzan)'
 const FETCH_TIMEOUT_MS = 20_000
 /** One retry on transient network/5xx errors — NOT on 4xx (those are real answers). */
 const RETRIES = 1
@@ -72,6 +72,16 @@ async function apiGet(path: string): Promise<unknown> {
         )
       }
       if (!res.ok) {
+        if (res.status >= 500) {
+          // v1.9.2 retry fix: 5xx is TRANSIENT (server-side trouble) — throw a
+          // RETRYABLE error (a plain Error, NOT ProviderUnavailableError) so
+          // the loop below gives it exactly one more attempt. The comment on
+          // RETRIES promised this since v1.9.0; the previous code folded 5xx
+          // into ProviderUnavailableError and never retried it.
+          throw new Http5xxError(res.status)
+        }
+        // 4xx-class answers are deterministic (bad request/auth/not found) —
+        // a retry cannot change the answer: fail fast, no retry.
         throw new ProviderUnavailableError(
           `persian-calendar.com پاسخ HTTP ${res.status} داد`,
           `HTTP_${res.status}`,
@@ -90,10 +100,26 @@ async function apiGet(path: string): Promise<unknown> {
   }
   const msg = lastErr instanceof Error ? lastErr.message : String(lastErr)
   const aborted = lastErr instanceof Error && lastErr.name === 'AbortError'
+  if (lastErr instanceof Http5xxError) {
+    // the one allowed 5xx retry happened and the server is still failing —
+    // report the HTTP status (the provider's own server error), not "network".
+    throw new ProviderUnavailableError(
+      `persian-calendar.com پاسخ HTTP ${lastErr.status} داد (پس از یک تلاش مجدد)`,
+      `HTTP_${lastErr.status}`,
+    )
+  }
   throw new ProviderUnavailableError(
     `ارتباط با persian-calendar.com برقرار نشد (${aborted ? 'پایان مهلت انتظار' : msg})`,
     aborted ? 'TIMEOUT' : 'NETWORK',
   )
+}
+
+/** internal retryable marker for transient 5xx answers (never escapes this module) */
+class Http5xxError extends Error {
+  constructor(readonly status: number) {
+    super(`HTTP ${status}`)
+    this.name = 'Http5xxError'
+  }
 }
 
 interface RawEvent {

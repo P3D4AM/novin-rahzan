@@ -36,13 +36,19 @@ export async function POST(req: NextRequest) {
     // is now the TRUE Tehran day [Tehran midnight, next Tehran midnight) — the
     // same day convention the engine attributes fallback punches with and
     // /api/me uses (docs/PHASE2-S5-AUDIT.md item S5-A6).
+    //
+    // v1.9.2 fix: the alternation is now by PARITY of today's punch COUNT
+    // (1st registration of the day = IN, 2nd = OUT, …) — the DOCUMENTED design
+    // («تناوب IN/OUT هر ثبت در همان روز»). The old "flip when the LAST punch
+    // was IN" rule produced two consecutive INs whenever the previous punch
+    // came from a direction-less source (device punches are AUTO), because
+    // AUTO ≠ IN and the kiosk fell back to IN again. Parity cannot get stuck
+    // regardless of what the other sources stored.
     const { start: dayStart, end: dayEnd } = tehranTodayWindow()
-    const todayPunches = await db.punchRecord.findMany({
+    const todayCount = await db.punchRecord.count({
       where: { personId: person.id, timestamp: { gte: dayStart, lt: dayEnd } },
-      orderBy: { timestamp: 'desc' },
-      take: 1,
     })
-    const direction = todayPunches.length === 0 ? 'IN' : todayPunches[0].direction === 'IN' ? 'OUT' : 'IN'
+    const direction = todayCount % 2 === 0 ? 'IN' : 'OUT'
 
     const now = new Date()
     // dedupe: same source within 60s

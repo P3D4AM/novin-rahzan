@@ -10,7 +10,12 @@
  *   * default port per family: FKATTEND → 4238 (NP756+), SBXPC → 5005,
  *     ZKTECO → 4370. The port stays freely editable afterwards.
  *   * syncIntervalMin: 0 (= manual only) or 1..1440 minutes (unrealistic /
- *     device-stressing values are rejected).
+ *     device-stressing values are rejected). v1.9.2 (auto-receive fix ④):
+ *     an EXPLICIT `autoSync: true` in the payload additionally requires
+ *     syncIntervalMin >= 1 — the form's ON state can never silently persist
+ *     as 0 (= OFF) again. `autoSync: false` forces the interval to 0. A
+ *     payload WITHOUT autoSync keeps the legacy contract (the number alone
+ *     decides) for older API clients.
  *   * rtPollSec: 15..600 seconds (near real-time polling floor protects the
  *     device from a read loop that would keep its keypad locked).
  *   * network password semantics (Phase 1): undefined = keep the stored
@@ -55,6 +60,9 @@ export interface DeviceSettingsInput {
   bridgeToken?: unknown
   rtEnabled?: unknown
   rtPollSec?: unknown
+  /** v1.9.2 (auto-receive fix ④): explicit auto-receive toggle — when present,
+   *  `true` requires syncIntervalMin >= 1 and `false` forces it to 0. */
+  autoSync?: unknown
 }
 
 export interface DeviceSettingsResult {
@@ -146,6 +154,24 @@ export function validateDeviceSettings(
   if (syncInterval !== 0 && (syncInterval < 1 || syncInterval > 1440)) {
     return { ok: false, error: 'فاصلهٔ دریافت خودکار باید بین ۱ تا ۱۴۴۰ دقیقه باشد (۰ = فقط دستی)' }
   }
+  // v1.9.2 (auto-receive fix ④): when the toggle is sent EXPLICITLY, the
+  // toggle↔interval pair is validated as a unit — ON with interval 0 is a
+  // CONTRADICTION (it used to save silently as 0 = OFF and the switch
+  // reverted on the next dialog open). OFF forces the interval to 0 no
+  // matter what number the form carried.
+  let syncIntervalFinal = syncInterval
+  if (raw.autoSync !== undefined) {
+    if (typeof raw.autoSync !== 'boolean') {
+      return { ok: false, error: 'مقدار دریافت خودکار (autoSync) باید بولی باشد' }
+    }
+    if (raw.autoSync === true) {
+      if (syncInterval < 1) {
+        return { ok: false, error: 'با فعال‌بودن دریافت خودکار، فاصله باید حداقل ۱ دقیقه باشد (۰ = فقط دستی)' }
+      }
+    } else {
+      syncIntervalFinal = 0
+    }
+  }
 
   // ---- FKAttend SDK parameters ------------------------------------------
   const connTimeoutMs = raw.connTimeoutMs === undefined || raw.connTimeoutMs === null || raw.connTimeoutMs === ''
@@ -206,7 +232,7 @@ export function validateDeviceSettings(
       protocol,
       location,
       enabled,
-      syncIntervalMin: syncInterval,
+      syncIntervalMin: syncIntervalFinal,
       serialNumber,
       connTimeoutMs,
       machineNumber,

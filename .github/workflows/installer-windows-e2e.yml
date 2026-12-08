@@ -17,6 +17,16 @@
 #   S4  verify-native failure (allowScripts revoked) → stage-3/4   [job: fail-verify]
 #   S5  database error (path blocked) → stage-5 message            [job: fail-db]
 #
+# v1.9.2 additions:
+#   S10 REAL install from a path with "!", spaces AND parentheses —
+#       C:\Ho!zor Plus\Installer (E2e) — unattended, full success
+#       (the v1.9.1 delayed-expansion-free batch proven end to end)
+#       [job: install-bang-path]
+#   S11 the EMPTY-state input VALIDATION: five invalid answers to the
+#       fresh-database prompt must STOP the installer cleanly (exit 1,
+#       the v1.9.2 "Too many invalid answers" message, nothing seeded)
+#       [job: empty-input-validation]
+#
 # Matrix: the full scenario set runs on the user's configuration
 # (node 24 + npm 11); the other supported combos (node 20/24 × npm 10/11)
 # run install + preserve + lock-release in the smoke job, so every supported
@@ -295,4 +305,110 @@ jobs:
           if (Test-Path '.build-lock.json') { Write-Error 'lock not released'; exit 1 }
           if (-not (Test-Path '.next\standalone\server.js')) { Write-Error 'no standalone build'; exit 1 }
           Write-Host "OK node ${{ matrix.node }} npm ${{ matrix.npm }}: install + re-install + preserve + lock released"
+          exit 0
+
+  # ===================== v1.9.2: S10 — REAL install from a hostile path =====================
+  # The v1.9.1 audit made the batch delayed-expansion-free; v1.9.2 PROVES the
+  # whole 8-stage pipeline end to end from a path containing "!", spaces AND
+  # parentheses (the task's sample: C:\Ho!zor Plus\Installer (E2e)).
+  install-bang-path:
+    name: windows · S10 real install from C:\Ho!zor Plus\Installer (E2e)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Pin npm 11
+        shell: bash
+        run: |
+          npm install -g npm@11
+          echo "node: $(node -v) | npm: $(npm -v)"
+
+      - name: Copy the checkout to C:\Ho!zor Plus\Installer (E2e)
+        shell: powershell
+        run: |
+          $dst = 'C:\Ho!zor Plus\Installer (E2e)'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          # robocopy exit codes 0-7 are successes; copy EVERYTHING except .git
+          robocopy . "$dst" /E /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { Write-Error "robocopy failed: $LASTEXITCODE"; exit 1 }
+          if (-not (Test-Path "$dst\INSTALL.bat")) { Write-Error 'INSTALL.bat not copied'; exit 1 }
+          Write-Host "copied to: $dst"
+          exit 0
+
+      - name: S10 — run the REAL INSTALL.bat from the hostile path (unattended)
+        shell: cmd
+        run: |
+          cd /d "C:\Ho!zor Plus\Installer (E2e)"
+          install-run.bat
+
+      - name: S10 assertions — success from the hostile path
+        shell: powershell
+        run: |
+          $dir = 'C:\Ho!zor Plus\Installer (E2e)'
+          $fail = @()
+          if (-not (Test-Path "$dir\.next\standalone\server.js")) { $fail += 'standalone server.js missing' }
+          if (Test-Path "$dir\.build-lock.json") { $fail += 'build lock NOT released' }
+          if (-not (Test-Path "$dir\db\custom.db")) { $fail += 'database file missing' }
+          if (-not (Test-Path "$dir\db\FIRST-LOGIN.txt")) { $fail += 'FIRST-LOGIN.txt missing (empty install was not bootstrapped)' }
+          $log = Get-Content "$dir\install-run.log" -Raw
+          if ($log -notmatch 'INSTALLATION COMPLETE') { $fail += 'success banner missing' }
+          if ($log -notmatch [regex]::Escape('Install folder: C:\Ho!zor Plus\Installer (E2e)')) { $fail += 'install folder not echoed correctly (path corrupted?)' }
+          if ($log -notmatch 'Database state: EMPTY') { $fail += 'fresh database not detected as EMPTY' }
+          if ($fail.Count) { Write-Error ($fail -join '; '); exit 1 }
+          Write-Host 'S10 OK: full install succeeded from the C:\Ho!zor Plus\Installer (E2e) path (! + spaces + parens)'
+          exit 0
+
+  # ===================== v1.9.2: S11 — EMPTY-state input validation =====================
+  # The fresh-database prompt (DB_STATE=EMPTY) must VALIDATE its input since
+  # v1.9.2: only 1 / 2 / Enter are accepted. Five invalid answers stop the
+  # installer cleanly BEFORE any seeding happens (exit 1 + the explicit
+  # "Too many invalid answers" message — never a silent default).
+  empty-input-validation:
+    name: windows · S11 EMPTY prompt rejects invalid input (5x stop)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Pin npm 11
+        shell: bash
+        run: |
+          npm install -g npm@11
+          echo "node: $(node -v) | npm: $(npm -v)"
+
+      - name: S11 — run INSTALL.bat with five INVALID answers piped in
+        shell: powershell
+        run: |
+          # five invalid answers for the DBMODE prompt; the installer must
+          # consume exactly five, print the re-ask message each time, then
+          # STOP with the "Too many invalid answers" error and exit code 1.
+          $answers = "not-a-number`n3`nx`nyes`n42`n"
+          $answers | cmd /c ".\INSTALL.bat" > install-run.log 2>&1
+          $code = $LASTEXITCODE
+          $log = Get-Content install-run.log -Raw
+          Write-Host "exit code: $code"
+          if ($code -eq 0) { Write-Error 'install must FAIL after 5 invalid answers'; exit 1 }
+          if ($log -notmatch [regex]::Escape('The answer was not understood')) { Write-Error 'the invalid-answer guidance message is missing'; exit 1 }
+          $reasks = ([regex]::Matches($log, [regex]::Escape('The answer was not understood'))).Count
+          if ($reasks -lt 5) { Write-Error "expected at least 5 re-ask messages, saw $reasks"; exit 1 }
+          if ($log -notmatch [regex]::Escape('Too many invalid answers')) { Write-Error 'the final stop message is missing'; exit 1 }
+          # nothing must have been seeded or bootstrapped on the invalid path
+          if ($log -notmatch [regex]::Escape('Loading demo data') -and $log -notmatch 'Database state: DATA') {
+            if (Test-Path 'db\custom.db') {
+              # the file itself may exist (stage 5 created the schema); what
+              # must NOT exist is the bootstrap of the empty-install admin
+              if (Test-Path 'db\FIRST-LOGIN.txt') { Write-Error 'FIRST-LOGIN.txt was written despite the invalid answers'; exit 1 }
+            }
+          }
+          if ($log -match 'INSTALLATION COMPLETE') { Write-Error 'the installer must NOT report success'; exit 1 }
+          Write-Host 'S11 OK: five invalid answers → clean stop, nothing seeded'
           exit 0

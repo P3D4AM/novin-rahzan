@@ -45,6 +45,11 @@ function check(name: string, cond: boolean, detail?: string) {
   else { failed++; failures.push(name + (detail ? ` — ${detail}` : '')); console.log(`  ✘ ${name}${detail ? `  (${detail})` : ''}`) }
 }
 const idx = (s: string) => bat.indexOf(s)
+/** index of a goto LABEL (line-start `:name`) — not its first dispatch mention */
+const labelIdx = (name: string) => {
+  const m = bat.match(new RegExp(`^:${name}\\s*$`, 'm'))
+  return m && m.index !== undefined ? m.index : -1
+}
 
 /** run a repo script with the CURRENT node, capturing exit code + stdout */
 function sh(cmd: string, args: string[], envExtra: Record<string, string> = {}) {
@@ -146,14 +151,29 @@ section('ارجاع به مستند allowScripts')
 
 // ===================== v1.9.0 sections =====================
 
-section('وضعیت‌های دیتابیس — تطبیق صریح با goto (v1.9.1: بدون Delayed Expansion)')
+section('وضعیت‌های دیتابیس — تطبیق صریح با goto (v1.9.1: بدون Delayed Expansion؛ v1.9.2: NO_SCHEMA/NO_FILE = خطا)')
 {
   // v1.9.1: the dispatch is a flat sequence of `if "%DB_STATE%"=="X" goto :label`
   // lines — no nested if/else blocks, no delayed expansion anywhere
   check('شاخهٔ DATA: حفظ دیتابیس موجود', bat.includes('if "%DB_STATE%"=="DATA" goto :statedata'))
   check('شاخهٔ EMPTY: انتخاب دیتابیس خالی/نمونه', bat.includes('if "%DB_STATE%"=="EMPTY" goto :freshdb'))
-  check('شاخهٔ NO_SCHEMA: دیتابیس تازه تلقی می‌شود', bat.includes('if "%DB_STATE%"=="NO_SCHEMA" goto :noschema') && batMsg.includes('database schema not created yet - treated as a fresh database'))
-  check('شاخهٔ NO_FILE: دیتابیس تازه تلقی می‌شود', bat.includes('if "%DB_STATE%"=="NO_FILE" goto :nofile') && batMsg.includes('no database file yet - treated as a fresh database'))
+  // v1.9.2: NO_SCHEMA and NO_FILE are ERRORS now — stage 5 (prisma db push)
+  // already ran, so an unreadable schema / missing file is a real problem and
+  // must STOP; the old "treated as a fresh database" could seed over data the
+  // detector failed to read.
+  check('شاخهٔ NO_SCHEMA: توقف با خطای صریح (v1.9.2)', bat.includes('if "%DB_STATE%"=="NO_SCHEMA" goto :noschema') && (() => {
+    const b = bat.slice(labelIdx('noschema'), labelIdx('nofile'))
+    return b.includes('goto :fail') && !b.includes('goto :freshdb') && batMsg.includes('The database file exists but its schema could not be read')
+  })())
+  check('شاخهٔ NO_FILE: توقف با خطای صریح (v1.9.2)', bat.includes('if "%DB_STATE%"=="NO_FILE" goto :nofile') && (() => {
+    const b = bat.slice(labelIdx('nofile'), labelIdx('statedata'))
+    return b.includes('goto :fail') && !b.includes('goto :freshdb') && batMsg.includes('No database file exists even though stage 5')
+  })())
+  check('هیچ شاخه‌ای به جز EMPTY به :freshdb نمی‌رود (v1.9.2)', (() => {
+    const dispatch = bat.slice(bat.indexOf('if "%DB_STATE%"=="DATA"'), bat.indexOf(':noschema'))
+    const gotos = [...dispatch.matchAll(/goto :([a-z]+)/gi)].map((m) => m[1])
+    return gotos.filter((g) => g === 'freshdb').length === 1
+  })())
   check('شاخهٔ نهایی: وضعیت ناشناخته = خطا و توقف', bat.includes('Unknown database state: %DB_STATE%'))
   // the unknown-state branch must FAIL, not fall through to the fresh choice:
   const unknownBranch = bat.slice(bat.indexOf('Unknown database state'), bat.indexOf('Unknown database state') + 400)
@@ -172,14 +192,32 @@ section('وضعیت‌های دیتابیس — تطبیق صریح با goto (v
   check('جواب prompt بازنشانی با %ASK% خوانده می‌شود (بدون !ASK!)', bat.includes('if /i "%ASK%"=="y"'))
 }
 
-section('اعتبارسنجی انتخاب دیتابیس خالی/نمونه (ورودی کاربر)')
+section('اعتبارسنجی انتخاب دیتابیس خالی/نمونه (v1.9.2: ورودی کاربر اعتبارسنجی می‌شود)')
 {
   check('پیش‌فرض انتخاب = ۱ (دیتابیس خالی)', batMsg.includes('[default 1]'))
-  check('فقط ورودی صریح «۲» مسیر Demo را فعال می‌کند', bat.includes('if "%DBMODE%"=="2"'))
-  check('seed فقط با --yes اجرا می‌شود (تأیید صریح)', bat.includes('tsx scripts\\db-admin.ts seed --yes'))
+  check('ورودی خالی (Enter) صریحاً به ۱ تفسیر می‌شود', bat.includes('if not defined DBMODE set "DBMODE=1"'))
+  check('ورودی ۱ مسیر خالی را فعال می‌کند', bat.includes('if "%DBMODE%"=="1" goto :dbempty'))
+  check('فقط ورودی صریح «۲» مسیر Demo را فعال می‌کند', bat.includes('if "%DBMODE%"=="2" goto :dbdemo'))
+  // v1.9.2: any other answer must RE-ASK (not silently run the default path)
+  const fresh = bat.slice(labelIdx('freshdb'), labelIdx('dbempty'))
+  check('پاسخ نامعتبر دوباره پرسیده می‌شود (حلقهٔ goto :freshdb)', fresh.includes('goto :freshdb'))
+  check('پس از ۵ پاسخ نامعتبر، توقف تمیز با :fail', fresh.includes('GEQ 5') && fresh.includes('goto :fail'))
+  check('پیام راهنما برای پاسخ نامعتبر موجود است', batMsg.includes('The answer was not understood'))
+  check('seed فقط با --yes اجرا می‌شود (تأیید صریح)', (() => {
+    const demo = bat.slice(labelIdx('dbdemo'), labelIdx('dbdemo') + 300)
+    return demo.includes('tsx scripts\\db-admin.ts seed --yes')
+  })())
   check('بازنشانی فقط با پاسخ صریح y رخ می‌دهد (حساس به حروف)', bat.includes('if /i "%ASK%"=="y"'))
   check('عدم تعریف DBMODE (ورودی خالی) = مسیر خالی امن', /set "DBMODE="\s*\nset \/p/.test(bat))
-  check('ensure-admin پس از انتخاب پیش‌فرض اجرا می‌شود', bat.includes('tsx scripts\\db-admin.ts ensure-admin'))
+  check('ensure-admin پس از انتخاب پیش‌فرض اجرا می‌شود', (() => {
+    const empty = bat.slice(labelIdx('dbempty'), labelIdx('dbempty') + 300)
+    return empty.includes('tsx scripts\\db-admin.ts ensure-admin')
+  })())
+  check('هر دو مسیر خالی/نمونه با goto :afterdb پایان می‌یابند', (() => {
+    const empty = bat.slice(labelIdx('dbempty'), labelIdx('dbdemo'))
+    const demo = bat.slice(labelIdx('dbdemo'), labelIdx('afterdb'))
+    return empty.includes('goto :afterdb') && demo.includes('goto :afterdb')
+  })())
 }
 
 section('بیلد با قفل — بدون دور زدن Lock')
@@ -251,7 +289,7 @@ section('ساختار Batch — پرانتز، بدون Delayed Expansion، مس
 section('برچسب‌ها و کنترل جریان (goto امن با CRLF)')
 {
   const labels = [...bat.matchAll(/^:([a-z]+)\s*$/gim)].map((m) => m[1])
-  check('برچسب‌های مورد نیاز موجودند: freshdb و afterdb و fail و statedata', ['freshdb', 'afterdb', 'fail', 'statedata'].every((l) => labels.includes(l)), JSON.stringify(labels))
+  check('برچسب‌های مورد نیاز موجودند: freshdb و dbempty و dbdemo و afterdb و fail و statedata و noschema و nofile', ['freshdb', 'dbempty', 'dbdemo', 'afterdb', 'fail', 'statedata', 'noschema', 'nofile'].every((l) => labels.includes(l)), JSON.stringify(labels))
   const dup = labels.filter((l, i) => labels.indexOf(l) !== i)
   check('برچسب تکراری وجود ندارد', dup.length === 0, JSON.stringify(dup))
   const gotoTargets = [...bat.matchAll(/goto :([a-z]+)/gi)].map((m) => m[1].toLowerCase())

@@ -18,9 +18,13 @@
  *                  dupIndex. `dupIndex` counts otherwise-identical records so
  *                  simultaneous punches (same person, same second, same raw
  *                  fields) are stored as distinct rows instead of collapsing.
- *   3. NO GUESSING — direction stays "UNKNOWN"; raw in/out & verify values are
- *                  preserved as-is. punchTime is the UTC instant, punchTimeRaw
- *                  keeps the device wall-clock string for auditing.
+ *   3. NO GUESSING — the device-reported direction is mapped ONLY through the
+ *                  verified per-protocol semantics (src/lib/direction.ts —
+ *                  extracted from the vendor's own software); raw in/out &
+ *                  verify values are preserved as-is and never interpreted
+ *                  from punch times or shift boundaries. punchTime is the UTC
+ *                  instant, punchTimeRaw keeps the device wall-clock string
+ *                  for auditing.
  *                  Personnel mapping NEVER guesses either (v1.3.1 fix 1):
  *                  enroll numbers are matched as EXACT strings against two
  *                  separate namespaces (deviceUserId, personnelCode); an
@@ -35,14 +39,17 @@
  *                  recoverable by simply re-running it.
  *
  * The personnel projection (PunchRecord) is a best-effort enrichment of the
- * legacy attendance pipeline: only MATCHED rows are projected, direction "AUTO"
- * (= legacy vocabulary for undetermined — the authoritative value lives in
- * RawPunch.direction = UNKNOWN).
+ * legacy attendance pipeline: only MATCHED rows are projected. v1.9.2: the
+ * ENGINE direction stays "AUTO" for direction-less clock protocols (the
+ * pairing layer pairs those positionally); the DEVICE-REPORTED direction —
+ * evidence-based, src/lib/direction.ts — is stored on
+ * PunchRecord.deviceDirection and RawPunch.direction for display/audit.
  */
 import { createHash } from 'crypto'
 import { Prisma } from '@prisma/client'
 import { db } from '@/lib/db'
 import { tehranDayOf } from '@/lib/jalali'
+import { fkInOutModeToDirection, type DeviceDirection } from '@/lib/direction'
 
 export type RawSourceProtocol =
   | 'FKATTEND' // NP756+ via the x86 FKAttend bridge (Phase 2)
@@ -197,6 +204,23 @@ export function resolvePersonnelForEnroll(enrollNumber: string, index: Personnel
 }
 
 /**
+ * v1.9.2 — the device-reported direction for a raw record, from the
+ * EVIDENCE-BASED per-protocol semantics (src/lib/direction.ts — extracted
+ * from the vendor's own NovinHozor software). SBXPC classic frames carry no
+ * direction byte (verified separately) → null; unknown FKATTEND values
+ * (LOG_MODE_IO=0, out-of-enum) → null. NEVER a time/shift-based guess.
+ */
+export function rawDirectionFor(
+  sourceProtocol: string,
+  inOutModeRaw: number | null | undefined,
+): DeviceDirection | null {
+  if (sourceProtocol === 'FKATTEND' || sourceProtocol === 'RTLOG') {
+    return fkInOutModeToDirection(inOutModeRaw)
+  }
+  return null // SBXPC (no direction byte) / CSV_REFERENCE / MOCK / unknown protocols
+}
+
+/**
  * Store one batch of raw punches atomically.
  *
  * NOTE: `records` must already be window-filtered by the caller; this function
@@ -310,7 +334,10 @@ export async function ingestRawPunches(records: RawPunchInput[], opts: IngestOpt
       deviceId,
       personnelId: r.personnelId,
       matchStatus: r.personnelId ? 'MATCHED' : 'UNMATCHED',
-      direction: 'UNKNOWN',
+      // v1.9.2 — evidence-based device direction (src/lib/direction.ts);
+      // UNKNOWN when the protocol carries none (SBXPC) or the value is the
+      // enum's "no direction" (FKATTEND LOG_MODE_IO=0).
+      direction: rawDirectionFor(sourceProtocol, r.inOutModeRaw) ?? 'UNKNOWN',
       matchNote: r.matchNote,
       rawPayload: r.rawPayload,
       syncRunId,
@@ -349,7 +376,11 @@ export async function ingestRawPunches(records: RawPunchInput[], opts: IngestOpt
             data: {
               personId: r.personnelId,
               timestamp: r.punchTime,
-              direction: 'AUTO', // legacy vocabulary for "undetermined" — RawPunch.direction is the authority (UNKNOWN)
+              // ENGINE direction stays AUTO for direction-less clock protocols
+              // (positional pairing); the device-reported value is preserved
+              // separately in deviceDirection (v1.9.2 — see module docs).
+              direction: 'AUTO',
+              deviceDirection: rawDirectionFor(sourceProtocol, r.inOutModeRaw),
               source: 'DEVICE',
               deviceId,
               deviceUserId: Number(r.enrollNumber) || null,
@@ -544,13 +575,14 @@ export async function rematchRawPunches(opts: RematchOptions = {}): Promise<Rema
 
     const projectionCreate =
       opts._projectionCreate ??
-      (async (tx: Prisma.TransactionClient, raw: { personnelId: string; punchTime: Date; deviceId: string | null; enrollNumber: string; rawPayload: string | null }) => {
+      (async (tx: Prisma.TransactionClient, raw: { personnelId: string; punchTime: Date; deviceId: string | null; enrollNumber: string; rawPayload: string | null; sourceProtocol?: string; inOutModeRaw?: number }) => {
         try {
           await tx.punchRecord.create({
             data: {
               personId: raw.personnelId,
               timestamp: raw.punchTime,
-              direction: 'AUTO', // legacy "undetermined" — RawPunch.direction stays the authority
+              direction: 'AUTO', // engine semantics: direction-unknown → positional pairing
+              deviceDirection: rawDirectionFor(raw.sourceProtocol ?? '', raw.inOutModeRaw ?? 0),
               source: 'DEVICE',
               deviceId: raw.deviceId,
               deviceUserId: Number(raw.enrollNumber) || null,
@@ -580,6 +612,8 @@ export async function rematchRawPunches(opts: RematchOptions = {}): Promise<Rema
           deviceId: raw.deviceId,
           enrollNumber: raw.enrollNumber,
           rawPayload: raw.rawPayload,
+          sourceProtocol: raw.sourceProtocol,
+          inOutModeRaw: raw.inOutModeRaw,
         })
         // Audit record: identifies the RawPunch, the previous mapping, the new
         // mapping and the operation time (createdAt). Contains no device

@@ -25,6 +25,7 @@ import { db } from '@/lib/db'
 import { recalcDayForPerson } from '@/lib/attendance'
 import { emitRealtime } from '@/lib/notify'
 import { tehranParts } from '@/lib/time'
+import { ebioAttendStatToDirection } from '@/lib/direction'
 
 const DEFAULT_PORT = Number(process.env.EBIO_PORT || 5005)
 const MAX_BUFFER = 256 * 1024
@@ -146,14 +147,18 @@ function ack(socket: net.Socket, request: string, transId: number) {
   socket.write(buf)
 }
 
-/** OUT-ish attendance states → direction (NP devices mostly use 0=In 1=Out) */
+/**
+ * v1.9.2 — AttendStat → direction, EXACTLY the vendor's own mapping
+ * (TimeAttendanceUI.EbioRealTime.EbioRealTimeProcess.GetIdTerafic + their
+ * LogonTypeTaradod seed): "Duty On"/"Overtime On" open a work period → IN;
+ * "Duty Off"/"Overtime Off" close it → OUT; "In" is the vendor's BreakOn
+ * (بیرون رفتن — the person went out through the door) → OUT and "Out" is
+ * BreakOff (رفتن به عقب — came back) → IN. NUMERIC values are NOT recognized
+ * by the vendor handler (default → unknown) — the old numeric guess
+ * (1,2,5→OUT, from v1.1.0) is retired: unknown stays unknown.
+ */
 function directionFrom(stat: string | null): 'IN' | 'OUT' | 'AUTO' {
-  if (!stat) return 'AUTO'
-  const s = stat.trim()
-  if (/out|خروج/i.test(s)) return 'OUT'
-  const n = Number(s)
-  if (!Number.isNaN(n)) return n === 1 || n === 2 || n === 5 ? 'OUT' : 'IN'
-  return 'AUTO'
+  return ebioAttendStatToDirection(stat) ?? 'AUTO'
 }
 
 async function logDevice(deviceId: string | null, level: string, message: string) {
@@ -240,6 +245,7 @@ async function handleTimeLog(g: Gateway, msg: ParsedMsg, deviceId: string): Prom
   }
 
   const direction = directionFrom(el(msg.raw, 'AttendStat'))
+  const deviceDirection = direction === 'AUTO' ? null : direction // device-reported (display); AUTO = the protocol said nothing
   if (!Number.isFinite(timestamp.getTime())) {
     await logDevice(deviceId, 'ERROR', `زمان نامعتبر در پیام دستگاه (TransID ${msg.transId}) — سال/ماه/روز/ساعت را بررسی کنید`)
     return null
@@ -255,6 +261,7 @@ async function handleTimeLog(g: Gateway, msg: ParsedMsg, deviceId: string): Prom
         personId: person.id,
         timestamp,
         direction,
+        deviceDirection, // v1.9.2 — the device-reported value (text statuses are real directions here)
         source: 'DEVICE',
         deviceId,
         deviceUserId: userId,

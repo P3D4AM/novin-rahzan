@@ -69,9 +69,19 @@ export interface WorkdayAttribution {
  *     window (unchanged): an IN at exactly 06:00 starts the NEXT shift's day.
  *   - direction-unknown punches (AUTO/UNKNOWN/missing) keep the half-open
  *     rule too — attributing them to a closing session would be a guess.
+ *     v1.9.2 (night-shift fix): a direction-unknown punch is additionally
+ *     attributed to the shift window that ends EXACTLY at the punch instant
+ *     when (and only when) NO half-open window claims it — the punch can then
+ *     only belong to that closing shift (typically the Sat 22:00→Sun 06:00
+ *     night shift whose 06:00 exit previously fell to Sunday's calendar day,
+ *     splitting the session across two worksheet rows and showing the exit
+ *     time under the next day's ورود column). This is NOT a time-based
+ *     direction guess: the direction stays unknown; only the window
+ *     membership question is resolved, and only in the unambiguous case.
  * IN and OUT decisions at the same instant are thus independent and
  * deterministic: IN 06:00 → the day shift starting 06:00; OUT 06:00 → the
- * night shift ending 06:00.
+ * night shift ending 06:00; unknown 06:00 → the window starting 06:00 if
+ * one exists, else the window ending 06:00, else the calendar day.
  */
 export function attributePunchWorkday(
   instant: Date,
@@ -79,6 +89,7 @@ export function attributePunchWorkday(
   direction?: string | null,
 ): WorkdayAttribution {
   const isOut = direction === 'OUT'
+  const isWild = direction !== 'OUT' && direction !== 'IN' // AUTO/UNKNOWN/missing — engine direction-unknown
   const punchDay = dayMarkerOf(instant)
   let sawShift = false
   let sawInvalid = false
@@ -112,11 +123,22 @@ export function attributePunchWorkday(
       if (!best || s > best.startInstant.getTime()) {
         best = { marker: day, startInstant: win.startInstant, endInstant: win.endInstant }
       }
+    } else if (isWild && t === e) {
+      // v1.9.2 night-shift fix — a direction-unknown punch EXACTLY at a window
+      // end is a closing candidate: consulted ONLY when no half-open window
+      // claimed the punch (see `best === null` below). Never fabricated into
+      // a direction — the punch stays direction-unknown for pairing.
+      if (!bestClosing || s > bestClosing.startInstant.getTime()) {
+        bestClosing = { marker: day, startInstant: win.startInstant, endInstant: win.endInstant }
+      }
     }
   }
 
   // an OUT exactly closing a shift window wins over a merely-containing window
-  best = bestClosing ?? best
+  // (v1.9.2: a direction-unknown punch falls back to its closing window only
+  // when nothing else claims it — an IN/WILD punch inside a starting window
+  // keeps that window, as documented above)
+  best = bestClosing && (isOut || !best) ? bestClosing : best
 
   if (!best) {
     // no shift at all → NO_SHIFT; only malformed shifts seen → INVALID_SHIFT;

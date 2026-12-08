@@ -741,14 +741,20 @@ section('16. S3 workday: night shift 22→06, after-midnight punch → shift STA
     const inPunch = tehranInstant(2026, 11, 14, 22, 0)
     assert.equal(markerKey(attributePunchWorkday(inPunch, resolver).workday), '2026-11-14')
   })
-  check('OUT at 05:59 (strictly inside [22:00, 06:00)) → Saturday; OUT at exactly 06:00 → OUT_OF_WINDOW fallback to Sunday', () => {
+  check('OUT at 05:59 (strictly inside [22:00, 06:00]) → Saturday; v1.9.2: a direction-unknown punch at EXACTLY 06:00 follows the CLOSING window (Saturday) — the only window that owns the instant', () => {
     const resolver = (day: Date) => (markerKey(day) === '2026-11-14' ? NIGHT_SHIFT_CTX : null)
     const outBefore = tehranInstant(2026, 11, 15, 5, 59)
     assert.equal(markerKey(attributePunchWorkday(outBefore, resolver).workday), '2026-11-14')
     const outExact = tehranInstant(2026, 11, 15, 6, 0)
-    const r = attributePunchWorkday(outExact, resolver)
-    assert.equal(markerKey(r.workday), '2026-11-15') // half-open window: [start, end)
-    assert.equal(r.reason, 'OUT_OF_WINDOW')
+    const r = attributePunchWorkday(outExact, resolver) // direction omitted = unknown
+    // v1.9.2 (night-shift fix): no half-open window claims the punch, and the
+    // night window ends EXACTLY here → the punch belongs to that closing shift
+    // (the direction itself stays unknown; this is window membership, not a
+    // direction guess). Before v1.9.2 the punch fell to Sunday's calendar day
+    // and split the session across two worksheet rows.
+    assert.equal(markerKey(r.workday), '2026-11-14')
+    assert.equal(r.reason, 'SHIFT_WINDOW')
+    assert.equal(r.viaShift, true)
   })
 })
 
@@ -1216,13 +1222,13 @@ section('34. S3 review fix 3: direction-aware night-shift end boundary (OUT clos
     assert.equal(r.reason, 'OUT_OF_WINDOW')
     assert.equal(r.viaShift, false)
   })
-  check('direction-unknown punch (AUTO) at EXACTLY 06:00 keeps the half-open rule → OUT_OF_WINDOW Sunday (no guessing a closing session)', () => {
+  check('v1.9.2: direction-unknown punch (AUTO/missing direction) at EXACTLY 06:00 follows the closing window → SATURDAY (the reported night-shift column-swap fix; the direction stays unknown — membership, not a guess)', () => {
     const rAuto = attributePunchWorkday(tehranInstant(2026, 11, 15, 6, 0), nightResolver)
     const rWild = attributePunchWorkday(tehranInstant(2026, 11, 15, 6, 0), nightResolver, 'AUTO')
-    assert.equal(markerKey(rAuto.workday), '2026-11-15')
-    assert.equal(rAuto.reason, 'OUT_OF_WINDOW')
-    assert.equal(markerKey(rWild.workday), '2026-11-15')
-    assert.equal(rWild.reason, 'OUT_OF_WINDOW')
+    assert.equal(markerKey(rAuto.workday), '2026-11-14')
+    assert.equal(rAuto.reason, 'SHIFT_WINDOW')
+    assert.equal(markerKey(rWild.workday), '2026-11-14')
+    assert.equal(rWild.reason, 'SHIFT_WINDOW')
   })
   check('mandated case 3 — abutting next-day shift starting exactly at the boundary: OUT 06:00 → SATURDAY (closes the night), IN 06:00 → SUNDAY (opens the day shift); independent & deterministic', () => {
     const boundaryDayCtx = { segments: [{ startMin: 6 * 60, endMin: 14 * 60 }] } // Sunday 06:00→14:00 — starts EXACTLY at the night end

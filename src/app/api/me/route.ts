@@ -63,9 +63,13 @@ export async function POST(req: NextRequest) {
     // kiosk route and the engine's fallback day attribution (the old
     // [tehranTodayMarker(), +1) window was the UTC calendar day displaced
     // +3:30 from Tehran midnight; docs/PHASE2-S5-AUDIT.md item S5-A6).
+    // v1.9.2 fix (same as the kiosk route): alternation by PARITY of today's
+    // punch count (1st = IN, 2nd = OUT, …) — the old "flip when the LAST punch
+    // was IN" rule got stuck on IN when the previous punch was a direction-less
+    // device punch (AUTO), producing consecutive INs.
     const { start: dayStart, end: dayEnd } = tehranTodayWindow()
-    const todayPunches = await db.punchRecord.findMany({ where: { personId: user.personId, timestamp: { gte: dayStart, lt: dayEnd } }, orderBy: { timestamp: 'desc' }, take: 1 })
-    const direction = todayPunches.length === 0 ? 'IN' : todayPunches[0].direction === 'IN' ? 'OUT' : 'IN'
+    const todayCount = await db.punchRecord.count({ where: { personId: user.personId, timestamp: { gte: dayStart, lt: dayEnd } } })
+    const direction = todayCount % 2 === 0 ? 'IN' : 'OUT'
     const dup = await db.punchRecord.findFirst({ where: { personId: user.personId, timestamp: { gte: new Date(now.getTime() - 60000) } } })
     if (dup) throw new ApiError(429, 'ثبت مکرر! لطفاً یک دقیقه صبر کنید')
     const punch = await db.punchRecord.create({

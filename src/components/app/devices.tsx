@@ -100,13 +100,22 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
     // device-form fix: NO migration of existing devices — the stored family/port
     // are loaded verbatim; a legacy row without protocolFamily keeps the SBXPC
     // fallback exactly as before.
+    // v1.9.2 (auto-receive fix ④): the interval input is normalized to the
+    // SUGGESTED default (5) whenever auto-receive is OFF — the stored value 0
+    // means "manual only" and used to prefill the field with 0, so switching
+    // the toggle ON and saving immediately wrote 0 again: the switch silently
+    // reverted to OFF when the dialog was reopened. Now an enabled
+    // auto-receive always carries a sane interval (the toggle, not the
+    // number, is what persists "off"). Same for the RT poll interval (30).
+    const storedInterval = d.syncIntervalMin ?? 0
+    const storedPoll = d.rtPollSec ?? 0
     setForm({
       name: d.name, type: d.type, protocolFamily: d.protocolFamily ?? 'SBXPC',
       ipAddress: d.ipAddress ?? '', port: d.port, protocol: d.protocol, location: d.location ?? '',
-      enabled: d.enabled, autoSync: (d.syncIntervalMin ?? 0) > 0, syncIntervalMin: d.syncIntervalMin ?? 5,
+      enabled: d.enabled, autoSync: storedInterval > 0, syncIntervalMin: storedInterval > 0 ? storedInterval : 5,
       serialNumber: d.serialNumber ?? '', password: '',
       connTimeoutMs: d.connTimeoutMs ?? 5000, machineNumber: d.machineNumber ?? 1, sdkLicense: d.sdkLicense ?? 1261,
-      rtEnabled: d.rtEnabled ?? false, rtPollSec: d.rtPollSec ?? 30,
+      rtEnabled: d.rtEnabled ?? false, rtPollSec: storedPoll >= 15 ? storedPoll : 30,
     })
     setOpen(true)
   }
@@ -117,14 +126,29 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
       toast({ title: 'شماره سریال الزامی است', description: 'پیام‌های دستگاه نوین پرداز با شماره سریال مطابقت داده می‌شوند (مثل نرم‌افزار اصلی).', variant: 'destructive' })
       return
     }
+    // v1.9.2 (auto-receive fix ④): an ENABLED auto-receive needs a real
+    // interval — a cleared/zero number field is rejected HERE (client) and by
+    // the backend validator (server), instead of silently saving 0 = OFF
+    // and the switch reverting to OFF on the next dialog open.
+    if (form.autoSync && !(Number(form.syncIntervalMin) >= 1)) {
+      toast({ title: 'فاصلهٔ دریافت خودکار نامعتبر است', description: 'با فعال‌بودن دریافت خودکار، فاصله باید حداقل ۱ دقیقه باشد (پیشنهادی: ۵).', variant: 'destructive' })
+      return
+    }
+    if (form.type === 'NOVIN_NP' && form.rtEnabled && !(Number(form.rtPollSec) >= 15)) {
+      toast({ title: 'فاصلهٔ Polling نامعتبر است', description: 'با فعال‌بودن دریافت شبه‌بی‌درنگ، فاصله باید حداقل ۱۵ ثانیه باشد (پیشنهادی: ۳۰).', variant: 'destructive' })
+      return
+    }
     try {
       // v1.3.0: send a password only when the admin typed one — empty field keeps
       // the stored secret on edit (PUT: undefined) and means "none" on create.
       // v1.5.0: bridge settings no longer exist in the payload (internal service).
       // device-form fix: the family in the payload is harmonized by the shared pure
       // module — a ZK device never carries a contradictory NP family to the server.
+      // v1.9.2 (auto-receive fix ④): `autoSync` is now SENT EXPLICITLY so the
+      // backend can validate the toggle↔interval pair (ON requires ≥1 minute);
+      // the numeric 0 keeps its documented meaning "manual only" for OFF.
       const payload: Record<string, unknown> = { ...form }
-      delete payload.autoSync
+      payload.autoSync = form.autoSync
       payload.syncIntervalMin = form.autoSync ? form.syncIntervalMin : 0
       payload.protocolFamily = serverPayloadFamilyFor(form.type === 'ZKTECO' ? 'ZKTECO' : 'NOVIN_NP', form.protocolFamily)
       if (String(form.password).trim() === '') delete payload.password

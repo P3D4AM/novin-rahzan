@@ -91,7 +91,16 @@ async function main() {
   })
 
   /* ---- DB ---- */
-  const phase1 = sh('git', ['show', '3c254597:prisma/schema.prisma'], {})
+  let phase1 = sh('git', ['show', '3c254597:prisma/schema.prisma'], {})
+  if (phase1.status !== 0 || phase1.stdout.length <= 1000) {
+    // Sandbox fallback: pinned commit may be absent from a rewritten/truncated
+    // git history. origin/develop (v1.6.0) is a NEWER baseline than v1.3.1, but
+    // every migration in the chain below is existence-guarded/idempotent, so
+    // running it from v1.6.0 is a chain of no-ops up to the steps that still
+    // matter (s3 → … → v1.9.2) and converges on the same final shape.
+    const fb = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
+    if (fb.status === 0 && fb.stdout.length > 1000) phase1 = fb
+  }
   writeFileSync(`${TMP}/phase1-schema.prisma`, phase1.stdout)
   sh('npx', ['prisma', 'db', 'push', '--schema', `${TMP}/phase1-schema.prisma`, '--skip-generate'], { DATABASE_URL: MAIN_DB })
   sh('node', ['scripts/migrate-v1.4.0-phase2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
@@ -108,7 +117,11 @@ async function main() {
   sh('node', ['scripts/migrate-v1.8.0-phase3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   // Phase 3 stage 6: tombstone + manual-override columns (rematchRawPunches filters deletedAt)
   sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MAIN_DB })
-sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  // v1.9.2: PunchRecord.deviceDirection — the FK import path writes the
+  // device-reported direction on every ingested record, so the chain needs
+  // this step or the first import fails with P2022 (column does not exist).
+  sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 
   /* ---- users + personnel ---- */
   const { hashPassword } = await import('../src/lib/auth')

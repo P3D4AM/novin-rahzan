@@ -277,7 +277,18 @@ model PunchRecord {
   id            String   @id @default(cuid())
   personId      String
   timestamp     DateTime
+  // ENGINE direction — what the pairing/attribution layers consume.
+  // IN | OUT | AUTO (AUTO = direction-unknown → positional pairing).
   direction     String   @default("AUTO") // IN | OUT | AUTO
+  // v1.9.2 — DEVICE-REPORTED direction (display layer only; nullable).
+  // What the device protocol itself said, mapped with the evidence-based
+  // semantics in src/lib/direction.ts (FKATTEND enumGLogIOMode, EBIO
+  // GetIdTerafic texts). Kept SEPARATE from `direction` because a
+  // single-reader clock (the NP756+ reports IN for every punch — 918/918
+  // in the vendor's own runtime log) would otherwise poison the
+  // direction-aware pairing state machine. null = the protocol reported
+  // no direction (SBXPC classic frames, unrecognized values).
+  deviceDirection String?
   source        String   @default("WEB") // WEB | KIOSK | QR | DEVICE | MANUAL | IMPORT
   deviceId      String?
   deviceUserId  Int?
@@ -444,8 +455,14 @@ model DeviceLog {
 // Design rules (HozorPlus Blueprint — Data Integrity):
 //   * No mandatory personnel mapping: unmatched records are stored with
 //     matchStatus = UNMATCHED and are NEVER dropped or deleted.
-//   * Punch direction is never guessed: inOutModeRaw/verifyModeRaw are kept as-is
-//     and direction stays "UNKNOWN" until the vendor meaning is confirmed.
+//   * Punch direction is never GUESSED: raw values are preserved as-is.
+//     v1.9.2: the vendor's own semantics were extracted from NovinHozor
+//     (enumGLogIOMode / GetIdTerafic — src/lib/direction.ts) — FKATTEND
+//     inOutMode 1..3=IN, 4..6=OUT, 0=unknown is now VERIFIED, applied to
+//     RawPunch.direction + PunchRecord.deviceDirection (display), while
+//     PunchRecord.direction stays AUTO for protocols whose direction the
+//     ENGINE cannot consume (single-reader clocks report IN for everything).
+//     SBXPC frames carry NO direction byte (verified separately).
 //   * Dedupe identity = device + enroll number + raw fields (+ rawFingerprint hash);
 //     dupIndex distinguishes simultaneous identical punches (same-second multi-punch).
 //   * The device wall-clock value is preserved (punchTimeRaw) alongside the UTC instant.
@@ -457,7 +474,7 @@ model RawPunch {
   enrollNumber   String // raw enroll/user number exactly as the device reports it (kept as text)
   punchTime      DateTime // UTC instant of the punch (converted from the device wall clock upstream)
   punchTimeRaw   String    @default("") // device wall-clock string as received — audit trail
-  inOutModeRaw  Int       @default(0) // raw in/out value — meaning NOT verified → direction stays UNKNOWN
+  inOutModeRaw  Int       @default(0) // raw in/out value, preserved verbatim — v1.9.2: semantics VERIFIED (vendor enumGLogIOMode); mapped via src/lib/direction.ts
   verifyModeRaw  Int       @default(0) // raw verify value
   workCode       String    @default("")
   sourceRecordId String    @default("") // protocol-level record id when the source provides one
@@ -478,7 +495,12 @@ model RawPunch {
   personnel      Personnel? @relation(fields: [personnelId], references: [id], onDelete: SetNull)
   // ---- interpretation (never guessed)
   matchStatus    String    @default("UNMATCHED") // UNMATCHED | MATCHED
-  direction      String    @default("UNKNOWN") // UNKNOWN until the vendor meaning of in/out is verified
+  // v1.9.2 — evidence-based interpretation (src/lib/direction.ts, semantics
+  // extracted from the vendor's own NovinHozor software): FKATTEND
+  // inOutMode 1..3=IN / 4..6=OUT / 0 & out-of-enum=UNKNOWN; EBIO XML text
+  // statuses per the vendor's GetIdTerafic; SBXPC has no direction byte →
+  // UNKNOWN (honest). Raw values stay untouched in inOutModeRaw/verifyModeRaw.
+  direction      String    @default("UNKNOWN") // UNKNOWN | IN | OUT — device-reported, evidence-based
   // v1.3.1 (Phase 1 review fix 1) — why a row is still UNMATCHED: null = plain
   // "no personnel candidate found"; "AMBIGUOUS…" = the enroll number maps to more
   // than one person (or collides across deviceUserId/personnelCode) — the row stays

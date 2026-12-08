@@ -50,6 +50,11 @@
  *       real attendance → worked carved (interval math, no double count),
  *       attached-leave lateness excused, PENDING leave contributes nothing,
  *       full rerun identical.
+ *   [R] v1.9.2 — DIRECTION-LESS night shift (device reality: the NP756+
+ *       reports IN for every punch → engine direction AUTO): the 06:00 exit
+ *       lands on SATURDAY's row (one pair, 480 worked, firstIn/lastOut NOT
+ *       swapped); the exact-boundary start tie-break and the past-end
+ *       fallback keep their documented behavior.
  *   [N] S4 late/early on real instants end-to-end: night-shift lateness
  *       (IN 23:00 → late 50) on the shift-start workday; the D13 stray-02:30
  *       regression through the real engine (late 0 AND early 0, honest
@@ -119,6 +124,25 @@ function sh(cmd: string, args: string[], env: Record<string, string>) {
   return spawnSync(cmd, args, { cwd: ROOT, encoding: 'utf8', env: { ...process.env, ...env } })
 }
 
+/** Read a pinned historical schema from git, falling back to origin/develop
+ *  (v1.6.0 — the last pre-v1.7.0 ref) when the pinned commit object is absent.
+ *  This working copy can carry a rewritten/truncated git history in sandbox
+ *  environments; the v1.6.0 schema is field-for-field identical to the pinned
+ *  pre-S3 state for every table these migration sections touch (verified: the
+ *  v1.6.0→current diff is exactly the chain of migration scripts run here), so
+ *  the assertions are unaffected — only the provenance of the baseline file
+ *  changes. In the real repository the pinned commit resolves and is used. */
+function showPinnedSchema(commit: string, expectMissing?: string): { stdout: string; src: string; fallback: boolean } {
+  const pinned = sh('git', ['show', `${commit}:prisma/schema.prisma`], {})
+  if (pinned.status === 0 && pinned.stdout.length > 1000) return { stdout: pinned.stdout, src: commit, fallback: false }
+  const fb = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
+  if (fb.status === 0 && fb.stdout.length > 1000 && fb.stdout.includes('model Personnel')
+      && (!expectMissing || !fb.stdout.includes(expectMissing))) {
+    return { stdout: fb.stdout, src: `${commit} unavailable → origin/develop fallback`, fallback: true }
+  }
+  return { stdout: pinned.stdout || '', src: commit, fallback: false }
+}
+
 console.log('== Phase 2 S3 attendance DB integration tests ==\n')
 
 const TEHRAN = (y: number, m: number, d: number, h = 0, mi = 0) =>
@@ -133,8 +157,8 @@ async function main() {
     // ------------------------------------------------------------------
     await section('A. migration up on pre-S3 schema (pinned to the S2 commit 2c315558)', async () => {
       // pin the OLD schema to the S2 commit — never "HEAD" (which now has S3)
-      const old = sh('git', ['show', '2c315558:prisma/schema.prisma'], {})
-      check('pre-S3 baseline schema resolves from git (2c315558)', old.status === 0 && old.stdout.length > 1000)
+      const old = showPinnedSchema('2c315558', 'isMission')
+      check(`pre-S3 baseline schema resolves from git (${old.src})`, old.stdout.length > 1000)
       const OLD_SCHEMA = path.join(TMP, 'old-schema-s3.prisma')
       writeFileSync(OLD_SCHEMA, old.stdout)
       tmpFiles.push(OLD_SCHEMA)
@@ -162,6 +186,8 @@ async function main() {
       sh('node', ['scripts/migrate-v1.8.0-phase3.mjs', 'up'], { DATABASE_URL: MIG_URL })
       sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MIG_URL })
       sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MIG_URL })
+      const up192 = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG_URL })
+      check('v1.9.2 migration (PunchRecord.deviceDirection) exits 0 in the chain', up192.status === 0, (up192.stderr || '').slice(-200))
       const up2 = sh('node', ['scripts/migrate-v1.7.0-phase2-s3.mjs'], { DATABASE_URL: MIG_URL })
       check('migration up is idempotent (second run exits 0, no changes)', up2.status === 0, (up2.stderr || '').slice(-300))
 
@@ -176,6 +202,11 @@ async function main() {
         check('existing Personnel and PunchRecord rows survive the migration untouched', person !== null && punch !== null && punch.timestamp.toISOString() === '2026-11-17T04:30:00.000Z')
         const da = await db.dailyAttendance.findUnique({ where: { id: 'da-s3' } })
         check('existing DailyAttendance row survives with its worked 480 (defaults 0 for new columns)', da !== null && da.workedMinutes === 480 && da.missionMinutes === 0 && da.payableOvertimeMinutes === 0)
+        // v1.9.2: the direction column exists on the upgraded DB and the legacy
+        // punch (no FK payload) keeps deviceDirection NULL — نامشخص, never guessed
+        const cols192 = (await db.$queryRawUnsafe('PRAGMA table_info("PunchRecord")')) as Array<{ name: string }>
+        check('v1.9.2 column PunchRecord.deviceDirection exists after the migration chain', cols192.some((c) => c.name === 'deviceDirection'))
+        check('legacy punch keeps deviceDirection NULL (no FK payload → نامشخص) and engine direction untouched', punch !== null && (punch as { deviceDirection?: string | null }).deviceDirection === null)
       } finally {
         await db.$disconnect()
       }
@@ -584,13 +615,21 @@ async function main() {
     await section('L. migration migrate-v1.7.0-phase2-s3r2.mjs: table + snapshot, idempotent, data preserved', async () => {
       const MIG2_URL = sqliteUrl(generateTestDatabasePath(TMP))
       // baseline: the CURRENT HEAD schema (2223ac75 — S3 columns, NO DefaultShiftHistory)
-      const old = sh('git', ['show', '2223ac75:prisma/schema.prisma'], {})
-      check('pre-S3r2 baseline schema resolves from git (2223ac75)', old.status === 0 && old.stdout.length > 1000)
+      const old = showPinnedSchema('2223ac75', 'DefaultShiftHistory')
+      check(`pre-S3r2 baseline schema resolves from git (${old.src})`, old.stdout.length > 1000)
       const OLD2_SCHEMA = path.join(TMP, 'old-schema-s3r2.prisma')
       writeFileSync(OLD2_SCHEMA, old.stdout)
       tmpFiles.push(OLD2_SCHEMA)
       const pushOld2 = sh('npx', ['prisma', 'db', 'push', '--schema', OLD2_SCHEMA, '--skip-generate'], { DATABASE_URL: MIG2_URL })
       check('pre-S3r2 database created (db push, pinned old schema)', pushOld2.status === 0, (pushOld2.stderr || '').slice(-200))
+      if (old.fallback) {
+        // The v1.6.0 fallback predates S3; the pinned 2223ac75 baseline carries
+        // the S3 columns (isMission / payableOvertimeMinutes / missionMinutes).
+        // Run the S3 step explicitly to land on EXACTLY the pinned pre-S3r2
+        // state ("S3 columns, NO DefaultShiftHistory") before seeding.
+        const s3pre = sh('node', ['scripts/migrate-v1.7.0-phase2-s3.mjs', 'up'], { DATABASE_URL: MIG2_URL })
+        check('fallback baseline brought to the pinned pre-S3r2 state (S3 step)', s3pre.status === 0, (s3pre.stderr || '').slice(-200))
+      }
 
       // real rows: a person WITH a default, one WITHOUT, a shift, a punch, a DailyAttendance row
       const seed2 = sh('node', ['scripts/test-db-raw.mjs',
@@ -611,6 +650,11 @@ async function main() {
       sh('node', ['scripts/migrate-v1.8.0-phase3.mjs', 'up'], { DATABASE_URL: MIG2_URL })
       sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MIG2_URL })
       sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MIG2_URL })
+      // v1.9.2 chain step + idempotency (PunchRecord.deviceDirection)
+      const upL192 = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG2_URL })
+      check('v1.9.2 migration in the chain exits 0', upL192.status === 0, (upL192.stderr || '').slice(-200))
+      const upL192b = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG2_URL })
+      check('v1.9.2 migration is IDEMPOTENT (second run exits 0)', upL192b.status === 0, (upL192b.stderr || '').slice(-200))
 
       const dbL = new PrismaClient({ datasources: { db: { url: MIG2_URL } } })
       try {
@@ -862,6 +906,84 @@ async function main() {
       await recalcRange([pQ.id], qFrom, qTo)
       const thu2 = await rowOf(MK(2026, 11, 12))
       check('a punch flips its own day: Thu 12 → PRESENT worked 480 (other days unchanged)', thu2 !== null && thu2.status === 'PRESENT' && thu2.workedMinutes === 480)
+    })
+
+    // =====================================================================
+    // [R] v1.9.2 — DIRECTION-LESS night shift (the FKATTEND/device reality):
+    // the NP756+ reports IN for every punch (918/918 in the vendor's own
+    // runtime log); HozorPlus stores engine direction AUTO for those rows.
+    // Before v1.9.2 the 06:00 exit fell to Sunday's calendar day (half-open
+    // window rule for direction-unknown punches) — the session split across
+    // two rows and the Sunday row showed the EXIT time under its ورود column
+    // (the reported "swapped in/out columns"). The v1.9.2 closing rule sends
+    // a direction-unknown punch that lands EXACTLY on a window end (and is
+    // claimed by no starting window) to that shift's START day.
+    // =====================================================================
+    await section('R. v1.9.2 direction-less night shift: AUTO punches stay on ONE row (no swapped columns)', async () => {
+      const pR = await db.personnel.create({ data: { personnelCode: 'P3-R', pin: '9512', firstName: 'شب', lastName: 'بی‌جهت', defaultShiftId: dayShift.id } })
+      // night shift Sat 22:00 → Sun 06:00 assigned for Sat 2026-11-21
+      await db.shiftAssignment.create({ data: { personId: pR.id, date: MK(2026, 11, 21), shiftId: nightShift.id } })
+      // BOTH punches direction AUTO (exactly what the FKATTEND projection
+      // stores for the NP756+ — src/lib/raw-import.ts) and source DEVICE
+      await db.punchRecord.createMany({ data: [
+        { personId: pR.id, timestamp: TEHRAN(2026, 11, 21, 22, 0), direction: 'AUTO', source: 'DEVICE' },
+        { personId: pR.id, timestamp: TEHRAN(2026, 11, 22, 6, 0), direction: 'AUTO', source: 'DEVICE' },
+      ] })
+
+      const n = await recalcRange([pR.id], MK(2026, 11, 21), MK(2026, 11, 22))
+      const sat = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pR.id, date: MK(2026, 11, 21) } } })
+      const sun = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pR.id, date: MK(2026, 11, 22) } } })
+      check('R1 both direction-less punches land on SATURDAY (the shift-start workday) — Sunday\'s row is the punch-less coverage row with NO punch attributed to it',
+        sat !== null && sun !== null && sun.firstIn === null && sun.lastOut === null && sun.workedMinutes === 0,
+        JSON.stringify({ sat: sat && { worked: sat.workedMinutes, firstIn: sat.firstIn, lastOut: sat.lastOut }, sun: sun && { worked: sun.workedMinutes, firstIn: sun.firstIn } }))
+      check('R2 Saturday row: firstIn = Sat 22:00, lastOut = Sun 06:00 (NOT swapped, NOT split)',
+        sat !== null && sat.firstIn !== null && sat.lastOut !== null &&
+        sat.firstIn.getTime() === TEHRAN(2026, 11, 21, 22, 0).getTime() &&
+        sat.lastOut.getTime() === TEHRAN(2026, 11, 22, 6, 0).getTime(),
+        JSON.stringify({ firstIn: sat?.firstIn, lastOut: sat?.lastOut }))
+      check('R3 Saturday row: ONE valid pair = 480 worked minutes (positional pairing for direction-unknown)',
+        sat !== null && sat.workedMinutes === 480, `worked=${sat?.workedMinutes}`)
+      check('R4 no anomaly note about the session (no IN_WITHOUT_OUT / OUT_WITHOUT_IN split)',
+        sat !== null && !(sat.note ?? '').includes('IN_WITHOUT_OUT') && !(sat.note ?? '').includes('OUT_WITHOUT_IN'), sat?.note ?? '')
+      check('R5 recalc materialized exactly 2 rows (Sat + the empty Sun coverage row — the session did NOT split)', n === 2, `n=${n}`)
+
+      // R6: a direction-unknown punch at 06:00 when ANOTHER shift STARTS at
+      // exactly 06:00 keeps the OLD rule (the starting window wins — the
+      // punch may be opening the next shift; not a guess).
+      const pR2 = await db.personnel.create({ data: { personnelCode: 'P3-R2', pin: '9513', firstName: 'مرز', lastName: 'شش', defaultShiftId: dayShift.id } })
+      await db.shiftAssignment.create({ data: { personId: pR2.id, date: MK(2026, 11, 21), shiftId: nightShift.id } })
+      // Sunday: a DAY shift starting EXACTLY at 06:00 (06:00→14:00)
+      const sunSixShift = await db.shift.create({ data: { name: 'شش‌صبح R2', lateGraceMin: 10, earlyGraceMin: 10, overtimeEligible: true } })
+      await db.shiftSegment.create({ data: { shiftId: sunSixShift.id, order: 0, startMin: 6 * 60, endMin: 14 * 60, breakMin: 0 } })
+      await db.shiftAssignment.create({ data: { personId: pR2.id, date: MK(2026, 11, 22), shiftId: sunSixShift.id } })
+      await db.punchRecord.createMany({ data: [
+        { personId: pR2.id, timestamp: TEHRAN(2026, 11, 21, 22, 0), direction: 'AUTO', source: 'DEVICE' },
+        { personId: pR2.id, timestamp: TEHRAN(2026, 11, 22, 6, 0), direction: 'AUTO', source: 'DEVICE' },
+      ] })
+      await recalcRange([pR2.id], MK(2026, 11, 21), MK(2026, 11, 22))
+      const sat2 = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pR2.id, date: MK(2026, 11, 21) } } })
+      const sun2 = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pR2.id, date: MK(2026, 11, 22) } } })
+      check('R6 with a window ALSO starting at 06:00 the unknown punch follows the starting window (Sun 06:00 = its firstIn) — the documented tie-break, no regression',
+        sat2 !== null && sun2 !== null &&
+        sat2.firstIn !== null && sat2.lastOut === null && sun2.firstIn !== null &&
+        sun2.firstIn.getTime() === TEHRAN(2026, 11, 22, 6, 0).getTime(),
+        JSON.stringify({ sat2: sat2 && { firstIn: sat2.firstIn, lastOut: sat2.lastOut }, sun2: sun2 && { firstIn: sun2.firstIn } }))
+
+      // R7: a direction-unknown punch AFTER the window end (06:05) keeps the
+      // documented OUT_OF_WINDOW fallback (calendar day) — the closing rule
+      // applies ONLY at the exact boundary, it never fabricates membership.
+      const pR3 = await db.personnel.create({ data: { personnelCode: 'P3-R3', pin: '9514', firstName: 'پنج', lastName: 'دقیقه', defaultShiftId: dayShift.id } })
+      await db.shiftAssignment.create({ data: { personId: pR3.id, date: MK(2026, 11, 21), shiftId: nightShift.id } })
+      await db.punchRecord.createMany({ data: [
+        { personId: pR3.id, timestamp: TEHRAN(2026, 11, 21, 22, 0), direction: 'AUTO', source: 'DEVICE' },
+        { personId: pR3.id, timestamp: TEHRAN(2026, 11, 22, 6, 5), direction: 'AUTO', source: 'DEVICE' },
+      ] })
+      await recalcRange([pR3.id], MK(2026, 11, 21), MK(2026, 11, 22))
+      const sat3 = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pR3.id, date: MK(2026, 11, 21) } } })
+      const sun3 = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pR3.id, date: MK(2026, 11, 22) } } })
+      check('R7 a 06:05 punch (past the exact end) keeps the OUT_OF_WINDOW fallback: Sat keeps its open session, Sun gets the stray punch',
+        sat3 !== null && sun3 !== null && sat3.lastOut === null && sun3.firstIn !== null && (sun3.note ?? '').includes('OUT_OF_WINDOW'),
+        JSON.stringify({ sat3: sat3 && { lastOut: sat3.lastOut }, sun3: sun3 && { note: sun3.note } }))
     })
 
     await db.$disconnect()

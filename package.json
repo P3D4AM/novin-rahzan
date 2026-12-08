@@ -1,6 +1,6 @@
 {
   "name": "hozorplus",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "description": "حضور+ — سیستم جامع مدیریت حضور و غیاب (HozorPlus web attendance management system)",
   "private": true,
   "scripts": {
@@ -31,7 +31,8 @@
     "test:installer-real": "bash scripts/test-installer-real.sh",
     "test:calendar": "tsx scripts/test-calendar.ts",
     "test:build-lock": "tsx scripts/test-build-lock.ts",
-    "test:calendar:live": "tsx scripts/test-calendar-live.ts"
+    "test:calendar:live": "tsx scripts/test-calendar-live.ts",
+    "test:direction": "tsx scripts/test-direction.ts"
   },
   "allowScripts": {
     "prisma": true,

@@ -250,17 +250,24 @@ async function main() {
   // v1.9.0: calendar tables/columns join the upgrade chain (db push parity)
   sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MIG_URL })
   check('v1.8.0-phase4 migration up is idempotent', up184b.status === 0 && /already present/.test(up184b.stdout))
+  // v1.9.2: the device-direction column joins the chain (the current Prisma
+  // client selects PunchRecord.deviceDirection on every query)
+  const up192 = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG_URL })
+  check('v1.9.2 migration up applied (PunchRecord.deviceDirection)', up192.status === 0 && /deviceDirection/.test(up192.stdout), (up192.stderr || up192.stdout || '').slice(-200))
+  const up192b = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG_URL })
+  check('v1.9.2 migration up is idempotent (2nd run: already present)', up192b.status === 0 && /already present/.test(up192b.stdout), (up192b.stdout || '').slice(-200))
 
   const verifySeed = sh('node', ['scripts/test-db-raw.mjs', '--json',
     'SELECT COUNT(*) AS n FROM "Personnel" WHERE id=\'pmig1\'',
     'SELECT COUNT(*) AS n FROM "Device" WHERE id=\'dmig1\' AND "password"=123456',
     'SELECT COUNT(*) AS n FROM "PunchRecord" WHERE id=\'prmig1\'',
     'SELECT COUNT(*) AS n FROM "RawPunch"',
+    'SELECT COUNT(*) AS n FROM "PunchRecord" WHERE id=\'prmig1\' AND "deviceDirection" IS NULL AND "direction"=\'AUTO\'',
   ], { DATABASE_URL: MIG_URL })
   const verifyLines = verifySeed.stdout.split(/\r?\n/).filter((l) => l.startsWith('RAW_JSON')).map((l) => JSON.parse(l.slice(9))[0].n)
   check(
-    'seeded personnel/device (incl. plaintext password 123456)/punch survive the migrations; no phantom raw punches',
-    verifySeed.status === 0 && verifyLines.length === 4 && verifyLines.slice(0, 3).every((n) => n === 1) && verifyLines[3] === 0,
+    'seeded personnel/device (incl. plaintext password 123456)/punch survive the migrations; no phantom raw punches; v1.9.2: the legacy punch keeps deviceDirection NULL + engine direction AUTO (never guessed)',
+    verifySeed.status === 0 && verifyLines.length === 5 && verifyLines.slice(0, 3).every((n) => n === 1) && verifyLines[3] === 0 && verifyLines[4] === 1,
     (verifySeed.stderr || verifyLines.join(' | ')).slice(-200),
   )
 
@@ -308,7 +315,7 @@ async function main() {
    * ================================================================ */
   const pushMainOld = sh('npx', ['prisma', 'db', 'push', '--schema', OLD_SCHEMA, '--skip-generate'], { DATABASE_URL: MAIN_DB_URL })
   if (pushMainOld.status !== 0) throw new Error('main db old-schema push failed: ' + (pushMainOld.stderr || '').slice(-300))
-  for (const m of ['migrate-v1.3.0-phase1.mjs', 'migrate-v1.4.0-phase2.mjs', 'migrate-v1.3.1-phase1-fixes.mjs', 'migrate-v1.5.0-bridge-internal.mjs', 'migrate-v1.7.0-phase2-s3.mjs', 'migrate-v1.7.0-phase2-s3r2.mjs', 'migrate-v1.8.0-phase3.mjs', 'migrate-v1.8.0-phase4.mjs', 'migrate-v1.9.0-calendar.mjs']) {
+  for (const m of ['migrate-v1.3.0-phase1.mjs', 'migrate-v1.4.0-phase2.mjs', 'migrate-v1.3.1-phase1-fixes.mjs', 'migrate-v1.5.0-bridge-internal.mjs', 'migrate-v1.7.0-phase2-s3.mjs', 'migrate-v1.7.0-phase2-s3r2.mjs', 'migrate-v1.8.0-phase3.mjs', 'migrate-v1.8.0-phase4.mjs', 'migrate-v1.9.0-calendar.mjs', 'migrate-v1.9.2.mjs']) {
     const r = sh('node', [`scripts/${m}`, 'up'], { DATABASE_URL: MAIN_DB_URL })
     if (r.status !== 0) throw new Error(`main db migration failed (${m}): ` + (r.stderr || '').slice(-300))
   }
@@ -513,8 +520,13 @@ async function main() {
     const devW = await db.device.create({
       data: { name: 'دستگاه بازه', type: 'NOVIN_NP', ipAddress: '127.0.0.1', port: 5115, serialNumber: 'SN-W40' },
     })
-    const oldRec: RawPunchInput = { ...rec(1001, 40 * 24 * 3600 * 1000) } // 40 days back
-    const nowRec: RawPunchInput = { ...rec(1001, 120_000) }
+    // v1.9.2 test fix (pre-existing latent bug): the records were built from the
+    // FIXED T0 clock (2026-11-01) while the window cutoff uses the REAL now —
+    // the suite silently broke once the wall clock passed T0 + 30 days. The
+    // two records are now relative to the REAL clock so the test is stable.
+    const nowMs = Date.now()
+    const oldRec: RawPunchInput = { ...rec(1001, 0), punchTime: new Date(nowMs - 40 * 24 * 3600 * 1000) } // 40 days back (real time)
+    const nowRec: RawPunchInput = { ...rec(1001, 0), punchTime: new Date(nowMs - 120_000) }
     const w = await runRawSync({ deviceId: devW.id, provider: new ListProvider([nowRec, oldRec], 'SN-W40'), mode: 'MOCK', daysBack: 30 })
     check('window-excluded (before cutoff) record counted as outOfWindow, NOT quarantined', w.outOfWindow === 1 && w.rejected === 0 && w.status === 'SUCCESS')
     check('out-of-window record leaves no RejectedRecord row', (await db.rejectedRecord.count({ where: { deviceSerial: 'SN-W40' } })) === 0)

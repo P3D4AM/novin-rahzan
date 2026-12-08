@@ -1,6 +1,7 @@
 @echo off
 REM ===========================================================================
-REM v1.9.1 -- DELAYED-EXPANSION-FREE installer (the v1.9.0 audit fix).
+REM v1.9.2 -- DELAYED-EXPANSION-FREE installer + the STRICT DB state machine
+REM           (the v1.9.2 completion of the v1.9.0/v1.9.1 audit fixes).
 REM ===========================================================================
 REM v1.9.0 started this file with `setlocal EnableDelayedExpansion`, which made
 REM every path containing "!" silently corrupt (the marker is eaten while the
@@ -229,12 +230,21 @@ REM   * database content is detected from REAL row counts - NEVER from the
 REM     file size (a small file is NOT an empty database)
 REM   * an existing database is KEPT by default
 REM   * reset/demo-seed requires explicit confirmation and takes a backup first
-REM v1.9.0: the DB_STATE value is matched EXPLICITLY. The known FRESH states
-REM are EMPTY / NO_SCHEMA / NO_FILE (no user data can exist); DATA keeps the
-REM user's rows. ANY OTHER VALUE IS AN ERROR - an unknown state is NEVER
-REM treated as an empty database (that could seed over existing data).
+REM v1.9.0: the DB_STATE value is matched EXPLICITLY and an UNKNOWN state is
+REM an ERROR - never treated as an empty database (that could seed over
+REM existing data).
 REM v1.9.1: the branch dispatch uses goto labels (NO delayed expansion) so a
 REM path with "!" or the interactive answers work exactly the same.
+REM v1.9.2 (DB state machine): NO_SCHEMA and NO_FILE are ERRORS, not fresh
+REM states. Stage 5 (prisma db push) has already run by this point, so a
+REM missing file or an unreadable schema means something is genuinely wrong
+REM (corrupted / locked / incompatible database, or DATABASE_URL pointing
+REM somewhere unexpected) - the installer STOPS with a clear message instead
+REM of the old "treat it as a fresh database" (which could seed over data the
+REM detector failed to read). ONLY EMPTY (schema present, no business rows)
+REM offers the fresh-install choice, and its input is now VALIDATED: only
+REM 1 / 2 / Enter are accepted; any other answer re-asks, and after 5
+REM invalid answers the installer stops cleanly (no silent default).
 echo.
 echo [7/8] Initializing database ...
 set "DB_STATE="
@@ -256,12 +266,29 @@ echo           ^(DATA / EMPTY / NO_SCHEMA / NO_FILE^). Nothing was changed.
 goto :fail
 
 :noschema
-echo   ^(database schema not created yet - treated as a fresh database^)
-goto :freshdb
+echo.
+echo   [ERROR] The database file exists but its schema could not be read
+echo           ^(DB_STATE=NO_SCHEMA^). Stage 5 ^(prisma db push^) just ran
+echo           successfully, so an unreadable schema at this point means a
+echo           real problem: a corrupted, locked or incompatible database.
+echo           The installer NEVER treats this state as an empty database -
+echo           that could seed over data it failed to read. Nothing was
+echo           changed by this stage.
+echo           Fix: close any program using db\custom.db, restore a backup
+echo           from db\backups, or delete the file manually only if you are
+echo           SURE it contains nothing you need - then run INSTALL.bat again.
+goto :fail
 
 :nofile
-echo   ^(no database file yet - treated as a fresh database^)
-goto :freshdb
+echo.
+echo   [ERROR] No database file exists even though stage 5 ^(prisma db push^)
+echo           reported success ^(DB_STATE=NO_FILE^). The DATABASE_URL most
+echo           likely points somewhere unexpected, or the file was removed
+echo           in the middle of the installation. The installer stops here -
+echo           it does NOT assume a fresh install on an unexplained state.
+echo           Fix: check the .env file and the db folder, then run
+echo           INSTALL.bat again.
+goto :fail
 
 :statedata
 echo.
@@ -286,15 +313,35 @@ echo     [1] Empty database  ^(recommended - schema ready, no sample data^)
 echo     [2] Demo data       ^(sample organization for trying the software^)
 set "DBMODE="
 set /p "DBMODE=   Enter 1 or 2 [default 1]: "
-if "%DBMODE%"=="2" (
-    call npx tsx scripts\db-admin.ts seed --yes
-    if errorlevel 1 goto :fail
-    set "DBMODE=DEMO"
-) else (
-    call npx tsx scripts\db-admin.ts ensure-admin
-    if errorlevel 1 goto :fail
-    set "DBMODE=EMPTY"
+if not defined DBMODE set "DBMODE=1"
+if "%DBMODE%"=="1" goto :dbempty
+if "%DBMODE%"=="2" goto :dbdemo
+REM v1.9.2: the answer is VALIDATED - anything except 1, 2 or Enter (empty)
+REM re-asks the question; after 5 invalid answers the installer stops with
+REM a clear error instead of silently running the default path.
+echo.
+echo   [!] The answer was not understood - enter 1 or 2, or press Enter
+echo       for the recommended default ^(1 = empty database^).
+set /a FRESH_INVALID=FRESH_INVALID+1
+if %FRESH_INVALID% GEQ 5 (
+    echo.
+    echo   [ERROR] Too many invalid answers - the installer stops without
+    echo           changing the database. Run INSTALL.bat again.
+    goto :fail
 )
+goto :freshdb
+
+:dbempty
+call npx tsx scripts\db-admin.ts ensure-admin
+if errorlevel 1 goto :fail
+set "DBMODE=EMPTY"
+goto :afterdb
+
+:dbdemo
+call npx tsx scripts\db-admin.ts seed --yes
+if errorlevel 1 goto :fail
+set "DBMODE=DEMO"
+goto :afterdb
 
 :afterdb
 

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -366,7 +366,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                     </TableCell>
                   </TableRow>
                 ))}
-                {paged.length === 0 && <TableRow><TableCell colSpan={10} className="text-center text-muted-foreground py-10">رکوردی نیست</TableCell></TableRow>}
+                {paged.length === 0 && <TableRow><TableCell colSpan={isAdmin ? 10 : 9} className="text-center text-muted-foreground py-10">رکوردی نیست</TableCell></TableRow>}
               </TableBody>
             </Table>
           </div>
@@ -414,7 +414,7 @@ function BulkReasonField({ value, onChange, placeholder }: { value: string; onCh
 
 /* ---------------- raw punches ---------------- */
 function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; user: SessionUser; reloadBoot: () => void; dataVersion?: number }) {
-  const [punches, setPunches] = useState<Array<{ id: string; personId: string; timestamp: string; direction: string; source: string; edited: boolean; editReason?: string | null; person?: { firstName: string; lastName: string; personnelCode: string } }>>([])
+  const [punches, setPunches] = useState<Array<{ id: string; personId: string; timestamp: string; direction: string; deviceDirection?: string | null; source: string; edited: boolean; editReason?: string | null; person?: { firstName: string; lastName: string; personnelCode: string } }>>([])
   const [total, setTotal] = useState(0)
   const [q, setQ] = useState('')
   const [source, setSource] = useState('all')
@@ -570,14 +570,28 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
                     </TableCell>
                     <TableCell className="font-medium text-sm">{full_name(p.person)}</TableCell>
                     <TableCell>
-                      <span className={`px-2 py-0.5 rounded-full text-[11px] ${p.direction === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : p.direction === 'OUT' ? 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200' : 'bg-gray-100 dark:bg-gray-800'}`}>
-                        {/* Phase 3 stage 5 (item 7): honest direction display — "AUTO" is the
-                            legacy vocabulary for UNDETERMINED (the device protocol reported no
-                            in/out for this record). It is shown as «نامشخص» — never as a
-                            fabricated ورود/خروج; the pairing layer derives pairs positionally
-                            for computation without writing a direction. */}
-                        {p.direction === 'IN' ? 'ورود' : p.direction === 'OUT' ? 'خروج' : <span title="این رکورد از دستگاه جهت ورود/خروج نیامده است (پروتکل آن را گزارش نمی‌دهد)؛ جهت در محاسبات از جفت‌بندی ترددها تعیین می‌شود، نه ذخیره‌شده">نامشخص</span>}
-                      </span>
+                      {/* v1.9.2 — the displayed direction is the DEVICE-REPORTED value
+                          (PunchRecord.deviceDirection, mapped with the vendor's own
+                          semantics — src/lib/direction.ts) when the protocol provided
+                          one, else the engine direction. A device that reports no
+                          direction for a record (SBXPC classic frames, unrecognized
+                          statuses) shows «نامشخص» honestly — never a fabricated
+                          ورود/خروج; the pairing layer derives pairs positionally
+                          for computation without writing a direction. Note: the
+                          NP756+ is a single-reader clock that reports ورود (IN) for
+                          EVERY punch (918/918 in the vendor's own runtime log) —
+                          the effective in/out of a day comes from the pairing in
+                          «کارکرد روزانه», not from this per-record value. */}
+                      {(() => {
+                        const d = p.deviceDirection ?? p.direction
+                        return (
+                          <span className={`px-2 py-0.5 rounded-full text-[11px] ${d === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : d === 'OUT' ? 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200' : 'bg-gray-100 dark:bg-gray-800'}`}>
+                            {d === 'IN' ? 'ورود' : d === 'OUT' ? 'خروج' : (
+                              <span title="این رکورد از دستگاه جهت ورود/خروج نیامده است (پروتکل آن را گزارش نمی‌دهد)؛ جهت در محاسبات از جفت‌بندی ترددها تعیین می‌شود، نه ذخیره‌شده">نامشخص</span>
+                            )}
+                          </span>
+                        )
+                      })()}
                     </TableCell>
                     <TableCell><Badge variant="secondary" className="text-[10px]">{SOURCE_FA[p.source] ?? p.source}</Badge></TableCell>
                     <TableCell className="text-xs text-muted-foreground max-w-40 truncate">{p.editReason ?? (p.edited ? 'ویرایش‌شده' : '')}</TableCell>
@@ -598,7 +612,7 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
                     )}
                   </TableRow>
                 ))}
-                {punches.length === 0 && <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground py-10">ترددی نیست (۷ روز اخیر)</TableCell></TableRow>}
+                {punches.length === 0 && <TableRow><TableCell colSpan={isAdmin ? 6 : 5} className="text-center text-muted-foreground py-10">ترددی نیست (۷ روز اخیر)</TableCell></TableRow>}
               </TableBody>
             </Table>
           </div>
@@ -890,21 +904,30 @@ function RawPunchTab({ dataVersion }: { dataVersion?: number }) {
                 </TableHeader>
                 <TableBody>
                   {rows.map((r) => (
-                    <TableRow key={r.id} className={r.deletedAt ? 'opacity-60' : ''}>
-                      <TableCell className="w-8"><Checkbox checked={selected.has(r.id)} onCheckedChange={() => toggleSel(r.id)} disabled={!!r.deletedAt} aria-label="انتخاب این رکورد" /></TableCell>
-                      <TableCell className="text-xs whitespace-nowrap">{formatJalaliInstant(new Date(r.punchTime))}<span className="block text-[10px] text-muted-foreground" dir="ltr">{r.punchTimeRaw ?? ''}</span></TableCell>
-                      <TableCell className="text-xs" dir="ltr">{r.enrollNumber ?? '—'}</TableCell>
-                      <TableCell>
-                        <Badge variant={r.matchStatus === 'MATCHED' ? 'secondary' : 'destructive'} className="text-[11px]">{MATCH_FA[r.matchStatus] ?? r.matchStatus}</Badge>
-                        {r.matchNote && <span className="block text-[10px] text-muted-foreground mt-0.5" title={r.matchNote}>{r.matchNote}</span>}
-                      </TableCell>
-                      <TableCell className="text-xs">{personOf(r.personnelId) ? full_name(personOf(r.personnelId)) : '—'}</TableCell>
-                      <TableCell className="text-xs" dir="ltr">{r.sourceProtocol}</TableCell>
-                      <TableCell className="text-[10px] font-mono text-muted-foreground" dir="ltr">inOut={r.inOutModeRaw} verify={r.verifyModeRaw}{r.workCode ? ` work=${r.workCode}` : ''}</TableCell>
+                    <Fragment key={r.id}>
+                      <TableRow className={r.deletedAt ? 'opacity-60' : ''}>
+                        <TableCell className="w-8"><Checkbox checked={selected.has(r.id)} onCheckedChange={() => toggleSel(r.id)} disabled={!!r.deletedAt} aria-label="انتخاب این رکورد" /></TableCell>
+                        <TableCell className="text-xs whitespace-nowrap">{formatJalaliInstant(new Date(r.punchTime))}<span className="block text-[10px] text-muted-foreground" dir="ltr">{r.punchTimeRaw ?? ''}</span></TableCell>
+                        <TableCell className="text-xs" dir="ltr">{r.enrollNumber ?? '—'}</TableCell>
+                        <TableCell>
+                          <Badge variant={r.matchStatus === 'MATCHED' ? 'secondary' : 'destructive'} className="text-[11px]">{MATCH_FA[r.matchStatus] ?? r.matchStatus}</Badge>
+                          {r.matchNote && <span className="block text-[10px] text-muted-foreground mt-0.5" title={r.matchNote}>{r.matchNote}</span>}
+                        </TableCell>
+                        <TableCell className="text-xs">{personOf(r.personnelId) ? full_name(personOf(r.personnelId)) : '—'}</TableCell>
+                        <TableCell className="text-xs" dir="ltr">{r.sourceProtocol}</TableCell>
+                        <TableCell className="text-[10px] font-mono text-muted-foreground" dir="ltr">inOut={r.inOutModeRaw} verify={r.verifyModeRaw}{r.workCode ? ` work=${r.workCode}` : ''}</TableCell>
+                      </TableRow>
+                      {/* v1.9.2 (alignment fix ③): the operational-delete notice used to
+                          be an EXTRA TableCell appended inside the 7-column data row
+                          (colSpan=7 → 14 columns in a 7-column table), stretching the
+                          whole table and skewing every other row. It is now its own
+                          full-width row — the column geometry stays intact. */}
                       {r.deletedAt && (
-                        <TableCell className="text-[10px] text-destructive whitespace-nowrap" colSpan={7}>حذف‌شدهٔ عملیاتی: {r.deleteReason ?? ''} · توسط {r.deletedBy ?? ''} · {faDigits(r.deletedAt.replace('T', ' ').slice(0, 16))}</TableCell>
+                        <TableRow className="bg-destructive/5">
+                          <TableCell colSpan={7} className="text-[10px] text-destructive whitespace-nowrap">حذف‌شدهٔ عملیاتی: {r.deleteReason ?? ''} · توسط {r.deletedBy ?? ''} · {faDigits(r.deletedAt.replace('T', ' ').slice(0, 16))}</TableCell>
+                        </TableRow>
                       )}
-                    </TableRow>
+                    </Fragment>
                   ))}
                   {rows.length === 0 && <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-8">رکوردی در این بازه نیست</TableCell></TableRow>}
                 </TableBody>

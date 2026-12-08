@@ -175,6 +175,75 @@ async function main() {
   check('legacy row without family/port → SBXPC/5005 (historical fallback preserved)', v16.ok && v16.data.protocolFamily === 'SBXPC' && v16.data.port === 5005)
 
   /* ================================================================
+   * 1a-v192) AUTO-RECEIVE TOGGLE (v1.9.2 fix ④) — the explicit autoSync
+   * flag is validated as a unit with the interval: ON requires ≥1 minute
+   * (the old silent save of 0 = OFF reverted the switch on reopen); OFF
+   * forces 0; payloads WITHOUT the flag keep the legacy numeric contract.
+   * ================================================================ */
+  section('VALIDATION — v1.9.2 autoSync toggle↔interval pair (auto-receive fix)')
+
+  const a1 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: true, syncIntervalMin: 5 },
+    { isCreate: true },
+  )
+  check('autoSync=true + interval 5 → ok, interval kept 5', a1.ok && a1.data.syncIntervalMin === 5)
+
+  const a2 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: true, syncIntervalMin: 0 },
+    { isCreate: true },
+  )
+  check('autoSync=true + interval 0 → CONTRADICTION rejected (400) — the switch can never silently save OFF',
+    !a2.ok && a2.error.includes('حداقل ۱ دقیقه'), a2.ok ? '' : a2.error)
+
+  const a3 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: true },
+    { isCreate: true },
+  )
+  check('autoSync=true + interval ABSENT → rejected too (absent = 0 = manual only)', !a3.ok, a3.ok ? '' : a3.error)
+
+  const a4 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: true, syncIntervalMin: 7 },
+    { isCreate: true },
+  )
+  check('autoSync=true + interval 7 → ok, interval kept 7', a4.ok && a4.data.syncIntervalMin === 7)
+
+  const a5 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: false, syncIntervalMin: 5 },
+    { isCreate: true },
+  )
+  check('autoSync=false forces the interval to 0 (manual only) whatever the form carried', a5.ok && a5.data.syncIntervalMin === 0)
+
+  const a6 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: false },
+    { isCreate: true },
+  )
+  check('autoSync=false without an interval → 0', a6.ok && a6.data.syncIntervalMin === 0)
+
+  const a7 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', syncIntervalMin: 10 },
+    { isCreate: true },
+  )
+  check('payload WITHOUT autoSync keeps the legacy contract (number alone decides: 10 = ON)', a7.ok && a7.data.syncIntervalMin === 10)
+
+  const a8 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', syncIntervalMin: 0 },
+    { isCreate: true },
+  )
+  check('payload WITHOUT autoSync: 0 = manual only still valid (legacy API clients)', a8.ok && a8.data.syncIntervalMin === 0)
+
+  const a9 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: 'yes', syncIntervalMin: 5 },
+    { isCreate: true },
+  )
+  check('autoSync non-boolean → rejected with a clear message', !a9.ok && a9.error.includes('بولی'), a9.ok ? '' : a9.error)
+
+  const a10 = validateDeviceSettings(
+    { name: 'x', type: 'NOVIN_NP', serialNumber: SERIAL, protocolFamily: 'FKATTEND', autoSync: true, syncIntervalMin: 2000 },
+    { isCreate: true },
+  )
+  check('autoSync=true with an out-of-range interval (2000) still rejected by the range rule', !a10.ok, a10.ok ? '' : a10.error)
+
+  /* ================================================================
    * 1b) DEVICE FORM DEFAULTS & HARMONIZATION — pure UI-layer module
    * ================================================================ */
   section('FORM DEFAULTS — new-device trio, type/protocol/port harmonization')
@@ -282,6 +351,11 @@ async function main() {
   // v1.9.0: calendar tables/columns join the upgrade chain (db push parity)
   const up190 = sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   check('v1.8.0 phase4 migration idempotent', upP4b.status === 0 && /already present/.test(upP4b.stdout))
+  // v1.9.2: the device-direction column joins the upgrade chain (db push parity)
+  const up192 = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  check('v1.9.2 migration up (PunchRecord.deviceDirection)', up192.status === 0 && /deviceDirection/.test(up192.stdout))
+  const up192b = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  check('v1.9.2 migration idempotent', up192b.status === 0 && /already present/.test(up192b.stdout))
   const parity = sh('npx', ['prisma', 'db', 'push', '--skip-generate'], { DATABASE_URL: MAIN_DB })
   const parityOut = (parity.stdout || '') + (parity.stderr || '')
   check('prisma db push sees no drift (INSTALL.bat parity)', parity.status === 0 && /already in sync/i.test(parityOut))
@@ -350,7 +424,12 @@ async function main() {
   check('60 records imported', s1.total === 60 && s1.created === 60, `total=${s1.total} created=${s1.created}`)
   const rawRows = await db.rawPunch.findMany({ where: { deviceSerial: SERIAL, sourceProtocol: 'FKATTEND' } })
   check('RawPunch rows stored with FKATTEND protocol', rawRows.length === 60)
-  check('direction UNKNOWN for all (never guessed)', rawRows.every((r) => r.direction === 'UNKNOWN'))
+  // v1.9.2: FKATTEND inOutMode semantics are VERIFIED (the vendor's own
+  // enumGLogIOMode — docs/DIRECTION-PROTOCOLS.md): the mock sends inOutMode=1
+  // (LOG_MODE_IN1) for every record → the raw layer records the DEVICE-REPORTED
+  // direction IN; the raw value stays untouched in inOutModeRaw.
+  check('v1.9.2 direction = IN for all (the verified enum: inOutMode 1 = LOG_MODE_IN1 — device-reported, never guessed)', rawRows.every((r) => r.direction === 'IN'))
+  check('inOutModeRaw still preserved verbatim (audit trail)', rawRows.every((r) => r.inOutModeRaw === 1))
   check('punchTimeRaw preserves the device wall clock', rawRows.every((r) => /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(r.punchTimeRaw)))
   check('inOutModeRaw/verifyModeRaw preserved', rawRows.every((r) => r.inOutModeRaw === 1 && r.verifyModeRaw >= 1 && r.verifyModeRaw <= 3))
   check('v1.5.0 FK623: records carry NO workCode — never fabricated (empty + raw payload omits the key)', rawRows.every((r) => (r.workCode ?? '') === '') && rawRows.every((r) => !(r.rawPayload ?? '').includes('workCode')))
@@ -360,6 +439,9 @@ async function main() {
   check('DeviceSyncRun recorded with mode=MOCK and counts', runRow?.mode === 'MOCK' && runRow?.recordsNew === 60 && runRow?.recordsUnmatched === 30)
   const punches = await db.punchRecord.count({ where: { source: 'DEVICE', deviceId: device.id } })
   check('legacy PunchRecord projection created (30 matched only)', punches === 30)
+  const projRows = await db.punchRecord.findMany({ where: { source: 'DEVICE', deviceId: device.id } })
+  check('v1.9.2 projection: engine direction AUTO (positional pairing) + deviceDirection IN (display) on every row',
+    projRows.length === 30 && projRows.every((r) => r.direction === 'AUTO' && r.deviceDirection === 'IN'))
 
   const s2 = await importFkAttendLogs(device.id, { mode: 'MOCK', full: true })
   check('second import → all duplicates (idempotent fingerprints)', s2.created === 0 && s2.skipped === 60)

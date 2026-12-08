@@ -6,9 +6,18 @@ import { cn } from "@/lib/utils"
 
 function Table({ className, ...props }: React.ComponentProps<"table">) {
   return (
+    // v1.9.2 (alignment fix ③): NO scroll container here anymore. The old
+    // `overflow-x-auto` wrapper made EVERY table a dual-axis scroll context,
+    // which (a) broke `sticky top-0` headers — sticky bound to this
+    // never-scrolling inner box instead of the page-level wrapper, so the
+    // header scrolled away from the body — and (b) stacked a second
+    // horizontal scrollbar under the page wrapper's own. Each call site
+    // wraps its table in exactly ONE scroll container
+    // (`max-h-[..] overflow-auto`), which now owns BOTH axes and the sticky
+    // header. The element is kept as a positioning context for children.
     <div
       data-slot="table-container"
-      className="relative w-full overflow-x-auto"
+      className="relative w-full"
     >
       <table
         data-slot="table"
@@ -67,10 +76,14 @@ function TableRow({ className, ...props }: React.ComponentProps<"tr">) {
 
 function TableHead({ className, ...props }: React.ComponentProps<"th">) {
   return (
+    // v1.9.2 (alignment fix ③): `text-start` (logical) instead of the physical
+    // `text-left` — in the RTL document (<html dir="rtl">) the header text now
+    // anchors to the SAME edge as its column's cells (which default to the
+    // logical start), so every column header sits exactly over its data.
     <th
       data-slot="table-head"
       className={cn(
-        "text-foreground h-10 px-2 text-left align-middle font-medium whitespace-nowrap [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]",
+        "text-foreground h-10 px-2 text-start align-middle font-medium whitespace-nowrap [&:has([role=checkbox])]:pr-0 [&>[role=checkbox]]:translate-y-[2px]",
         className
       )}
       {...props}
