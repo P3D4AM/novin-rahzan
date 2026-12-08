@@ -250,6 +250,7 @@ const NEW_INDEXES = [
   `CREATE INDEX IF NOT EXISTS "SmsSubscription_targetPhone_idx" ON "SmsSubscription"("targetPhone")`,
   `CREATE INDEX IF NOT EXISTS "SmsOutbox_status_nextAttemptAt_idx" ON "SmsOutbox"("status", "nextAttemptAt")`,
   `CREATE INDEX IF NOT EXISTS "SmsOutbox_createdAt_idx" ON "SmsOutbox"("createdAt")`,
+  `CREATE INDEX IF NOT EXISTS "SmsOutbox_personId_idx" ON "SmsOutbox"("personId")`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "SmsOutbox_punchId_phone_key" ON "SmsOutbox"("punchId", "phone")`,
 ]
 

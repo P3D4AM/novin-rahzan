@@ -39,7 +39,8 @@ export async function GET(req: NextRequest) {
         },
         shift: { select: { id: true, name: true, color: true } },
       },
-      orderBy: [{ date: 'asc' }, { person: { personnelCode: 'asc' } }],
+      // v1.9.3 (task 2): default order = NEWEST first (dates descend).
+      orderBy: [{ date: 'desc' }, { person: { personnelCode: 'asc' } }],
       take: 5000,
     })
     return NextResponse.json({ records })
@@ -60,6 +61,75 @@ export async function POST(req: NextRequest) {
       : (await db.personnel.findMany({ where: { status: 'ACTIVE' }, select: { id: true } })).map((p) => p.id)
     const count = await recalcRange(personIds, from, addDays(to, 1))
     return NextResponse.json({ ok: true, count })
+  } catch (err) {
+    return fail(err)
+  }
+}
+
+/**
+ * v1.9.3 (§4) — manager review of an abnormal day: record the review
+ * conclusion (free text + a suggested OUTCOME CATEGORY chosen by the
+ * manager — never auto-diagnosed). The engine's recalculation keeps this
+ * decision (a RESOLVED row is never flipped back to NEEDED by a recalc);
+ * clearing the review returns the row to the engine's derived state.
+ */
+export async function PUT(req: NextRequest) {
+  try {
+    const user = await requireRole('ADMIN')
+    const b = await req.json()
+    if (!b.id) throw new ApiError(400, 'شناسه ردیف لازم است')
+    const row = await db.dailyAttendance.findUnique({ where: { id: b.id } })
+    if (!row) throw new ApiError(404, 'ردیف کارکرد یافت نشد')
+
+    if (b.action === 'review') {
+      const outcome = b.outcome ?? null
+      if (outcome !== null && !['WRONG_FINGER', 'REAL_EXIT_RETURN', 'RE_REGISTER', 'INCOMPLETE_PUNCH', 'OTHER'].includes(outcome)) {
+        throw new ApiError(400, 'نتیجهٔ بازبینی نامعتبر است')
+      }
+      const updated = await db.dailyAttendance.update({
+        where: { id: b.id },
+        data: {
+          reviewStatus: 'RESOLVED',
+          reviewNote: b.note ?? null,
+          reviewOutcome: outcome,
+          reviewedBy: user.username,
+          reviewedAt: new Date(),
+        },
+      })
+      await db.auditLog.create({
+        data: {
+          userId: user.id,
+          action: 'DAILY_REVIEW_RESOLVE',
+          entity: 'DailyAttendance',
+          entityId: b.id,
+          details: JSON.stringify({ outcome, note: b.note ?? null }),
+        },
+      })
+      return NextResponse.json({ record: updated })
+    }
+
+    if (b.action === 'clear-review') {
+      // return to the engine's DERIVED state: the stored note still carries
+      // the pairing anomaly codes, so review-needed is re-derivable from them
+      // (exactly what recalcRange would write on the next pass).
+      const needsReview = /DUPLICATE_IN|OUT_WITHOUT_IN|DUPLICATE_OUT|IN_WITHOUT_OUT|SIMULTANEOUS/.test(row.note ?? '')
+      const updated = await db.dailyAttendance.update({
+        where: { id: b.id },
+        data: {
+          reviewStatus: needsReview ? 'NEEDED' : 'NONE',
+          reviewNote: null,
+          reviewOutcome: null,
+          reviewedBy: null,
+          reviewedAt: null,
+        },
+      })
+      await db.auditLog.create({
+        data: { userId: user.id, action: 'DAILY_REVIEW_CLEAR', entity: 'DailyAttendance', entityId: b.id },
+      })
+      return NextResponse.json({ record: updated })
+    }
+
+    throw new ApiError(400, 'اکشن نامعتبر — review یا clear-review')
   } catch (err) {
     return fail(err)
   }

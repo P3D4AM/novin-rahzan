@@ -19,6 +19,12 @@
  *   npx tsx scripts/db-admin.ts ensure-admin
  */
 import { PrismaClient } from '@prisma/client'
+import { join } from 'path'
+
+/** repo root = parent of scripts/ (works from any cwd) */
+function rootDir(): string {
+  return join(__dirname, '..')
+}
 
 const db = new PrismaClient()
 
@@ -53,6 +59,23 @@ async function main() {
     const { dbBackup } = await import('../src/lib/db-admin')
     const r = await dbBackup(db, { reason: 'cli' })
     console.log(`✅ پشتیبان ایجاد شد: ${r.path} (${fa(r.bytes)} بایت)`)
+    process.exit(0)
+  }
+
+  if (cmd === 'stamp-version') {
+    // v1.9.3 (§13/§14): record the INSTALLED app version in the database so a
+    // later upgrade can report the previous version honestly. Prints the
+    // PREVIOUS value BEFORE overwriting it (the batch shows it to the user).
+    const { readFileSync } = await import('fs')
+    const pkg = JSON.parse(readFileSync(join(rootDir(), 'package.json'), 'utf8')) as { version: string }
+    const prev = await db.setting.findUnique({ where: { id: 'app_version' } })
+    console.log(`PREV_VERSION=${prev?.value ?? ''}`)
+    await db.setting.upsert({
+      where: { id: 'app_version' },
+      create: { id: 'app_version', value: pkg.version },
+      update: { value: pkg.version },
+    })
+    console.log(`APP_VERSION=${pkg.version}`)
     process.exit(0)
   }
 

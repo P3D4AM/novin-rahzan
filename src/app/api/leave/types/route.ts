@@ -20,7 +20,7 @@ export async function POST(req: NextRequest) {
     if (!b.name) throw new ApiError(400, 'نام الزامی است')
     // Phase 2 S3 (approved_credit): mission is an EXPLICIT flag on the type —
     // never inferred from the Persian name.
-    const item = await db.leaveType.create({ data: { name: b.name, paid: !!b.paid, color: b.color || '#f59e0b', requiresApproval: b.requiresApproval ?? true, countsTowardsBalance: b.countsTowardsBalance ?? false, isMission: !!b.isMission } })
+    const item = await db.leaveType.create({ data: { name: b.name, paid: !!b.paid, color: b.color || '#f59e0b', requiresApproval: b.requiresApproval ?? true, countsTowardsBalance: b.countsTowardsBalance ?? false, isMission: !!b.isMission, isSick: !!b.isSick } })
     return NextResponse.json({ item })
   } catch (err) {
     return fail(err)
@@ -36,6 +36,8 @@ export async function PUT(req: NextRequest) {
     // value (Prisma undefined = no change); explicit false/true sets it.
     const data: Record<string, unknown> = { name: b.name, paid: !!b.paid, color: b.color, requiresApproval: b.requiresApproval, countsTowardsBalance: b.countsTowardsBalance }
     if (b.isMission !== undefined) data.isMission = !!b.isMission
+    // v1.9.3 (10): the sick flag is equally optional on edit
+    if (b.isSick !== undefined) data.isSick = !!b.isSick
     const item = await db.leaveType.update({ where: { id: b.id }, data })
     return NextResponse.json({ item })
   } catch (err) {

@@ -30,6 +30,11 @@ export async function POST(req: NextRequest) {
       lateGraceMin: b.lateGraceMin,
       earlyGraceMin: b.earlyGraceMin,
       overtimeEligible: b.overtimeEligible,
+      lateRuleEnabled: b.lateRuleEnabled,
+      lateMultiplier: b.lateMultiplier,
+      earlyRuleEnabled: b.earlyRuleEnabled,
+      earlyMultiplier: b.earlyMultiplier,
+      overtimeThresholdMin: b.overtimeThresholdMin,
       segments: b.segments,
     })
     return NextResponse.json({ shift })
@@ -58,6 +63,13 @@ export async function PUT(req: NextRequest) {
         lateGraceMin: b.lateGraceMin,
         earlyGraceMin: b.earlyGraceMin,
         overtimeEligible: b.overtimeEligible,
+        lateRuleEnabled: b.lateRuleEnabled,
+        lateMultiplier: b.lateMultiplier,
+        earlyRuleEnabled: b.earlyRuleEnabled,
+        earlyMultiplier: b.earlyMultiplier,
+        // null explicitly clears the per-shift threshold back to the global
+        // setting; undefined leaves it untouched
+        overtimeThresholdMin: b.overtimeThresholdMin === null ? null : b.overtimeThresholdMin,
       },
       b.segments,
     )

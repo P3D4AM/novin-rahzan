@@ -32,7 +32,10 @@ export async function GET(req: NextRequest) {
       where,
       include: {
         person: { select: { id: true, firstName: true, lastName: true, personnelCode: true } },
-        leaveType: { select: { id: true, name: true, color: true, paid: true } },
+        leaveType: { select: { id: true, name: true, color: true, paid: true, isSick: true, isMission: true } },
+        // v1.9.3 (10): certificate presence (the FILE itself is served by the
+        // access-controlled /api/leave/certificate endpoint, never embedded).
+        certificates: { select: { id: true, fileName: true, sizeBytes: true, createdAt: true } },
       },
       orderBy: { createdAt: 'desc' },
       take: 500,
@@ -76,6 +79,18 @@ export async function POST(req: NextRequest) {
         reason: b.reason || null,
         status: type.requiresApproval && !hasRole(user, 'ADMIN') ? 'PENDING' : hasRole(user, 'ADMIN') ? 'APPROVED' : 'PENDING',
         ...(hasRole(user, 'ADMIN') ? { approverId: user.id, decidedAt: new Date() } : {}),
+        // v1.9.3 (10): sick-leave certificate metadata. The certificate STATUS
+        // starts SUBMITTED when a number/file is provided (the manager verifies
+        // separately); compensation status is deliberately UNKNOWN — the
+        // software never assumes the Social-Security outcome.
+        ...(type.isSick
+          ? {
+              certificateNumber: b.certificateNumber ? String(b.certificateNumber).trim() : null,
+              certificateIssuedAt: parseInstantParam(String(b.certificateIssuedAt ?? '')) ?? null,
+              certificateStatus: b.certificateNumber || b.certificateIssuedAt ? 'SUBMITTED' : 'NONE',
+              sickCompensationStatus: 'UNKNOWN',
+            }
+          : {}),
       },
     })
     await onLeaveRequest(item.id)
@@ -93,6 +108,32 @@ export async function PUT(req: NextRequest) {
   try {
     const user = await requireRole('APPROVER')
     const b = await req.json()
+
+    // v1.9.3 (10): certificate verification / compensation bookkeeping —
+    // INDEPENDENT of the request's APPROVED/REJECTED decision.
+    if (b.action === 'certificate') {
+      if (!b.id) throw new ApiError(400, 'شناسه الزامی است')
+      const row = await db.leaveRequest.findUnique({ where: { id: b.id }, include: { leaveType: true } })
+      if (!row) throw new ApiError(404, 'درخواست یافت نشد')
+      if (!row.leaveType.isSick) throw new ApiError(400, 'این درخواست از نوع استعلاجی نیست')
+      const certStatus = ['NONE', 'SUBMITTED', 'VERIFIED', 'REJECTED'].includes(b.certificateStatus) ? b.certificateStatus : null
+      const compStatus = ['UNKNOWN', 'PENDING_SOCIAL_SECURITY', 'APPROVED_SOCIAL_SECURITY', 'REJECTED_SOCIAL_SECURITY', 'PAID_BY_EMPLOYER'].includes(b.sickCompensationStatus) ? b.sickCompensationStatus : null
+      if (!certStatus && !compStatus) throw new ApiError(400, 'مقدار وضعیت نامعتبر است')
+      const item = await db.leaveRequest.update({
+        where: { id: b.id },
+        data: {
+          ...(certStatus ? { certificateStatus: certStatus } : {}),
+          ...(compStatus ? { sickCompensationStatus: compStatus } : {}),
+          ...(b.certificateNumber !== undefined ? { certificateNumber: b.certificateNumber ? String(b.certificateNumber).trim() : null } : {}),
+          ...(b.certificateIssuedAt !== undefined ? { certificateIssuedAt: parseInstantParam(String(b.certificateIssuedAt ?? '')) ?? null } : {}),
+        },
+      })
+      await db.auditLog.create({
+        data: { userId: user.id, action: 'LEAVE_CERTIFICATE_UPDATE', entity: 'LeaveRequest', entityId: b.id, details: JSON.stringify({ certificateStatus: certStatus, sickCompensationStatus: compStatus }) },
+      })
+      return NextResponse.json({ item })
+    }
+
     if (!b.id || !b.status) throw new ApiError(400, 'شناسه و وضعیت الزامی است')
     const req0 = await db.leaveRequest.findUnique({ where: { id: b.id } })
     if (!req0) throw new ApiError(404, 'درخواست یافت نشد')

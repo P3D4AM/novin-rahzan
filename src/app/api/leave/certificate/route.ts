@@ -1,0 +1,107 @@
+import { NextRequest, NextResponse } from 'next/server'
+import { db } from '@/lib/db'
+import { requireRole, ApiError, hasRole } from '@/lib/auth'
+import { fail } from '@/lib/api'
+
+/**
+ * v1.9.3 (§10) — sick-leave medical certificate files.
+ * =====================================================================
+ * ACCESS CONTROL (medical data — the task's privacy rule): a certificate is
+ * downloadable ONLY by
+ *   * ADMIN / SUPER_ADMIN / APPROVER, or
+ *   * the employee's OWN linked user account (their own certificate).
+ * Certificates never appear in reports, exports or SMS texts.
+ *
+ * POST   multipart/form-data { leaveRequestId, file }  → upload (EMPLOYEE+)
+ * GET    ?id=<certificateId>                            → download (gated)
+ * DELETE ?id=<certificateId>                            → remove (ADMIN)
+ */
+
+const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024 // 5 MB
+
+export async function POST(req: NextRequest) {
+  try {
+    const user = await requireRole('EMPLOYEE')
+    const form = await req.formData()
+    const leaveRequestId = String(form.get('leaveRequestId') || '')
+    const file = form.get('file')
+    if (!leaveRequestId || !(file instanceof File)) throw new ApiError(400, 'شناسه درخواست و فایل الزامی است')
+    if (file.size <= 0) throw new ApiError(400, 'فایل خالی است')
+    if (file.size > MAX_CERTIFICATE_BYTES) throw new ApiError(400, 'حجم فایل گواهی بیش از حد مجاز است (حداکثر ۵ مگابایت)')
+
+    const row = await db.leaveRequest.findUnique({ where: { id: leaveRequestId }, include: { leaveType: true } })
+    if (!row) throw new ApiError(404, 'درخواست مرخصی یافت نشد')
+    if (!row.leaveType.isSick) throw new ApiError(400, 'بارگذاری گواهی فقط برای مرخصی استعلاجی مجاز است')
+    const own = user.personId === row.personId
+    if (!own && !hasRole(user, 'APPROVER')) throw new ApiError(403, 'اجازه بارگذاری گواهی برای این درخواست را ندارید')
+
+    const buf = Buffer.from(await file.arrayBuffer())
+    const cert = await db.leaveCertificateFile.create({
+      data: {
+        leaveRequestId,
+        fileName: file.name || 'certificate',
+        mimeType: file.type || 'application/octet-stream',
+        sizeBytes: buf.byteLength,
+        dataBase64: buf.toString('base64'),
+        uploadedBy: user.username,
+      },
+    })
+    // a certificate file marks the request's certificate as SUBMITTED
+    if (row.certificateStatus === 'NONE') {
+      await db.leaveRequest.update({ where: { id: leaveRequestId }, data: { certificateStatus: 'SUBMITTED' } })
+    }
+    await db.auditLog.create({
+      data: {
+        userId: user.id,
+        action: 'LEAVE_CERTIFICATE_UPLOAD',
+        entity: 'LeaveCertificateFile',
+        entityId: cert.id,
+        details: JSON.stringify({ leaveRequestId, fileName: cert.fileName, sizeBytes: cert.sizeBytes }),
+      },
+    })
+    return NextResponse.json({ certificate: { id: cert.id, fileName: cert.fileName, sizeBytes: cert.sizeBytes, createdAt: cert.createdAt } })
+  } catch (err) {
+    return fail(err)
+  }
+}
+
+export async function GET(req: NextRequest) {
+  try {
+    const user = await requireRole('EMPLOYEE')
+    const id = req.nextUrl.searchParams.get('id') || ''
+    const cert = await db.leaveCertificateFile.findUnique({
+      where: { id },
+      include: { leaveRequest: { select: { personId: true } } },
+    })
+    if (!cert) throw new ApiError(404, 'گواهی یافت نشد')
+    const own = user.personId === cert.leaveRequest.personId
+    if (!own && !hasRole(user, 'APPROVER')) throw new ApiError(403, 'دسترسی به این گواهی ندارید')
+
+    const buf = Buffer.from(cert.dataBase64, 'base64')
+    return new NextResponse(new Uint8Array(buf), {
+      headers: {
+        'Content-Type': cert.mimeType,
+        'Content-Disposition': `attachment; filename="${encodeURIComponent(cert.fileName)}"`,
+        'Cache-Control': 'private, no-store',
+      },
+    })
+  } catch (err) {
+    return fail(err)
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const user = await requireRole('ADMIN')
+    const id = req.nextUrl.searchParams.get('id') || ''
+    const cert = await db.leaveCertificateFile.findUnique({ where: { id } })
+    if (!cert) throw new ApiError(404, 'گواهی یافت نشد')
+    await db.leaveCertificateFile.delete({ where: { id } })
+    await db.auditLog.create({
+      data: { userId: user.id, action: 'LEAVE_CERTIFICATE_DELETE', entity: 'LeaveCertificateFile', entityId: id },
+    })
+    return NextResponse.json({ ok: true })
+  } catch (err) {
+    return fail(err)
+  }
+}

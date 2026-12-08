@@ -5,14 +5,32 @@
  *   1. the realtime service  (socket.io on :3003, internal emit endpoint on 127.0.0.1:3004)
  *   2. the Next.js production web server (standalone build, :3000)
  * then opens the default browser. Closing this window (or Ctrl+C) stops both.
+ *
+ * v1.9.3 (§1.1): the DATABASE_URL is built by the SHARED module
+ * scripts/lib/dburl.cjs — the exact same code the INSTALLER uses
+ * (scripts/dburl-from-path.mjs). The old local builder percent-encoded
+ * spaces (`%20`) while the installer wrote a RAW URL into .env, so an
+ * install under e.g. C:\Ho!zor Plus\Installer (E2e) succeeded but the
+ * LAUNCHER opened/created a DIFFERENT database (Prisma does not decode
+ * file: URLs — proven in the v1.9.2 hotfix). Installer and launcher can
+ * no longer diverge: one module, one rule (raw path, no encoding).
  */
 const { spawn } = require('child_process')
 const path = require('path')
+const { dbUrlFromPath, nonAsciiPathError } = require('./lib/dburl.cjs')
 
 const root = path.resolve(__dirname, '..')
 const port = process.env.PORT || '3000'
-const dbUrl =
-  'file:' + path.join(root, 'db', 'custom.db').replace(/\\/g, '/').replace(/ /g, '%20')
+const dbPath = path.join(root, 'db', 'custom.db')
+const asciiErr = nonAsciiPathError(root)
+if (asciiErr) {
+  // refuse loudly BEFORE spawning anything — a non-ASCII root would corrupt
+  // somewhere mid-boot (same rule the installer enforces at stage 1b).
+  console.error(`[hozor] ${asciiErr}`)
+  console.error(`[hozor] current folder: ${root}`)
+  process.exit(1)
+}
+const dbUrl = dbUrlFromPath(dbPath)
 
 const env = Object.assign({}, process.env, {
   NODE_ENV: 'production',

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * v1.9.2 (hotfix 2) — build the Prisma SQLite `file:` URL from a raw path.
+ * v1.9.2 (hotfix 2) / v1.9.3 — build the Prisma SQLite `file:` URL from a raw path.
  * =====================================================================
  * Called by INSTALL.bat (stage 1c). The output is the RAW path with
  * backslashes converted to forward slashes — NO percent-encoding.
@@ -28,6 +28,10 @@
  *     expansion inside a parenthesized block.
  *   * Raw is .env-safe: dotenv takes everything after `=` to end of line.
  *
+ * v1.9.3: the URL-building logic lives in scripts/lib/dburl.cjs (shared with
+ * the LAUNCHER scripts/start-windows.js) so the installer and the launcher
+ * can never build different URLs for the same install folder (task §1.1).
+ *
  * The output stays PURE ASCII (the installer refuses non-ASCII paths earlier;
  * this helper double-guards because cmd cannot carry them anyway).
  *
@@ -37,17 +41,20 @@
  */
 'use strict'
 
+import { dbUrlFromPath, nonAsciiPathError } from './lib/dburl.cjs'
+
 const raw = process.argv[2]
 if (!raw) {
   console.error('usage: node scripts/dburl-from-path.mjs "<absolute database path>"')
   process.exit(2)
 }
-if (/[^\x20-\x7E]/.test(raw)) {
-  console.error('non-ASCII path refused — run the installer from an English-only path (e.g. C:\\HozorPlus)')
+const asciiErr = nonAsciiPathError(raw)
+if (asciiErr) {
+  console.error(asciiErr)
   process.exit(1)
 }
 
 // RAW forward-slash path — Prisma takes the file: URL literally (proven), so
 // the URL must BE the path. A Windows path cannot contain `"` (illegal in
 // file names), so the batch `set "DBURL=%%L"` capture can never break.
-console.log('file:' + raw.replace(/\\/g, '/'))
+console.log(dbUrlFromPath(raw))

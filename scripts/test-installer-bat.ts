@@ -440,4 +440,24 @@ if (failures.length) {
   for (const f of failures) console.log('  ✘ ' + f)
 }
 console.log('══════════════════════════════════════════')
+section('v1.9.3: backup before schema + data migrations after it + version stamp')
+{
+  // task 1.2/13/14: the upgrade order MUST be backup -> schema push ->
+  // data migrations -> build/start; the installed version is stamped into
+  // the database so the NEXT upgrade can report what it upgraded from.
+  const idxBackup = batRaw.indexOf('db-admin.ts backup')
+  const idxPush = batRaw.indexOf('prisma db push --skip-generate')
+  const idxMig192 = batRaw.indexOf('migrate-v1.9.2.mjs up')
+  const idxMig193 = batRaw.indexOf('migrate-v1.9.3.mjs up')
+  const idxBuild = batRaw.indexOf('build-with-lock.js')
+  check('stage 4b: a backup step exists BEFORE the schema push', idxBackup > 0 && idxBackup < idxPush)
+  check('upgrade order: backup -> db push -> migrate v1.9.2 -> migrate v1.9.3 -> build', idxBackup < idxPush && idxPush < idxMig192 && idxMig192 < idxMig193 && idxMig193 < idxBuild)
+  check('both migrations are errorlevel-checked (a failure stops the install)', /migrate-v1\.9\.2\.mjs up[\s\S]*?if errorlevel 1[\s\S]*?goto :fail/.test(batRaw) && /migrate-v1\.9\.3\.mjs up[\s\S]*?if errorlevel 1[\s\S]*?goto :fail/.test(batRaw))
+  check('the db-file existence check uses goto (never a parenthesized block)', batRaw.includes('if not exist "%ROOT%\\db\\custom.db" goto :skipbackup'))
+  check('the :skipbackup / :afterbackup labels are defined', batRaw.includes(':skipbackup') && batRaw.includes(':afterbackup'))
+  check('the installed version is stamped after the db is initialized', batRaw.includes('db-admin.ts stamp-version') && batRaw.indexOf('db-admin.ts stamp-version') > idxPush)
+  check('the PREVIOUS version is read before overwriting and shown to the user', batRaw.includes('PREV_VERSION=') && batRaw.includes('Upgraded from version:'))
+  check('backup failure message forbids continuing without a valid backup', /backup FAILED[\s\S]*?STOPS here/.test(batRaw))
+}
+
 process.exit(failed > 0 ? 1 : 0)

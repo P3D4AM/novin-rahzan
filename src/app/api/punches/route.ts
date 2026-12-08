@@ -44,13 +44,29 @@ export async function GET(req: NextRequest) {
     }
 
     const total = await db.punchRecord.count({ where })
-    const punches = await db.punchRecord.findMany({
+    // v1.9.3 (§2): server-side sorting — the FULL filtered set is ordered
+    // (never just the current page). Whitelisted columns; text uses Persian
+    // locale comparison; date sorts by the temporal value, not display text.
+    const SORTABLE = {
+      timestamp: (a: { timestamp: Date }, b: { timestamp: Date }) => a.timestamp.getTime() - b.timestamp.getTime(),
+      person: (a: { person: { lastName: string; firstName: string } }, b: { person: { lastName: string; firstName: string } }) =>
+        `${a.person.lastName} ${a.person.firstName}`.localeCompare(`${b.person.lastName} ${b.person.firstName}`, 'fa'),
+      direction: (a: { effectiveDirection: string | null; direction: string }, b: { effectiveDirection: string | null; direction: string }) =>
+        (a.effectiveDirection ?? a.direction ?? '').localeCompare(b.effectiveDirection ?? b.direction ?? '', 'fa'),
+      source: (a: { source: string }, b: { source: string }) => a.source.localeCompare(b.source, 'fa'),
+    } as const
+    const sortByParam = sp.get('sortBy') ?? ''
+    const sortBy = (sortByParam in SORTABLE ? sortByParam : 'timestamp') as keyof typeof SORTABLE
+    const sortDir = sp.get('sortDir') === 'asc' ? 'asc' : 'desc'
+    const all = await db.punchRecord.findMany({
       where,
       include: { person: { select: { id: true, firstName: true, lastName: true, personnelCode: true } } },
       orderBy: { timestamp: 'desc' },
-      skip: (page - 1) * pageSize,
-      take: pageSize,
+      take: 5000, // bounded like the attendance route
     })
+    const cmp = SORTABLE[sortBy]
+    all.sort((a, b) => (sortDir === 'asc' ? cmp(a, b) : -cmp(a, b)))
+    const punches = all.slice((page - 1) * pageSize, page * pageSize)
     return NextResponse.json({ punches, total })
   } catch (err) {
     return fail(err)

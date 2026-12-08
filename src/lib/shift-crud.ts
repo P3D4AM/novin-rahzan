@@ -41,6 +41,13 @@ export interface ShiftScalarInput {
   lateGraceMin?: number
   earlyGraceMin?: number
   overtimeEligible?: boolean
+  /** v1.9.3 (5): tolerance rule switches + coefficients (independent). */
+  lateRuleEnabled?: boolean
+  lateMultiplier?: number
+  earlyRuleEnabled?: boolean
+  earlyMultiplier?: number
+  /** v1.9.3 (6): per-shift OT activation threshold; null = global setting. */
+  overtimeThresholdMin?: number | null
 }
 
 export interface ShiftCreateInput extends ShiftScalarInput {
@@ -67,6 +74,12 @@ function scalarData(patch: ShiftScalarInput) {
     lateGraceMin: patch.lateGraceMin,
     earlyGraceMin: patch.earlyGraceMin,
     overtimeEligible: patch.overtimeEligible,
+    // v1.9.3 (5/6): tolerance rules + per-shift OT threshold
+    lateRuleEnabled: patch.lateRuleEnabled,
+    lateMultiplier: patch.lateMultiplier,
+    earlyRuleEnabled: patch.earlyRuleEnabled,
+    earlyMultiplier: patch.earlyMultiplier,
+    overtimeThresholdMin: patch.overtimeThresholdMin,
   }
 }
 

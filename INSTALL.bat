@@ -196,6 +196,30 @@ if errorlevel 1 (
     goto :fail
 )
 
+REM ================== 4b) backup the EXISTING database (upgrade safety) ==================
+REM v1.9.3 (task 1.2/13): an UPGRADE (db file already present) takes a valid
+REM backup BEFORE the schema is touched. GOTO-label flow on purpose - %ROOT%
+REM must never expand inside a parenthesized block (a ")" in the install path
+REM would close the block early - the v1.9.2 hotfix lesson).
+if not exist "%ROOT%\db\custom.db" goto :skipbackup
+echo.
+echo [4b/8] Backing up the existing database ^(upgrade safety^) ...
+call npx tsx scripts\db-admin.ts backup
+if errorlevel 1 (
+    echo.
+    echo   [ERROR] Database backup FAILED ^(stage 4b/8^).
+    echo           The upgrade STOPS here - never continue without a valid
+    echo           backup. Free disk space, close programs using db\custom.db
+    echo           and run INSTALL.bat again. Your data was NOT changed.
+    goto :fail
+)
+echo   [OK] Backup created inside db\backups
+goto :afterbackup
+:skipbackup
+echo.
+echo [4b/8] No existing database - fresh install, no backup needed.
+:afterbackup
+
 REM ================== 5) database schema ==================
 echo.
 echo [5/8] Creating SQLite database schema ...
@@ -206,6 +230,34 @@ if errorlevel 1 (
     echo   [ERROR] Database schema creation failed ^(stage 5/8^).
     echo           The prisma db push output above contains the exact cause
     echo           ^(schema engine missing, locked .db file, bad DATABASE_URL^).
+    goto :fail
+)
+
+REM ================== 5b) data migrations (idempotent) ==================
+REM v1.9.3 (task 1.2): the versioned data migrations run on EVERY install
+REM AFTER the schema push and BEFORE build/start. Both are idempotent and
+REM existence-guarded - on a fresh database they are clean no-ops; on an
+REM upgraded database they complete exactly what is missing and log
+REM examined/added/already-present counts (never a half-migrated state: a
+REM failure stops the installer with a clear stage message).
+echo.
+echo [5b/8] Running data migrations ^(idempotent^) ...
+node scripts\migrate-v1.9.2.mjs up
+if errorlevel 1 (
+    echo.
+    echo   [ERROR] Data migration v1.9.2 failed ^(stage 5b/8^).
+    echo           The migration output above names the exact cause. The
+    echo           database backup from stage 4b is untouched - fix the cause
+    echo           and run INSTALL.bat again.
+    goto :fail
+)
+node scripts\migrate-v1.9.3.mjs up
+if errorlevel 1 (
+    echo.
+    echo   [ERROR] Data migration v1.9.3 failed ^(stage 5b/8^).
+    echo           The migration output above names the exact cause. The
+    echo           database backup from stage 4b is untouched - fix the cause
+    echo           and run INSTALL.bat again.
     goto :fail
 )
 
@@ -340,6 +392,17 @@ set "DBMODE=DEMO"
 goto :afterdb
 
 :afterdb
+
+REM ================== 7b) version stamp (upgrade awareness) ==================
+REM v1.9.3 (task 13/14): record the installed version IN the database so the
+REM NEXT upgrade can report what it is upgrading from. The PREV_VERSION line
+REM printed by the CLI is captured and shown (top-level for /f capture -
+REM batch-safe for every install path).
+set "PREV_VERSION="
+for /f "usebackq delims=" %%L in (`call npx tsx scripts\db-admin.ts stamp-version 2^>^&1 ^| findstr /B "PREV_VERSION="`) do set "%%L"
+echo.
+if not "%PREV_VERSION%"=="" echo   Upgraded from version: %PREV_VERSION%
+echo   Installed version recorded: v%APPVER%
 
 REM ================== 8) build (serialized, lock-guarded) ==================
 echo.

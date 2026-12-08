@@ -95,6 +95,7 @@ model Personnel {
   salaryProfiles   SalaryProfile[]
   payrollLines     PayrollLine[]
   smsSubscriptions SmsSubscription[]
+  smsOutbox        SmsOutbox[]
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
 }
@@ -930,6 +931,7 @@ model SmsOutbox {
   id                String    @id @default(cuid())
   punchId           String? // PunchRecord.id (null for non-punch messages)
   personId          String?
+  person            Personnel? @relation(fields: [personId], references: [id], onDelete: SetNull)
   direction          String // IN | OUT
   phone             String
   body              String
@@ -946,4 +948,5 @@ model SmsOutbox {
   @@unique([punchId, phone])
   @@index([status, nextAttemptAt])
   @@index([createdAt])
+  @@index([personId])
 }
