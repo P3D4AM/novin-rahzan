@@ -42,3 +42,11 @@
 ## گزارش مراحل (به‌روزرسانی شود)
 
 - M0 ✅ — toolchain تأیید شد.
+
+## وضعیت نهایی (تحویل v1.9.3)
+
+- همهٔ M ها کامل: M0..M13 ✅
+- کامیت نهایی: 936ff635 (develop) · تگ v1.9.3 · Pre-release + ZIP (4,105,599 bytes) + sha256 (14393f2e92f95fd5f1df106b88abf70d8704941b45d6fdf94db0880282f424a6)
+- CI سبز (هر ۴ گردش‌کار روی 936ff635): installer-matrix ✅ · installer-windows-e2e (S1..S12) ✅ · ui-browser-e2e ✅ · calendar-live-check ✅
+- تست‌های محلی: attendance 196/54 · attendance-db 117/18 · direction 55/7 · payroll 40/7 · sms 26/6 · calendar 132 · live-notif 28 · installer-bat 117 · dburl-e2e 19 · UI v193 45/45 · tsc/eslint پاک
+- main دست‌نخورده؛ Releaseهای قبلی دست‌نخورده
