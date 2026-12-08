@@ -19,6 +19,11 @@ const eslintConfig = [...nextCoreWebVitals, ...nextTypescript, {
     // React rules
     "react-hooks/exhaustive-deps": "off",
     "react-hooks/purity": "off",
+    // eslint-plugin-react-hooks v6 (a transitive dep of eslint-config-next,
+    // resolved fresh by npm on CI) ships this new rule; it fires on the
+    // established load-on-mount patterns across the whole codebase — same
+    // treatment as exhaustive-deps/purity above.
+    "react-hooks/set-state-in-effect": "off",
     "react/no-unescaped-entities": "off",
     "react/display-name": "off",
     "react/prop-types": "off",
