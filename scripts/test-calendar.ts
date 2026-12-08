@@ -57,6 +57,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { generateTestDatabasePath, sqliteUrl } from './test-db-guard'
 
+const ROOT = path.resolve(__dirname, '..')
 const TMP = path.resolve(__dirname, '.test-calendar-tmp')
 fs.mkdirSync(TMP, { recursive: true })
 
@@ -225,6 +226,17 @@ async function main() {
         if (fallback.status === 0 && fallback.stdout.includes('model Holiday') && !fallback.stdout.includes('jYear')) {
           old = fallback
           oldSrc = 'origin/develop (pre-v1.9.0 fallback)'
+        } else {
+          // FINAL fallback: the checked-in v1.6.0 fixture (works in shallow
+          // CI clones with no historical git objects)
+          const fixturePath = path.join(ROOT, 'scripts', 'test-fixtures', 'schema-v1.6.0.prisma')
+          if (fs.existsSync(fixturePath)) {
+            const content = fs.readFileSync(fixturePath, 'utf-8')
+            if (content.includes('model Holiday') && !content.includes('jYear')) {
+              old = { status: 0, stdout: content } as typeof old
+              oldSrc = 'checked-in v1.6.0 fixture'
+            }
+          }
         }
       }
     }

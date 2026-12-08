@@ -26,7 +26,7 @@
  *   DATABASE_URL=file:/tmp/nr-addendum4/addendum4.db npx tsx scripts/test-live-notif.ts
  */
 import { spawn, spawnSync } from 'child_process'
-import { rmSync, mkdirSync, writeFileSync } from 'fs'
+import { rmSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'fs'
 import http from 'http'
 import path from 'path'
 import { generateTestDatabasePath, assertTestOwnedDatabasePath, sqliteUrl } from './test-db-guard'
@@ -92,7 +92,7 @@ async function main() {
 
   /* ---- DB ---- */
   let phase1 = sh('git', ['show', '3c254597:prisma/schema.prisma'], {})
-  if (phase1.status !== 0 || phase1.stdout.length <= 1000) {
+  if ((phase1.status !== 0 || phase1.stdout.length <= 1000) && !process.env.HOZOR_SKIP_GIT_BASELINES) {
     // Sandbox fallback: pinned commit may be absent from a rewritten/truncated
     // git history. origin/develop (v1.6.0) is a NEWER baseline than v1.3.1, but
     // every migration in the chain below is existence-guarded/idempotent, so
@@ -100,6 +100,14 @@ async function main() {
     // matter (s3 → … → v1.9.2) and converges on the same final shape.
     const fb = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
     if (fb.status === 0 && fb.stdout.length > 1000) phase1 = fb
+    if (phase1.status !== 0 || phase1.stdout.length <= 1000) {
+      // shallow CI clone: no git objects at all — the checked-in v1.6.0 fixture
+      const fixturePath = path.join(ROOT, 'scripts', 'test-fixtures', 'schema-v1.6.0.prisma')
+      if (existsSync(fixturePath)) {
+        const content = readFileSync(fixturePath, 'utf-8')
+        if (content.length > 1000) phase1 = { ...phase1, status: 0, stdout: content }
+      }
+    }
   }
   writeFileSync(`${TMP}/phase1-schema.prisma`, phase1.stdout)
   sh('npx', ['prisma', 'db', 'push', '--schema', `${TMP}/phase1-schema.prisma`, '--skip-generate'], { DATABASE_URL: MAIN_DB })

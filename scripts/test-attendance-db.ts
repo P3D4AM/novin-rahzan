@@ -75,7 +75,7 @@
  * Run: npx tsx scripts/test-attendance-db.ts   (own temp DB; no external env)
  */
 import { spawnSync } from 'child_process'
-import { mkdirSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, rmSync, writeFileSync, existsSync, readFileSync } from 'fs'
 import path from 'path'
 import { PrismaClient } from '@prisma/client'
 
@@ -144,6 +144,15 @@ function showPinnedSchema(commit: string, expectMissing?: string): { stdout: str
   if (fb.status === 0 && fb.stdout.length > 1000 && fb.stdout.includes('model Personnel')
       && (!expectMissing || !fb.stdout.includes(expectMissing))) {
     return { stdout: fb.stdout, src: `${commit} unavailable → origin/develop fallback`, fallback: true }
+  }
+  // FINAL fallback: the CHECKED-IN v1.6.0 baseline schema — works even in a
+  // shallow CI clone where no historical git object exists at all.
+  const fixture = path.join(ROOT, 'scripts', 'test-fixtures', 'schema-v1.6.0.prisma')
+  if (existsSync(fixture)) {
+    const content = readFileSync(fixture, 'utf-8')
+    if (content.length > 1000 && (!expectMissing || !content.includes(expectMissing))) {
+      return { stdout: content, src: `${commit} unavailable → checked-in v1.6.0 fixture`, fallback: true }
+    }
   }
   return { stdout: pinned.stdout || '', src: commit, fallback: false }
 }
