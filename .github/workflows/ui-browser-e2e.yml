@@ -55,8 +55,26 @@ jobs:
       - name: Payroll suite (engine + rules/runs/sick-leave — §7/§10)
         run: npx tsx scripts/test-payroll.ts
 
-      - name: SMS suite (ParsGreen client per the official docs + outbox dedupe/backoff — §9)
+      - name: SMS suite (ParsGreen client + RECIPIENTS=user model + key encryption + templates — §6/§9)
         run: npx tsx scripts/test-sms.ts
+
+      - name: RBAC suite (permission registry + scope matrix + migration convergence + secret-box — v1.10.0 §2)
+        run: npx tsx scripts/test-rbac.ts
+
+      - name: Day-status + report-export CONTENT suite (12+ day scenarios + Excel standard — §5/§8)
+        run: npx tsx scripts/test-day-status.ts
+
+      - name: Notifications suite (per-user rows + structural idempotency + history — §7)
+        run: npx tsx scripts/test-notifications.ts
+
+      - name: Payroll AMENDMENT suite (FINALIZED lock + independent amendments — §3)
+        run: npx tsx scripts/test-payroll-amend.ts
+
+      - name: Ideal infrastructure suite (honest adapter + durable mapping + override audit — §9)
+        run: npx tsx scripts/test-ideal.ts
+
+      - name: migrate-v1.10.0 three-state suite (fresh / v1.9.3 upgrade / migrate-first — §10)
+        run: npx tsx scripts/test-migrate-v1100.ts
 
       - name: Attendance DB suite (upgrade chain incl. migrate-v1.9.3 — §1.2/§13)
         run: npx tsx scripts/test-attendance-db.ts
@@ -73,13 +91,13 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      - name: UI Browser E2E — 3 resolutions, all table views, sorting, colors, payroll/SMS (§1.4/§2/§3/§11)
-        run: node scripts/verify-ui-v193.mjs
+      - name: UI Browser E2E v1.10.0 — 3 resolutions + LIVE SECURITY scenarios (§1.4/§2/§3/§11 + v1.10.0 §2)
+        run: node scripts/verify-ui-v1100.mjs
 
       - name: Upload UI screenshots (evidence)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ui-evidence-v193
+          name: ui-evidence-v1100
           path: /tmp/v193-e2e/
           if-no-files-found: warn

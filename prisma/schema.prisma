@@ -781,8 +781,13 @@ model Notification {
 
   @@index([userId, read])
   // structural idempotency per user: one logical event (dedupeKey) → at most
-  // ONE row per user. NULL dedupeKey rows are exempt (SQLite allows many NULLs).
+  // ONE row per user (notifyUser ALSO treats the P2002 violation as the
+  // desired no-op). Migrated v1.9.3 databases get the same unique index from
+  // migrate-v1.10.0.mjs (CREATE UNIQUE INDEX — no table rebuild; pre-existing
+  // duplicates are reported honestly and left for the admin instead of a
+  // destructive cleanup).
   @@unique([userId, dedupeKey])
+  @@index([dedupeKey])
   @@index([createdAt])
 }
 

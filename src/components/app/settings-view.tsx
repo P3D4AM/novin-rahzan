@@ -18,7 +18,7 @@ import { SessionUser, Bootstrap, api, Person, ROLE_FA, full_name, Role, hasPerm 
 import { faDigits, jFormatFa, faTime } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
-import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks } from 'lucide-react'
+import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks, Plug, Link2, ArrowLeftRight } from 'lucide-react'
 import { JalaliDatePicker } from './jalali-ui'
 import { Textarea } from '@/components/ui/textarea'
 import { categoryFa } from './calendar-ui'
@@ -118,6 +118,58 @@ interface SmsRecipientRow {
   createdAt: string
 }
 
+/* v1.10.0 (§9) — Ideal integration rows (GET /api/ideal, /api/ideal/map). */
+interface IdealSettingsT {
+  enabled: boolean
+  baseUrl: string
+  hasKey: boolean
+  keyUnreadable: boolean
+  personnelSync: boolean
+  leaveSync: boolean
+  missionSync: boolean
+  conflictPolicy: string
+  pollMinutes: number
+  lastSyncAt: string | null
+  paths: { listEmployees: string; listLeaves: string; listMissions: string }
+}
+
+interface IdealRunRow {
+  id: string
+  mode: string
+  status: string
+  startedAt: string
+  finishedAt: string | null
+  personsSeen: number
+  personsApplied: number
+  leavesSeen: number
+  leavesApplied: number
+  missionsSeen: number
+  missionsApplied: number
+  conflicts: number
+  error: string | null
+}
+
+interface IdealStatusRes {
+  settings: IdealSettingsT
+  mapStats: Record<string, number>
+  runs: IdealRunRow[]
+  overrideCount: number
+}
+
+interface IdealMapRow {
+  id: string
+  personnelId: string
+  personCode: string
+  personName: string
+  idealGuid: string | null
+  idealCode: string | null
+  idealName: string | null
+  status: 'ACTIVE' | 'CONFLICT' | 'UNLINKED'
+  mappedBy: string
+  mappedAt: string
+  lastSeenAt: string | null
+}
+
 /** GET /api/notifications/history row. */
 interface HistoryRow {
   id: string
@@ -200,6 +252,7 @@ export function SettingsView({ boot, reloadBoot }: Props) {
   const canSettingsEdit = hasPerm(access, 'settings.edit')
   const canUsersView = hasPerm(access, 'users.view')
   const canSmsView = hasPerm(access, 'sms.view')
+  const canIdealView = hasPerm(access, 'ideal.view')
   const canNotifRules = hasPerm(access, 'notifications.manage_rules')
   const canCalendar = hasPerm(access, 'calendar.manage')
   const isSuperAdmin = access.roleSlug === 'SUPER_ADMIN' // db-admin stays SUPER_ADMIN-only (hard rule)
@@ -210,6 +263,7 @@ export function SettingsView({ boot, reloadBoot }: Props) {
     : canNotifRules ? 'notifications'
     : canUsersView ? 'users'
     : canSmsView ? 'sms'
+    : canIdealView ? 'ideal'
     : canAudit ? 'audit'
     : canCalendar ? 'calendar'
     : isSuperAdmin ? 'database'
@@ -231,6 +285,7 @@ export function SettingsView({ boot, reloadBoot }: Props) {
         {canSettingsEdit && <TabsTrigger value="general">عمومی</TabsTrigger>}
         {canNotifRules && <TabsTrigger value="notifications">اعلان‌های هوشمند</TabsTrigger>}
         {canSmsView && <TabsTrigger value="sms">تنظیمات پیامک</TabsTrigger>}
+        {canIdealView && <TabsTrigger value="ideal">یکپارچه‌سازی ایده‌آل</TabsTrigger>}
         {canUsersView && <TabsTrigger value="users">کاربران و نقش‌ها</TabsTrigger>}
         {canAudit && <TabsTrigger value="audit">گزارش فعالیت</TabsTrigger>}
         {canCalendar && <TabsTrigger value="calendar">تقویم و تعطیلات</TabsTrigger>}
@@ -239,6 +294,7 @@ export function SettingsView({ boot, reloadBoot }: Props) {
       {canSettingsEdit && <TabsContent value="general"><GeneralTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>}
       {canNotifRules && <TabsContent value="notifications"><NotificationsTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>}
       {canSmsView && <TabsContent value="sms"><SmsTab boot={boot} /></TabsContent>}
+      {canIdealView && <TabsContent value="ideal"><IdealTab boot={boot} /></TabsContent>}
       {canUsersView && <TabsContent value="users"><UsersTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>}
       {canAudit && <TabsContent value="audit"><AuditTab /></TabsContent>}
       {canCalendar && <TabsContent value="calendar"><CalendarTab /></TabsContent>}
@@ -2274,5 +2330,523 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
         </CardContent>
       </Card>
     </div>
+  )
+}
+
+/* -------- Ideal integration (v1.10.0 §9 — یکپارچه‌سازی ایده‌آل) -------- */
+
+/** Sync-run status → Persian label + color (sync history table). */
+const IDEAL_RUN_STATUS_FA: Record<string, string> = { SUCCESS: 'موفق', PARTIAL: 'ناقص', FAILED: 'ناموفق', RUNNING: 'در حال اجرا' }
+const IDEAL_RUN_STATUS_COLOR: Record<string, string> = {
+  SUCCESS: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200',
+  PARTIAL: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
+  FAILED: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
+  RUNNING: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+}
+
+/** Sync-run mode → Persian label. */
+const IDEAL_MODE_FA: Record<string, string> = { MANUAL: 'دستی', SCHEDULED: 'زمان‌بندی‌شده', WEBHOOK: 'وب‌هوک' }
+
+/** Mapping status → Persian label + color (mapping manager table). */
+const IDEAL_MAP_STATUS_FA: Record<string, string> = { ACTIVE: 'فعال', CONFLICT: 'مغایر', UNLINKED: 'لغوشده' }
+const IDEAL_MAP_STATUS_COLOR: Record<string, string> = {
+  ACTIVE: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200',
+  CONFLICT: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
+  UNLINKED: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300',
+}
+
+function IdealTab({ boot }: { boot: Bootstrap }) {
+  const access = boot.access
+  const canConfigure = hasPerm(access, 'ideal.configure')
+  const canSync = hasPerm(access, 'ideal.sync')
+  const canMap = hasPerm(access, 'ideal.map')
+  const { toast } = useToast()
+
+  const [st, setSt] = useState<IdealStatusRes | null>(null)
+  const [loadErr, setLoadErr] = useState('')
+  const [formInit, setFormInit] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [apiKey, setApiKey] = useState('')
+  const [form, setForm] = useState({
+    enabled: false, baseUrl: '',
+    personnelSync: false, leaveSync: false, missionSync: false,
+    pollMinutes: '0', listEmployees: '', listLeaves: '', listMissions: '',
+  })
+
+  // withForm=true seeds the connection form ONCE (later refreshes — e.g. after
+  // a manual sync — only update the status/runs so the admin's typed draft,
+  // including an unsaved API key, is never clobbered).
+  const load = async (withForm: boolean) => {
+    try {
+      setLoadErr('')
+      const r = await api<IdealStatusRes>('/api/ideal')
+      setSt(r)
+      if (withForm && !formInit) {
+        setForm({
+          enabled: r.settings.enabled,
+          baseUrl: r.settings.baseUrl,
+          personnelSync: r.settings.personnelSync,
+          leaveSync: r.settings.leaveSync,
+          missionSync: r.settings.missionSync,
+          pollMinutes: String(r.settings.pollMinutes ?? 0),
+          listEmployees: r.settings.paths.listEmployees ?? '',
+          listLeaves: r.settings.paths.listLeaves ?? '',
+          listMissions: r.settings.paths.listMissions ?? '',
+        })
+        setFormInit(true)
+      }
+    } catch (err) {
+      setLoadErr(err instanceof Error ? err.message : 'خطا')
+    }
+  }
+
+  useEffect(() => { load(true) }, [])
+
+  const save = async () => {
+    const raw = String(form.pollMinutes).trim()
+    const n = Number(raw)
+    if (!/^\d+$/.test(raw) || !Number.isInteger(n) || n < 0 || n > 1440) {
+      toast({ title: 'بازهٔ همگام‌سازی خودکار باید عدد صحیح بین ۰ تا ۱۴۴۰ دقیقه باشد', variant: 'destructive' })
+      return
+    }
+    setSaving(true)
+    try {
+      const body: Record<string, unknown> = {
+        enabled: form.enabled,
+        baseUrl: form.baseUrl,
+        personnelSync: form.personnelSync,
+        leaveSync: form.leaveSync,
+        missionSync: form.missionSync,
+        pollMinutes: n,
+        paths: { listEmployees: form.listEmployees, listLeaves: form.listLeaves, listMissions: form.listMissions },
+      }
+      // the stored key is NEVER overwritten with the mask — only a newly
+      // typed value is sent (same '•••' sentinel contract as the SMS key)
+      if (apiKey.trim() && apiKey !== '•••') body.apiKey = apiKey.trim()
+      await api('/api/ideal', { method: 'PUT', body: JSON.stringify(body) })
+      setApiKey('')
+      await load(false)
+      toast({ title: 'تنظیمات یکپارچه‌سازی ذخیره شد' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setSaving(false) }
+  }
+
+  // POST /api/ideal/sync — the run is recorded honestly; nothing is faked.
+  const syncNow = async () => {
+    setSyncing(true)
+    try {
+      const r = await api<{ runId: string; status: 'SUCCESS' | 'PARTIAL' | 'FAILED'; personsSeen: number; personsApplied: number; conflicts: number; error: string | null }>('/api/ideal/sync', { method: 'POST', body: JSON.stringify({}) })
+      if (r.status === 'SUCCESS') {
+        toast({ title: 'همگام‌سازی کامل شد', description: `${faDigits(r.personsSeen)} پرسنل دیده شد، ${faDigits(r.personsApplied)} اعمال شد` })
+      } else if (r.status === 'PARTIAL') {
+        toast({ title: 'همگام‌سازی ناقص انجام شد', description: r.error ?? '' })
+      } else {
+        toast({ title: 'همگام‌سازی ناموفق بود', description: r.error ?? '', variant: 'destructive' })
+      }
+      await load(false)
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setSyncing(false) }
+  }
+
+  const hasKey = st?.settings.hasKey ?? false
+  const keyUnreadable = st?.settings.keyUnreadable ?? false
+
+  return (
+    <div className="grid grid-cols-1 gap-4 max-w-4xl">
+      {loadErr && <Alert variant="destructive" dir="rtl"><AlertTriangle className="h-4 w-4" /><AlertTitle>خطا در خواندن وضعیت یکپارچه‌سازی</AlertTitle><AlertDescription>{loadErr}</AlertDescription></Alert>}
+
+      {/* ---- 1) connection ---- */}
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Plug className="h-4 w-4 text-primary" /> اتصال به سامانهٔ ایده‌آل</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          {!st && !loadErr && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> در حال خواندن…</div>}
+          {st && (
+            <>
+              {keyUnreadable && (
+                <Alert variant="destructive" dir="rtl">
+                  <AlertTriangle className="h-4 w-4" />
+                  <AlertTitle>کلید رمزنگاری</AlertTitle>
+                  <AlertDescription>فایل کلید رمزنگاری یافت نشد — کلید API را دوباره وارد و ذخیره کنید</AlertDescription>
+                </Alert>
+              )}
+              <label className="flex items-center justify-between text-sm cursor-pointer max-w-xs">
+                <span>فعال‌سازی یکپارچه‌سازی</span>
+                <Switch checked={form.enabled} disabled={!canConfigure} onCheckedChange={(v) => setForm({ ...form, enabled: v })} />
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label>آدرس پایهٔ سامانهٔ ایده‌آل</Label>
+                  <Input dir="ltr" value={form.baseUrl} disabled={!canConfigure} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="https://ideal.example.com" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>کلید API ایده‌آل</Label>
+                  <Input dir="ltr" type="password" value={apiKey} disabled={!canConfigure} onChange={(e) => setApiKey(e.target.value)} placeholder={hasKey && !keyUnreadable ? '•••' : 'کلید API ایده‌آل'} autoComplete="new-password" />
+                  {hasKey && !keyUnreadable && <p className="text-[10px] text-muted-foreground">کلید ذخیره شده است — فقط در صورت تغییر، مقدار جدید را وارد کنید.</p>}
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1.5">
+                  <Label className="text-xs">مسیر دریافت پرسنل</Label>
+                  <Input dir="ltr" value={form.listEmployees} disabled={!canConfigure} onChange={(e) => setForm({ ...form, listEmployees: e.target.value })} placeholder="/api/employees" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">مسیر دریافت مرخصی‌ها</Label>
+                  <Input dir="ltr" value={form.listLeaves} disabled={!canConfigure} onChange={(e) => setForm({ ...form, listLeaves: e.target.value })} placeholder="/api/leaves" />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">مسیر دریافت مأموریت‌ها</Label>
+                  <Input dir="ltr" value={form.listMissions} disabled={!canConfigure} onChange={(e) => setForm({ ...form, listMissions: e.target.value })} placeholder="/api/missions" />
+                </div>
+              </div>
+              <p className="text-[11px] text-muted-foreground">این مسیرها را عیناً از مستند سامانهٔ ایده‌آل خودتان وارد کنید — هیچ مسیری حدس زده نمی‌شود.</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start border-t pt-3">
+                <div className="space-y-1.5">
+                  <Label>بازهٔ همگام‌سازی خودکار (دقیقه؛ 0 = خاموش)</Label>
+                  <Input dir="ltr" type="number" min="0" max="1440" step="1" value={form.pollMinutes} disabled={!canConfigure} onChange={(e) => setForm({ ...form, pollMinutes: e.target.value })} />
+                </div>
+                <div className="space-y-2 sm:pt-7">
+                  <label className="flex items-center gap-2 text-sm cursor-pointer"><Checkbox checked={form.personnelSync} disabled={!canConfigure} onCheckedChange={(v) => setForm({ ...form, personnelSync: !!v })} /> همگام‌سازی پرسنل</label>
+                  <label className="flex items-center gap-2 text-sm cursor-pointer"><Checkbox checked={form.leaveSync} disabled={!canConfigure} onCheckedChange={(v) => setForm({ ...form, leaveSync: !!v })} /> همگام‌سازی مرخصی‌ها</label>
+                  <label className="flex items-center gap-2 text-sm cursor-pointer"><Checkbox checked={form.missionSync} disabled={!canConfigure} onCheckedChange={(v) => setForm({ ...form, missionSync: !!v })} /> همگام‌سازی مأموریت‌ها</label>
+                </div>
+              </div>
+              {canConfigure ? (
+                <Button onClick={save} disabled={saving} className="gap-1.5">{saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} ذخیره پیکربندی</Button>
+              ) : (
+                <p className="text-[11px] text-muted-foreground">برای پیکربندی اتصال مجوز ideal.configure لازم است.</p>
+              )}
+              <Alert dir="rtl">
+                <Info className="h-4 w-4" />
+                <AlertTitle>رفتار صادقانه</AlertTitle>
+                <AlertDescription>تا زمانی که مسیرهای واقعی از مستند سامانهٔ ایده‌آل شما ثبت نشود، عملیات همگام‌سازی به‌صورت صادقانه شکست را گزارش می‌کند و هیچ داده‌ای جعل یا حذف نمی‌شود.</AlertDescription>
+              </Alert>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* ---- 2) manual sync + history (ideal.sync) ---- */}
+      {canSync ? (
+        <Card>
+          <CardHeader className="pb-3 flex flex-row items-center justify-between flex-wrap gap-2">
+            <CardTitle className="text-base flex items-center gap-2"><ArrowLeftRight className="h-4 w-4 text-primary" /> همگام‌سازی</CardTitle>
+            <Button size="sm" onClick={syncNow} disabled={syncing} className="gap-1.5">
+              {syncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} همگام‌سازی دستی
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {st && (
+              <div className="text-xs text-muted-foreground flex flex-wrap gap-x-4 gap-y-1">
+                <span>آخرین همگام‌سازی: {st.settings.lastSyncAt ? faDateTime(st.settings.lastSyncAt) : '—'}</span>
+                <span>نگاشت‌ها: فعال {faDigits(st.mapStats.ACTIVE ?? 0)}، مغایر {faDigits(st.mapStats.CONFLICT ?? 0)}، لغوشده {faDigits(st.mapStats.UNLINKED ?? 0)}</span>
+                <span>تعداد رکوردهای override محلی: {faDigits(st.overrideCount)}</span>
+              </div>
+            )}
+            <div className="max-h-80 overflow-auto rounded-lg border">
+              <Table>
+                <TableHeader className="sticky top-0 bg-background z-10">
+                  <TableRow>
+                    <TableHead>وضعیت</TableHead>
+                    <TableHead>نوع</TableHead>
+                    <TableHead>شروع</TableHead>
+                    <TableHead>پایان</TableHead>
+                    <TableHead>پرسنل دیده‌شده/اعمال‌شده</TableHead>
+                    <TableHead>مغایرت</TableHead>
+                    <TableHead className="hidden md:table-cell">خطا</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(st?.runs ?? []).map((r) => (
+                    <TableRow key={r.id}>
+                      <TableCell><span className={`px-2 py-0.5 rounded-full text-[10px] ${IDEAL_RUN_STATUS_COLOR[r.status] ?? ''}`}>{IDEAL_RUN_STATUS_FA[r.status] ?? r.status}</span></TableCell>
+                      <TableCell className="text-xs">{IDEAL_MODE_FA[r.mode] ?? r.mode}</TableCell>
+                      <TableCell className="text-xs whitespace-nowrap">{faDateTime(r.startedAt)}</TableCell>
+                      <TableCell className="text-xs whitespace-nowrap">{r.finishedAt ? faDateTime(r.finishedAt) : '—'}</TableCell>
+                      <TableCell className="text-xs" dir="ltr">{faDigits(r.personsSeen)} / {faDigits(r.personsApplied)}</TableCell>
+                      <TableCell className="text-xs">{r.conflicts ? faDigits(r.conflicts) : '—'}</TableCell>
+                      <TableCell className="hidden md:table-cell text-xs text-muted-foreground max-w-52 break-words" dir="rtl">{r.error ?? '—'}</TableCell>
+                    </TableRow>
+                  ))}
+                  {(st?.runs ?? []).length === 0 && <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-6">هنوز همگام‌سازی‌ای اجرا نشده است</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+            </div>
+            {(st?.runs ?? []).some((r) => (r.leavesSeen || r.leavesApplied || r.missionsSeen || r.missionsApplied)) && (
+              <p className="text-[11px] text-muted-foreground">
+                رکوردهای مرخصی/مأموریت در جدول‌های پایین‌دستی ثبت می‌شوند؛ ستون «پرسنل» فقط شمارش همگام‌سازی پرسنل را نشان می‌دهد.
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      ) : (
+        <Alert dir="rtl">
+          <ArrowLeftRight className="h-4 w-4" />
+          <AlertTitle>همگام‌سازی</AlertTitle>
+          <AlertDescription>برای اجرای همگام‌سازی مجوز ideal.sync لازم است.</AlertDescription>
+        </Alert>
+      )}
+
+      {/* ---- 3) mapping manager (ideal.map) ---- */}
+      {canMap ? (
+        <IdealMapsSection onChanged={() => load(false)} />
+      ) : (
+        <Alert dir="rtl">
+          <Link2 className="h-4 w-4" />
+          <AlertTitle>نگاشت پرسنل</AlertTitle>
+          <AlertDescription>برای نگاشت پرسنل با ایده‌آل مجوز ideal.map لازم است.</AlertDescription>
+        </Alert>
+      )}
+    </div>
+  )
+}
+
+/** The durable person-ID mapping manager (ideal.map). */
+function IdealMapsSection({ onChanged }: { onChanged: () => void }) {
+  const { toast } = useToast()
+  const [maps, setMaps] = useState<IdealMapRow[]>([])
+  const [unmapped, setUnmapped] = useState<Array<{ id: string; personnelCode: string; firstName: string; lastName: string }>>([])
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  // new-mapping dialog
+  const [nOpen, setNOpen] = useState(false)
+  const [nBusy, setNBusy] = useState(false)
+  const [nForm, setNForm] = useState({ personnelId: '', idealGuid: '', idealCode: '', idealName: '' })
+  // edit dialog
+  const [eRow, setERow] = useState<IdealMapRow | null>(null)
+  const [eBusy, setEBusy] = useState(false)
+  const [eForm, setEForm] = useState({ idealGuid: '', idealCode: '', idealName: '', status: 'ACTIVE' as 'ACTIVE' | 'UNLINKED' })
+
+  const load = async () => {
+    setLoading(true)
+    setErr('')
+    try {
+      const r = await api<{ maps: IdealMapRow[]; unmapped: Array<{ id: string; personnelCode: string; firstName: string; lastName: string }> }>('/api/ideal/map')
+      setMaps(r.maps)
+      setUnmapped(r.unmapped)
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'خطا')
+    } finally { setLoading(false) }
+  }
+
+  useEffect(() => { load() }, [])
+
+  const openNew = () => {
+    setNForm({ personnelId: '', idealGuid: '', idealCode: '', idealName: '' })
+    setNOpen(true)
+  }
+
+  const openEdit = (m: IdealMapRow) => {
+    setERow(m)
+    // a CONFLICT row resolves by the admin's decision — the Select only offers
+    // the two stable outcomes (ACTIVE | UNLINKED)
+    setEForm({ idealGuid: m.idealGuid ?? '', idealCode: m.idealCode ?? '', idealName: m.idealName ?? '', status: m.status === 'UNLINKED' ? 'UNLINKED' : 'ACTIVE' })
+  }
+
+  const createMap = async () => {
+    if (!nForm.personnelId) { toast({ title: 'پرسنل الزامی است', variant: 'destructive' }); return }
+    if (!nForm.idealGuid.trim() && !nForm.idealCode.trim()) { toast({ title: 'حداقل یکی از شناسه‌های ایده‌آل (GUID یا کد) الزامی است', variant: 'destructive' }); return }
+    setNBusy(true)
+    try {
+      await api('/api/ideal/map', {
+        method: 'POST',
+        body: JSON.stringify({
+          personnelId: nForm.personnelId,
+          idealGuid: nForm.idealGuid.trim() || null,
+          idealCode: nForm.idealCode.trim() || null,
+          idealName: nForm.idealName.trim() || null,
+        }),
+      })
+      setNOpen(false)
+      await load()
+      onChanged()
+      toast({ title: 'نگاشت ایجاد شد' })
+    } catch (e) {
+      toast({ title: 'خطا', description: e instanceof Error ? e.message : '', variant: 'destructive' })
+    } finally { setNBusy(false) }
+  }
+
+  const saveMap = async () => {
+    if (!eRow) return
+    if (!eForm.idealGuid.trim() && !eForm.idealCode.trim()) { toast({ title: 'حداقل یکی از شناسه‌های ایده‌آل (GUID یا کد) الزامی است', variant: 'destructive' }); return }
+    setEBusy(true)
+    try {
+      await api('/api/ideal/map', {
+        method: 'PUT',
+        body: JSON.stringify({
+          id: eRow.id,
+          idealGuid: eForm.idealGuid.trim() || null,
+          idealCode: eForm.idealCode.trim() || null,
+          idealName: eForm.idealName.trim() || null,
+          status: eForm.status,
+        }),
+      })
+      setERow(null)
+      await load()
+      onChanged()
+      toast({ title: 'نگاشت به‌روزرسانی شد' })
+    } catch (e) {
+      toast({ title: 'خطا', description: e instanceof Error ? e.message : '', variant: 'destructive' })
+    } finally { setEBusy(false) }
+  }
+
+  const removeMap = async (m: IdealMapRow) => {
+    if (!confirm(`حذف نگاشت «${m.personName}»؟ (پرسنل محلی حذف نمی‌شود)`)) return
+    try {
+      await api(`/api/ideal/map?id=${m.id}`, { method: 'DELETE' })
+      await load()
+      onChanged()
+      toast({ title: 'نگاشت حذف شد', description: 'پرسنل محلی دست‌نخورده باقی ماند.' })
+    } catch (e) {
+      toast({ title: 'خطا', description: e instanceof Error ? e.message : '', variant: 'destructive' })
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader className="pb-3 flex flex-row items-center justify-between flex-wrap gap-2">
+        <CardTitle className="text-base flex items-center gap-2"><Link2 className="h-4 w-4 text-primary" /> نگاشت پرسنل با ایده‌آل</CardTitle>
+        <div className="flex items-center gap-2">
+          <Button variant="ghost" size="sm" onClick={load} disabled={loading} title="به‌روزرسانی">
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+          </Button>
+          <Button size="sm" onClick={openNew} disabled={unmapped.length === 0} className="gap-1"><Plus className="h-4 w-4" /> نگاشت جدید</Button>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {err && <div className="text-sm text-destructive">{err}</div>}
+        {loading && maps.length === 0 && !err && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> در حال خواندن نگاشت‌ها…</div>}
+        {!loading && unmapped.length === 0 && maps.length > 0 && <p className="text-[11px] text-muted-foreground">همهٔ پرسنل فعال نگاشت شده‌اند.</p>}
+        <div className="max-h-96 overflow-auto rounded-lg border">
+          <Table>
+            <TableHeader className="sticky top-0 bg-background z-10">
+              <TableRow>
+                <TableHead>پرسنل</TableHead>
+                <TableHead>شناسهٔ ایده‌آل</TableHead>
+                <TableHead>وضعیت</TableHead>
+                <TableHead>نگاشت</TableHead>
+                <TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {maps.map((m) => (
+                <TableRow key={m.id}>
+                  <TableCell>
+                    <div className="text-sm">{m.personName}</div>
+                    <div dir="ltr" className="text-[10px] text-muted-foreground font-mono">{m.personCode}</div>
+                  </TableCell>
+                  <TableCell>
+                    <div dir="ltr" className="text-xs font-mono break-all">
+                      {m.idealGuid ?? '—'}{m.idealCode ? ` · ${m.idealCode}` : ''}
+                    </div>
+                    {m.idealName && <div className="text-[10px] text-muted-foreground mt-0.5 max-w-44 truncate" title={m.idealName}>{m.idealName}</div>}
+                  </TableCell>
+                  <TableCell>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] ${IDEAL_MAP_STATUS_COLOR[m.status] ?? ''}`}>{IDEAL_MAP_STATUS_FA[m.status] ?? m.status}</span>
+                    {m.status === 'CONFLICT' && <div className="text-[10px] text-destructive mt-0.5">نیازمند تصمیم مدیر</div>}
+                  </TableCell>
+                  <TableCell>
+                    <div dir="ltr" className="text-[10px] font-mono">{m.mappedBy}</div>
+                    <div className="text-[10px] text-muted-foreground">{faDateTime(m.mappedAt)}</div>
+                    {m.lastSeenAt && <div className="text-[10px] text-muted-foreground">آخرین مشاهده: {faDateTime(m.lastSeenAt)}</div>}
+                  </TableCell>
+                  <TableCell className="w-20">
+                    <Button variant="ghost" size="icon" className="h-7 w-7" title="ویرایش" onClick={() => openEdit(m)}><Pencil className="h-3.5 w-3.5" /></Button>
+                    <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" title="حذف" onClick={() => removeMap(m)}><Trash2 className="h-3.5 w-3.5" /></Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+              {maps.length === 0 && !loading && !err && <TableRow><TableCell colSpan={5} className="text-center text-muted-foreground py-6">نگاشتی ثبت نشده است</TableCell></TableRow>}
+            </TableBody>
+          </Table>
+        </div>
+        <p className="text-[11px] text-muted-foreground">نگاشت بر پایهٔ شناسهٔ پایدار است، نه تطبیق نامی — تغییر نام در هیچ‌کدام از دو سامانه نگاشت را نمی‌شکند.</p>
+      </CardContent>
+
+      {/* new-mapping dialog */}
+      <Dialog open={nOpen} onOpenChange={setNOpen}>
+        <DialogContent dir="rtl" className="max-w-sm">
+          <DialogHeader><DialogTitle>نگاشت جدید پرسنل با ایده‌آل</DialogTitle></DialogHeader>
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <Label>پرسنل *</Label>
+              <Select value={nForm.personnelId} onValueChange={(v) => setNForm({ ...nForm, personnelId: v })}>
+                <SelectTrigger><SelectValue placeholder="انتخاب پرسنل…" /></SelectTrigger>
+                <SelectContent>
+                  {unmapped.map((p) => <SelectItem key={p.id} value={p.id}>{`${p.firstName} ${p.lastName} (${p.personnelCode})`}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>شناسهٔ پایدار ایده‌آل (GUID)</Label>
+              <Input dir="ltr" value={nForm.idealGuid} onChange={(e) => setNForm({ ...nForm, idealGuid: e.target.value })} placeholder="مثلاً 3f2504e0-4f89-11d3-9a0c-0305e82c3301" />
+            </div>
+            <div className="space-y-1.5">
+              <Label>کد پرسنلی ایده‌آل</Label>
+              <Input dir="ltr" value={nForm.idealCode} onChange={(e) => setNForm({ ...nForm, idealCode: e.target.value })} placeholder="EmployeeCode" />
+            </div>
+            <div className="space-y-1.5">
+              <Label>نام در سامانهٔ ایده‌آل</Label>
+              <Input value={nForm.idealName} onChange={(e) => setNForm({ ...nForm, idealName: e.target.value })} placeholder="اختیاری" />
+            </div>
+            <p className="text-[11px] text-muted-foreground">حداقل یکی از شناسه‌های GUID یا کد الزامی است؛ هر شناسه فقط به یک پرسنل نگاشت می‌شود.</p>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setNOpen(false)}>انصراف</Button>
+            <Button onClick={createMap} disabled={nBusy}>{nBusy && <Loader2 className="h-4 w-4 animate-spin" />} ذخیره</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* edit dialog — status Select offers only ACTIVE | UNLINKED (the two
+          stable outcomes; a CONFLICT row resolves by the admin's save). */}
+      <Dialog open={!!eRow} onOpenChange={(o) => { if (!o) setERow(null) }}>
+        <DialogContent dir="rtl" className="max-w-sm">
+          {eRow && (
+            <>
+              <DialogHeader><DialogTitle>ویرایش نگاشت «{eRow.personName}»</DialogTitle></DialogHeader>
+              <div className="space-y-3">
+                {eRow.status === 'CONFLICT' && (
+                  <Alert dir="rtl">
+                    <AlertTriangle className="h-4 w-4" />
+                    <AlertTitle>نگاشت مغایر</AlertTitle>
+                    <AlertDescription>دادهٔ ایده‌آل با مقدار محلی هم‌خوانی ندارد — پس از بررسی شناسه‌ها، ذخیره با وضعیت «فعال» یعنی تصمیم مدیر برای حفظ مقدار محلی.</AlertDescription>
+                  </Alert>
+                )}
+                <div className="space-y-1.5">
+                  <Label>شناسهٔ پایدار ایده‌آل (GUID)</Label>
+                  <Input dir="ltr" value={eForm.idealGuid} onChange={(e) => setEForm({ ...eForm, idealGuid: e.target.value })} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>کد پرسنلی ایده‌آل</Label>
+                  <Input dir="ltr" value={eForm.idealCode} onChange={(e) => setEForm({ ...eForm, idealCode: e.target.value })} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>نام در سامانهٔ ایده‌آل</Label>
+                  <Input value={eForm.idealName} onChange={(e) => setEForm({ ...eForm, idealName: e.target.value })} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label>وضعیت</Label>
+                  <Select value={eForm.status} onValueChange={(v) => setEForm({ ...eForm, status: v as 'ACTIVE' | 'UNLINKED' })}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="ACTIVE">فعال</SelectItem>
+                      <SelectItem value="UNLINKED">لغوشده</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[10px] text-muted-foreground">لغوشده یعنی نگاشت حفظ می‌شود ولی در همگام‌سازی استفاده نمی‌شود.</p>
+                </div>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setERow(null)}>انصراف</Button>
+                <Button onClick={saveMap} disabled={eBusy}>{eBusy && <Loader2 className="h-4 w-4 animate-spin" />} ذخیره</Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+    </Card>
   )
 }

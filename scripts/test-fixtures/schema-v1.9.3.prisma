@@ -1,0 +1,952 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ===================== Users & Sessions =====================
+model User {
+  id           String    @id @default(cuid())
+  username     String    @unique
+  passwordHash String
+  role         String    @default("EMPLOYEE") // SUPER_ADMIN | ADMIN | APPROVER | EMPLOYEE
+  fullName     String
+  phone        String?
+  email        String?
+  active       Boolean   @default(true)
+  personnelId  String?   @unique
+  personnel    Personnel? @relation(fields: [personnelId], references: [id], onDelete: SetNull)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  sessions     Session[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ===================== Organization =====================
+model Department {
+  id          String       @id @default(cuid())
+  name        String       @unique
+  description String?
+  createdAt   DateTime     @default(now())
+  personnel   Personnel[]
+}
+
+model JobTitle {
+  id        String     @id @default(cuid())
+  name      String     @unique
+  personnel Personnel[]
+}
+
+model EmploymentType {
+  id        String     @id @default(cuid())
+  name      String     @unique
+  personnel Personnel[]
+}
+
+model Personnel {
+  id               String         @id @default(cuid())
+  personnelCode    String         @unique
+  firstName        String
+  lastName         String
+  nationalId       String?
+  fatherName       String?
+  gender           String? // MALE | FEMALE
+  birthDate        String? // Jalali string "1370/05/12"
+  phone            String?
+  email            String?
+  address          String?
+  photoUrl         String?
+  departmentId     String?
+  jobTitleId       String?
+  employmentTypeId String?
+  hireDate         String? // Jalali string
+  endDate          String? // Jalali string
+  status           String         @default("ACTIVE") // ACTIVE | INACTIVE | TERMINATED
+  pin              String         @unique // 4-digit kiosk PIN
+  qrToken          String         @unique @default(uuid())
+  deviceUserId     Int? // user id on ZK device
+  annualLeaveDays  Float          @default(26)
+  defaultShiftId   String?
+  notes            String?
+  department       Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  jobTitle         JobTitle?      @relation(fields: [jobTitleId], references: [id], onDelete: SetNull)
+  employmentType   EmploymentType? @relation(fields: [employmentTypeId], references: [id], onDelete: SetNull)
+  defaultShift     Shift?         @relation("defaultShift", fields: [defaultShiftId], references: [id], onDelete: SetNull)
+  user             User?
+  punches          PunchRecord[]
+  rawPunches       RawPunch[]
+  dailyRecords     DailyAttendance[]
+  leaveRequests    LeaveRequest[]
+  overtimeRequests OvertimeRequest[]
+  assignments      ShiftAssignment[]
+  shiftHistory     DefaultShiftHistory[]
+  // v1.9.3 (§7/§9)
+  salaryProfiles   SalaryProfile[]
+  payrollLines     PayrollLine[]
+  smsSubscriptions SmsSubscription[]
+  smsOutbox        SmsOutbox[]
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+}
+
+// ===================== Shifts =====================
+model Shift {
+  id           String          @id @default(cuid())
+  name         String          @unique
+  color        String          @default("#10b981")
+  type         String          @default("FIXED") // FIXED | SPLIT
+  lateGraceMin Int             @default(10)
+  earlyGraceMin Int            @default(10)
+  // ---- v1.9.3 (§5): tolerance RULES — threshold + coefficient + on/off ----
+  // Employer's explicit formula: the tolerance ONLY gates activation; the
+  // FULL real delay is multiplied by the coefficient (never the excess over
+  // the tolerance). Disabled rule => raw minutes (no threshold, no factor).
+  lateRuleEnabled  Boolean     @default(true)
+  lateMultiplier   Float       @default(1)
+  earlyRuleEnabled Boolean     @default(true)
+  earlyMultiplier  Float       @default(1)
+  // ---- v1.9.3 (§6): per-shift overtime activation threshold (minutes).
+  // null => fall back to the global Setting ot_threshold_minutes (default 30).
+  // Like the global one this GATES activation only — it is never subtracted
+  // from the overtime minutes (min_excess policy unchanged).
+  overtimeThresholdMin Int?
+  overtimeEligible Boolean     @default(true)
+  isActive     Boolean         @default(true)
+  segments     ShiftSegment[]
+  personnel    Personnel[]     @relation("defaultShift")
+  assignments  ShiftAssignment[]
+  dailyRecords DailyAttendance[]
+}
+
+model ShiftSegment {
+  id       String @id @default(cuid())
+  shiftId  String
+  order    Int    @default(1)
+  startMin Int // minutes from 00:00
+  endMin   Int // minutes from 00:00; if endMin <= startMin -> crosses midnight
+  breakMin Int    @default(0)
+  shift    Shift  @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+}
+
+model ShiftRotation {
+  id       String  @id @default(cuid())
+  name     String  @unique
+  pattern  String // JSON: [{ "shiftId": "...", "days": 2 }, { "off": true, "days": 1 }]
+  isActive Boolean @default(true)
+}
+
+model ShiftAssignment {
+  id       String   @id @default(cuid())
+  personId String
+  date     DateTime // day (UTC midnight)
+  shiftId  String? // null => off day (تعطیلی شخصی)
+  note     String?
+  person   Personnel @relation(fields: [personId], references: [id], onDelete: Cascade)
+  shift    Shift?    @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+
+  @@unique([personId, date])
+}
+
+// Phase 2 S3 review fix 1: dated history of the personnel DEFAULT shift.
+// `Personnel.defaultShiftId` stays the CURRENT value (new assignments / UI);
+// the calculation engine resolves the default AS OF each day from these rows.
+// Additive table — ShiftAssignment (per-day EXPLICIT assignments) is untouched:
+// encoding default-change history into it would need a fabricated explicit
+// row per day (destroying the explicit-vs-default distinction and clashing
+// with real explicit rows via @@unique(personId,date)), so a dedicated
+// history table is the only non-destructive structure. Rows are written ONLY
+// for dates when a change was actually observed (personnel creation, an API
+// change, or the v1.7.0-s3r2 migration snapshot) — no back-dated rows are
+// ever invented; the pre-history era is covered by the documented
+// backward-extension rule (see src/lib/default-shift.ts + docs/TIME-POLICIES.md).
+model DefaultShiftHistory {
+  id            String    @id @default(cuid())
+  personId      String
+  effectiveFrom DateTime  // Tehran-day marker (UTC midnight) the default becomes effective
+  shiftId       String? // null => no default shift from this date on
+  note          String?
+  createdAt     DateTime  @default(now())
+  person        Personnel @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([personId, effectiveFrom])
+}
+
+// ===================== Calendar (v1.9.0 — Persian calendar phase) =====================
+// HOLIDAYS (official + company) — the ONLY calendar table the attendance
+// engine reads (isHoliday per day). One row per date (legacy constraint kept:
+// a date that is both an official holiday and a company closure needs no two
+// rows — both mean "off" for the engine; display detail lives in the title).
+//
+// v1.9.0 additive columns (origin/source/sourceKey/fetchedAt/…) turn this
+// into a provider-syncable table WITHOUT changing engine semantics:
+//   * origin=PROVIDER rows belong to the calendar provider and are refreshed
+//     in place by syncs (idempotent upsert by the existing @@unique([date]));
+//   * origin=MANUAL rows (admin-entered, or provider rows the admin EDITED)
+//     are NEVER touched by a sync — "به‌روزرسانی اطلاعات دستی را بازنویسی
+//     نکند" (the refresh reports them as skipped instead);
+//   * existing v1.8.x rows migrate to origin=MANUAL (the safe default: data we
+//     cannot prove is provider-owned is treated as the admin's).
+//
+// ENGINE INDEPENDENCE (task rule): an official holiday does NOT mean "nobody
+// works" — recalcRange keeps EXPLICIT ShiftAssignment shifts fully in effect
+// on holidays (only dated-DEFAULT shifts are suppressed on holiday/Friday).
+// Calendar data never feeds shift/contract logic; it only answers "is this
+// day a holiday?".
+model Holiday {
+  id        String   @id @default(cuid())
+  date      DateTime // day (UTC midnight)
+  title     String
+  type      String   @default("OFFICIAL") // OFFICIAL | COMPANY
+  // ---- v1.9.0 provider metadata (additive; all optional or defaulted) ----
+  // NATIONAL | RELIGIOUS for OFFICIAL rows; COMPANY events use type=COMPANY.
+  category  String?
+  // PROVIDER | MANUAL — the protection switch described above.
+  origin    String   @default("MANUAL")
+  // provider id (e.g. "persian-calendar-com"); null for manual rows.
+  source    String?
+  // provider's stable event key (slug) for change detection; null for manual.
+  sourceKey String?
+  // provider flagged the underlying lunar date as an astronomical estimate.
+  estimate  Boolean  @default(false)
+  // when the provider delivered this row (null for manual rows).
+  fetchedAt DateTime?
+  // Jalali year of `date` (denormalized for the settings "available years"
+  // view; always written by app code, backfilled by the migration).
+  jYear     Int?
+  // acting admin username for manual rows / manual edits (audit).
+  createdBy String?
+  // last manual edit time — set when an admin edits a provider row (flips
+  // protection on) or edits a manual row.
+  editedAt  DateTime?
+  createdAt DateTime @default(now())
+
+  @@unique([date])
+}
+
+// OCCASIONS (مناسبت‌ها) — national / religious / cultural / international
+// events that are NOT holidays. Completely separated from Holiday so that
+// adding occasions can never change attendance math (regression-tested):
+// the engine never reads this table. Multiple occasions per date are normal
+// (natural key = date + provider + provider event key; manual rows are plain
+// creates).
+model CalendarOccasion {
+  id        String   @id @default(cuid())
+  date      DateTime // day (UTC midnight)
+  jYear     Int
+  title     String
+  // NATIONAL | RELIGIOUS | CULTURAL | INTERNATIONAL (provider categories;
+  // provider-specific values are kept verbatim for fidelity).
+  category  String   @default("NATIONAL")
+  origin    String   @default("PROVIDER") // PROVIDER | MANUAL
+  source    String?
+  sourceKey String?
+  estimate  Boolean  @default(false)
+  fetchedAt DateTime?
+  createdBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([date, source, sourceKey])
+  @@index([date])
+  @@index([jYear])
+}
+
+// CALENDAR SYNC LOG — one row per (provider, kind, year) fetch: the settings
+// view shows the last result per year, fetch failures are recorded here and
+// the previous successful data simply stays in place (offline resilience),
+// and contentHash comparison makes SOURCE CHANGES detectable between syncs.
+model CalendarSyncLog {
+  id            String   @id @default(cuid())
+  source        String // provider id
+  kind          String   @default("HOLIDAYS") // HOLIDAYS | OCCASIONS
+  jYear         Int
+  startedAt     DateTime @default(now())
+  finishedAt    DateTime?
+  status        String   @default("RUNNING") // RUNNING | SUCCESS | PARTIAL | FAILED
+  // sha-256 of the normalized provider payload for this year — change detection.
+  contentHash   String?
+  changed       Boolean? // true when contentHash differs from the previous SUCCESS row
+  added         Int      @default(0)
+  updated       Int      @default(0)
+  removed       Int      @default(0)
+  // provider rows skipped because a MANUAL row owns the date (protected).
+  skippedManual Int      @default(0)
+  errorCount    Int      @default(0)
+  error         String? // sanitized error — never contains secrets
+  trigger       String   @default("MANUAL") // MANUAL | SCHEDULED | BOOTSTRAP
+  triggeredBy   String?
+
+  @@index([source, kind, jYear, startedAt])
+}
+
+// ===================== Attendance =====================
+model PunchRecord {
+  id            String   @id @default(cuid())
+  personId      String
+  timestamp     DateTime
+  // ENGINE direction — what the pairing/attribution layers consume.
+  // IN | OUT | AUTO (AUTO = direction-unknown → positional pairing).
+  direction     String   @default("AUTO") // IN | OUT | AUTO
+  // v1.9.2 — DEVICE-REPORTED direction (display layer only; nullable).
+  // What the device protocol itself said, mapped with the evidence-based
+  // semantics in src/lib/direction.ts (FKATTEND enumGLogIOMode, EBIO
+  // GetIdTerafic texts). Kept SEPARATE from `direction` because a
+  // single-reader clock (the NP756+ reports IN for every punch — 918/918
+  // in the vendor's own runtime log) would otherwise poison the
+  // direction-aware pairing state machine. null = the protocol reported
+  // no direction (SBXPC classic frames, unrecognized values).
+  deviceDirection String?
+  // ---- v1.9.3 (§1.3): EFFECTIVE direction — the software-computed in/out
+  // derived from the REAL pairing algorithm output (a pair's opening punch
+  // = IN, its closing punch = OUT, the still-open session = IN; every
+  // unpaired/anomalous punch = null/UNKNOWN — never a confident guess).
+  // Written by recalcRange; null = not computed yet or genuinely unknown.
+  effectiveDirection String? // IN | OUT | null
+  // How the effective direction was determined:
+  //   DEVICE   — the device itself reported this exact direction (agrees)
+  //   SEQUENCE — inferred by the software's pairing/order algorithm
+  //   UNKNOWN  — unpaired/ambiguous punch (no confident direction)
+  // The raw device value stays available in deviceDirection (never replaced).
+  directionSource   String? // DEVICE | SEQUENCE | UNKNOWN
+  source        String   @default("WEB") // WEB | KIOSK | QR | DEVICE | MANUAL | IMPORT
+  deviceId      String?
+  deviceUserId  Int?
+  rawPayload    String?
+  edited        Boolean  @default(false)
+  editReason    String?
+  latitude      String?
+  longitude     String?
+  createdAt     DateTime @default(now())
+  person        Personnel @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@unique([personId, timestamp, source])
+}
+
+model DailyAttendance {
+  id                String   @id @default(cuid())
+  personId          String
+  date              DateTime
+  status            String   @default("PENDING") // PRESENT | ABSENT | LEAVE | MISSION | HOLIDAY | OFF | INCOMPLETE | PENDING — Phase 2 S4: the never-implemented IGNORED placeholder was removed from this comment (no code ever produced or consumed it; every real producer/consumer verified)
+  shiftId           String?
+  firstIn           DateTime?
+  lastOut           DateTime?
+  workedMinutes     Int      @default(0)
+  lateMinutes       Int      @default(0)
+  earlyLeaveMinutes Int      @default(0)
+  overtimeMinutes   Int      @default(0)
+  leaveTypeId       String?
+  leaveMinutes      Int      @default(0)
+  // Phase 2 S3 (overtime_policy = min_excess): payable = min(actual, approved).
+  // overtimeMinutes KEEPS its existing meaning (actual overtime); this new
+  // additive column is the payable value only. Default 0 = additive, backward
+  // compatible (old rows read as "no payable OT approved").
+  payableOvertimeMinutes Int  @default(0)
+  // Phase 2 S3 (mission_policy = approved_credit): approved mission time
+  // credited as valid work time AFTER subtracting actual attendance overlap.
+  // workedMinutes = attendance pairs + this value (the policy's final worked).
+  missionMinutes   Int      @default(0)
+  // ---- v1.9.3 (§6/§7): work inside the NIGHT window 22:00–06:00 Tehran
+  // local (computed from the day's valid pairs intersected with the window —
+  // an input for شب‌کاری in the payroll engine, additive default 0).
+  nightMinutes     Int      @default(0)
+  // ---- v1.9.3 (§4): manager-review workflow for abnormal punch days ----
+  // reviewStatus: NONE (normal) | NEEDED (pairing anomalies detected — odd
+  //   count, duplicates, orphans, simultaneous) | RESOLVED (a manager has
+  //   reviewed and recorded an outcome). recalcRange derives NONE/NEEDED
+  //   from the CURRENT data and never overwrites a manager's RESOLVED
+  //   decision, note, outcome or auditor fields.
+  reviewStatus     String   @default("NONE") // NONE | NEEDED | RESOLVED
+  // Manager's free-text explanation / conclusion of the review.
+  reviewNote       String?
+  // Suggested review CATEGORIES (a manager's choice, never auto-diagnosed):
+  //   WRONG_FINGER (اشتباه در انگشت‌زدن) | REAL_EXIT_RETURN (خروج و بازگشت واقعی)
+  //   | RE_REGISTER (ثبت مجدد) | INCOMPLETE_PUNCH (تردد ناقص) | OTHER (سایر)
+  reviewOutcome    String?
+  reviewedBy       String? // acting manager username (audit)
+  reviewedAt       DateTime?
+  note              String?
+  // Phase 3 stage 6 (item 6 — bulk operations): MANUAL OVERRIDE — a recorded
+  // administrative correction of this DERIVED row (status/minutes/note) that
+  // SURVIVES recalculation: recalcRange recomputes the day and then re-applies
+  // these fields on top. Clearing the override returns the row to pure
+  // computed values. Stored as JSON (SQLite has no native Json column type).
+  manualOverride   String? // JSON: {status?, workedMinutes?, lateMinutes?, earlyLeaveMinutes?, note?}
+  overrideBy       String? // acting admin username (audit)
+  overrideAt       DateTime? // when the override was last written
+  shift             Shift?     @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  leaveType         LeaveType? @relation(fields: [leaveTypeId], references: [id], onDelete: SetNull)
+  person            Personnel @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@unique([personId, date])
+}
+
+// ===================== Leave =====================
+model LeaveType {
+  id               String  @id @default(cuid())
+  name             String  @unique
+  paid             Boolean @default(true)
+  requiresApproval Boolean @default(true)
+  color            String  @default("#f59e0b")
+  countsTowardsBalance Boolean @default(true)
+  // Phase 2 S3 (mission_policy = approved_credit): explicit machine flag — a
+  // mission is a LeaveType with isMission=true. NEVER detected by Persian
+  // name matching. Additive, default false: existing rows keep their meaning.
+  isMission        Boolean @default(false)
+  // ---- v1.9.3 (§10): explicit machine flag — sick leave (استعلاجی). A sick
+  // leave type is fully separated from the annual (استحقاقی) balance in
+  // reports and payroll, exactly like isMission separates missions. NEVER
+  // name-matched; the admin sets the flag (new installs' seed sets it for the
+  // «استعلاجی» type; EXISTING installs keep their rows untouched and the
+  // admin can flip the flag in the leave-types UI — no silent re-interpretation
+  // of old data).
+  isSick           Boolean @default(false)
+  requests         LeaveRequest[]
+  dailyRecords     DailyAttendance[]
+}
+
+model LeaveRequest {
+  id               String    @id @default(cuid())
+  personId         String
+  leaveTypeId      String
+  kind             String    @default("DAILY") // DAILY | HOURLY
+  startDateTime    DateTime
+  endDateTime      DateTime
+  durationMinutes  Int       @default(0)
+  reason           String?
+  status           String    @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
+  approverId       String?
+  decisionNote     String?
+  decidedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  // ---- v1.9.3 (§10): sick-leave certificate metadata (only meaningful for
+  // isSick leave types; kept on the request itself so no second table is
+  // needed to know what was submitted). The certificate FILE lives in
+  // LeaveCertificateFile (access-controlled — medical data, never exposed in
+  // public reports or SMS).
+  certificateNumber   String? // شماره گواهی پزشکی
+  certificateIssuedAt DateTime? // تاریخ ارائه گواهی
+  // Manager's verification of the CERTIFICATE itself (independent of the
+  // request's APPROVED/REJECTED decision): NONE | SUBMITTED | VERIFIED | REJECTED.
+  certificateStatus   String @default("NONE")
+  // Compensation (غرامت دستمزد ایام بیماری) is a SEPARATE concept from the
+  // certificate and the request decision — the software NEVER assumes the
+  // Social-Security outcome. UNKNOWN = no data; values:
+  //   UNKNOWN | PENDING_SOCIAL_SECURITY | APPROVED_SOCIAL_SECURITY
+  //   | REJECTED_SOCIAL_SECURITY | PAID_BY_EMPLOYER
+  sickCompensationStatus String @default("UNKNOWN")
+  leaveType        LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+  person           Personnel @relation(fields: [personId], references: [id], onDelete: Cascade)
+  certificates     LeaveCertificateFile[]
+}
+
+// v1.9.3 (§10) — sick-leave medical certificate files. Stored in the DB
+// (base64) so the single-folder Windows deployment + its DB backup always
+// carries them. Access-controlled at the API layer (ADMIN/APPROVER or the
+// employee's OWN linked user only) — medical data must never appear in
+// general reports, exports or SMS texts.
+model LeaveCertificateFile {
+  id             String   @id @default(cuid())
+  leaveRequestId String
+  fileName       String
+  mimeType       String
+  sizeBytes      Int
+  dataBase64     String
+  uploadedBy     String? // acting user (audit)
+  createdAt      DateTime @default(now())
+  leaveRequest   LeaveRequest @relation(fields: [leaveRequestId], references: [id], onDelete: Cascade)
+
+  @@index([leaveRequestId])
+}
+
+// ===================== Overtime =====================
+model OvertimeRequest {
+  id         String    @id @default(cuid())
+  personId   String
+  date       DateTime
+  minutes    Int
+  reason     String?
+  status     String    @default("PENDING") // PENDING | APPROVED | REJECTED
+  approverId String?
+  decidedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  person     Personnel @relation(fields: [personId], references: [id], onDelete: Cascade)
+}
+
+// ===================== Devices =====================
+model Device {
+  id            String       @id @default(cuid())
+  name          String
+  type          String       @default("ZKTECO") // ZKTECO | IMPORT | NOVIN_NP
+  // v1.4.0 (addendum P1) — which device driver/SDK family serves this device.
+  // EXPLICITLY selected by the admin (never guessed from the port number):
+  //   SBXPC    — NP-series binary protocol on :5005 (legacy path, kept working)
+  //   FKATTEND — official FKAttend SDK (x86 bridge) — default port 4238 (NP756+)
+  protocolFamily String     @default("SBXPC")
+  ipAddress     String?
+  port          Int          @default(4370)
+  protocol      String       @default("TCP") // TCP | UDP
+  location      String?
+  serialNumber  String?
+  password      Int? // «رمز شبکه» — NP devices with the encrypted protocol (EXT_SECURE); NEVER returned by APIs/logs
+  // v1.3.1 (Phase 1 review fix 6) — OPTIONAL at-rest protection of the network password
+  // via Windows DPAPI (see docs/SECURITY-device-password-at-rest.md). Format:
+  // "dpapi:machine:<base64 blob>". While null, the password lives as the plaintext
+  // integer above (the documented, explicitly accepted gap). Opt-in only:
+  // scripts/protect-device-secrets.ts — never enabled silently, never guessed.
+  passwordEnc   String? // protected at-rest form of the same secret (kept exclusive with password)
+  // v1.4.0 (addendum P1) — per-device connection / SDK parameters (all validated in backend)
+  connTimeoutMs Int          @default(5000) // FK_ConnectNet timeout
+  machineNumber Int          @default(1) // SDK machine number
+  sdkLicense    Int          @default(1261) // FK623 SDK license constant (from the recorded successful test)
+  // v1.5.0: bridgeUrl / bridgeToken REMOVED — the FK623 bridge is fully internal
+  // (src/lib/bridge-supervisor.ts): started/restarted/stopped by the app with a
+  // per-launch memory-only token. Nothing bridge-related is user-configurable
+  // anymore (migration migrate-v1.5.0-bridge-internal.mjs drops the columns).
+  enabled       Boolean      @default(true)
+  status        String       @default("UNKNOWN") // ONLINE | OFFLINE | UNKNOWN
+  lastSyncAt    DateTime?
+  lastSyncCount Int          @default(0)
+  lastLogAt     DateTime? // bookmark: newest device log already imported (incremental pull sync)
+  rawCursorAt   DateTime? // v1.3.0 Phase 1 — RawPunch pipeline bookmark; advances ONLY after the batch is safely stored
+  lastSyncError String? // v1.4.0 (addendum P2) — sanitized last sync error, cleared on success
+  // v1.4.0 (addendum P2) — automatic pull (0 = manual only; backend-validated 0..1440 minutes)
+  syncIntervalMin Int        @default(0)
+  // v1.4.0 (addendum P3) — near real-time polling (honest label; NOT real push). Off by default.
+  rtEnabled     Boolean      @default(false)
+  rtPollSec     Int          @default(30) // backend-validated 15..600 seconds
+  rtLastPollAt  DateTime?
+  createdAt     DateTime     @default(now())
+  logs          DeviceLog[]
+  rawPunches    RawPunch[]
+  syncRuns      DeviceSyncRun[]
+  rejectedRecords RejectedRecord[]
+}
+
+model DeviceLog {
+  id        String   @id @default(cuid())
+  deviceId  String?
+  level     String   @default("INFO") // INFO | WARN | ERROR | SUCCESS
+  message   String
+  createdAt DateTime @default(now())
+  device    Device?  @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+}
+
+// ===================== Raw Punch Integrity Layer (v1.3.0 — Phase 1) =====================
+// RawPunch is the immutable landing zone for attendance records coming from devices
+// (FKATTEND x86 bridge, SBXPC pull, …) or reference CSV imports.
+// Design rules (HozorPlus Blueprint — Data Integrity):
+//   * No mandatory personnel mapping: unmatched records are stored with
+//     matchStatus = UNMATCHED and are NEVER dropped or deleted.
+//   * Punch direction is never GUESSED: raw values are preserved as-is.
+//     v1.9.2: the vendor's own semantics were extracted from NovinHozor
+//     (enumGLogIOMode / GetIdTerafic — src/lib/direction.ts) — FKATTEND
+//     inOutMode 1..3=IN, 4..6=OUT, 0=unknown is now VERIFIED, applied to
+//     RawPunch.direction + PunchRecord.deviceDirection (display), while
+//     PunchRecord.direction stays AUTO for protocols whose direction the
+//     ENGINE cannot consume (single-reader clocks report IN for everything).
+//     SBXPC frames carry NO direction byte (verified separately).
+//   * Dedupe identity = device + enroll number + raw fields (+ rawFingerprint hash);
+//     dupIndex distinguishes simultaneous identical punches (same-second multi-punch).
+//   * The device wall-clock value is preserved (punchTimeRaw) alongside the UTC instant.
+model RawPunch {
+  id             String    @id @default(cuid())
+  // ---- identity of the physical record (NOT NULL with defaults → safe inside the UNIQUE key)
+  deviceSerial   String // physical identity of the device that produced the punch
+  sourceProtocol String    @default("UNKNOWN") // FKATTEND | SBXPC | RTLOG | EBIO | CSV_REFERENCE | MOCK
+  enrollNumber   String // raw enroll/user number exactly as the device reports it (kept as text)
+  punchTime      DateTime // UTC instant of the punch (converted from the device wall clock upstream)
+  punchTimeRaw   String    @default("") // device wall-clock string as received — audit trail
+  inOutModeRaw  Int       @default(0) // raw in/out value, preserved verbatim — v1.9.2: semantics VERIFIED (vendor enumGLogIOMode); mapped via src/lib/direction.ts
+  verifyModeRaw  Int       @default(0) // raw verify value
+  workCode       String    @default("")
+  sourceRecordId String    @default("") // protocol-level record id when the source provides one
+  rawFingerprint String // sha-256 of the canonical raw tuple — the dedupe key
+  dupIndex       Int       @default(0) // ordinal among otherwise-identical records (simultaneous punches)
+  // Phase 3 stage 6 (item 6 — bulk operations): TOMBSTONE — an operational
+  // delete of a raw record never destroys the received data; the row stays
+  // with who/when/why and is EXCLUDED from live views. The fingerprint
+  // dedupe still sees it → a re-read of the same physical record can NEVER
+  // resurrect a deleted punch.
+  deletedAt      DateTime? // null = live; set = tombstoned (operational delete)
+  deletedBy      String? // acting admin username (audit)
+  deleteReason   String? // why it was deleted (audit)
+  // ---- optional relations (a RawPunch survives device / personnel deletion)
+  deviceId       String?
+  device         Device?   @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  personnelId    String?
+  personnel      Personnel? @relation(fields: [personnelId], references: [id], onDelete: SetNull)
+  // ---- interpretation (never guessed)
+  matchStatus    String    @default("UNMATCHED") // UNMATCHED | MATCHED
+  // v1.9.2 — evidence-based interpretation (src/lib/direction.ts, semantics
+  // extracted from the vendor's own NovinHozor software): FKATTEND
+  // inOutMode 1..3=IN / 4..6=OUT / 0 & out-of-enum=UNKNOWN; EBIO XML text
+  // statuses per the vendor's GetIdTerafic; SBXPC has no direction byte →
+  // UNKNOWN (honest). Raw values stay untouched in inOutModeRaw/verifyModeRaw.
+  direction      String    @default("UNKNOWN") // UNKNOWN | IN | OUT — device-reported, evidence-based
+  // v1.3.1 (Phase 1 review fix 1) — why a row is still UNMATCHED: null = plain
+  // "no personnel candidate found"; "AMBIGUOUS…" = the enroll number maps to more
+  // than one person (or collides across deviceUserId/personnelCode) — the row stays
+  // unassigned and visible for an administrator to resolve manually.
+  matchNote      String? // null | AMBIGUOUS_<reason> — set only while personnelId is null
+  // ---- audit
+  rawPayload     String? // minimal raw payload (hex / JSON) for auditing
+  syncRunId      String?
+  importedAt     DateTime  @default(now())
+
+  @@unique([deviceSerial, sourceProtocol, enrollNumber, rawFingerprint, dupIndex])
+  @@index([punchTime])
+  @@index([deviceSerial, punchTime])
+  @@index([personnelId])
+  @@index([matchStatus])
+}
+
+// Sync History — one row per device import run (hardware, mock or dry-run).
+// The bookmark (bookmarkAt / Device.rawCursorAt) advances ONLY after the raw batch
+// is safely committed; error/note messages are sanitized and never contain secrets.
+model DeviceSyncRun {
+  id              String    @id @default(cuid())
+  deviceId        String?
+  device          Device?   @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  deviceSerial    String    @default("")
+  sourceProtocol  String    @default("UNKNOWN") // FKATTEND | SBXPC | …
+  mode            String    @default("HARDWARE") // HARDWARE | MOCK | DRY_RUN
+  status          String    @default("RUNNING") // RUNNING | SUCCESS | PARTIAL | FAILED
+  startedAt       DateTime  @default(now())
+  finishedAt      DateTime?
+  recordsSeen     Int       @default(0) // total records reported by the source
+  recordsInWindow Int       @default(0) // records inside the requested window
+  recordsNew      Int       @default(0) // newly stored RawPunch rows
+  recordsDuplicate Int       @default(0) // already stored on a previous run
+  recordsMatched  Int       @default(0) // new rows with a personnel mapping
+  recordsUnmatched Int       @default(0) // new rows without a personnel mapping (kept, never dropped)
+  // v1.3.1 (Phase 1 review fix 4) — full accounting for every source record:
+  // malformed records are quarantined in RejectedRecord and counted here, and
+  // records excluded by the requested date window are counted separately, so
+  // seen = inWindow + rejected + outOfWindow — nothing disappears silently.
+  recordsRejected Int       @default(0) // malformed records newly quarantined this run
+  recordsOutOfWindow Int    @default(0) // valid records intentionally excluded by the date window
+  // Phase 3 stage 2 (historical download counters): full per-run accounting
+  // columns so the operator can compare what the DEVICE announced vs what the
+  // transport delivered vs what was stored — diagnosing short historical
+  // downloads (e.g. "90 days → ~30 records/person") with REAL numbers
+  // instead of guesses.
+  recordsAnnounced Int? // device-side record count when the protocol can query it (null = not supported, e.g. FK623 SDK has no count export)
+  recordsInvalidTimestamps Int @default(0) // records the transport dropped pre-delivery (unparseable timestamp)
+  abnormalEnd     Boolean  @default(false) // the transport read ended abnormally → history may be truncated (run closes PARTIAL)
+  bookmarkAt      DateTime? // cursor position reached after safe storage
+  retries         Int       @default(0) // automatic retries used (withRetry)
+  error           String? // sanitized error message — device secrets are never written here
+  note            String?
+
+  @@index([deviceSerial, startedAt])
+  @@index([deviceId])
+}
+
+// Rejected-record quarantine (v1.3.1 — Phase 1 review fix 4). A record the
+// source reported but that could NOT be stored as a RawPunch (e.g. an invalid /
+// non-finite timestamp) lands here instead of vanishing: the original raw
+// payload, enroll number and raw wall-clock string are preserved whenever
+// available, plus a machine-readable reject reason. Never auto-purged.
+// fingerprint = sha-256 of the canonical rejected tuple → re-reads of the same
+// bad record are recognized as duplicates (no row flood from 30s rt-polls).
+model RejectedRecord {
+  id             String    @id @default(cuid())
+  deviceId       String?
+  device         Device?   @relation(fields: [deviceId], references: [id], onDelete: SetNull)
+  deviceSerial   String    @default("")
+  sourceProtocol String    @default("UNKNOWN")
+  syncRunId      String? // the run that quarantined it first
+  enrollNumber   String? // exact string as reported (null when the source provided none)
+  punchTimeRaw   String? // device wall-clock string as received, if any
+  rawPayload     String? // original raw payload (hex / JSON) whenever available
+  rejectReason   String // machine-readable reason, e.g. INVALID_TIMESTAMP
+  sourceMeta     String? // JSON of the surviving source fields (inOutModeRaw, verifyModeRaw, …)
+  fingerprint    String    @unique // dedupe key — see model comment
+  receivedAt     DateTime  @default(now())
+
+  @@index([deviceSerial, receivedAt])
+  @@index([rejectReason])
+}
+
+// Per-device sync lock (v1.3.1 — Phase 1 review fix 7) — the authoritative
+// mutual-exclusion primitive lives IN THE DATABASE so that two server processes
+// can never interleave sync operations for the same device (a process-local map
+// would only protect one process and would falsely claim protection). The lease
+// (expiresAt) guarantees crash recovery: a dead process's lock is taken over
+// once the lease expires. Database uniqueness (the RawPunch unique key) remains
+// the FINAL duplicate safeguard — the lock is a serialization aid, not a
+// correctness claim.
+model DeviceSyncLock {
+  deviceId   String   @id // locked device — deliberately NO FK: a lock must not depend on the device row
+  lockToken  String // random token — only the owner releases
+  acquiredAt DateTime @default(now())
+  expiresAt  DateTime // lease deadline — takeover is allowed after it passes
+
+  @@index([expiresAt])
+}
+
+// ===================== Notifications =====================
+model NotificationRule {
+  id             String  @id @default(cuid())
+  type           String // ABSENT | LATE | CHECKIN | LEAVE_REQUEST | OT_REQUEST
+  enabled        Boolean @default(true)
+  thresholdMin   Int     @default(0)
+  scope          String  @default("ALL") // ALL or comma separated person ids
+  notifyRole     String  @default("ADMIN") // ADMIN | APPROVER | SUPER_ADMIN
+  createdAt      DateTime @default(now())
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String?
+  role      String? // broadcast target role
+  title     String
+  body      String
+  type      String   @default("INFO")
+  refId     String?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+// ===================== Settings & Audit =====================
+model Setting {
+  id    String @id
+  value String
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String
+  entity    String?
+  entityId  String?
+  details   String?
+  createdAt DateTime @default(now())
+}
+
+// =====================================================================
+// v1.9.3 (§7) — PAYROLL (حقوق و دستمزد)
+// =====================================================================
+// The payroll ENGINE (src/lib/payroll.ts) is deliberately INDEPENDENT of the
+// attendance engine: it only CONSUMES the derived workday aggregates
+// (DailyAttendance rows) — never the punch pipeline. Every line it produces
+// is explainable (formula + inputs) and every legal number comes from an
+// APPROVED PayrollYearRule (admin-reviewed; nothing is guessed as law).
+
+// Annual legal/contractual values per Jalali year. One row per (year, key);
+// value=null means UNKNOWN (a required number no verified source provided —
+// the engine then warns and refuses to fabricate). Seeded values ship as
+// status=DRAFT and MUST be reviewed/approved by the admin before use; rules
+// of a NEW year never rewrite an old year's rows (per-year isolation).
+model PayrollYearRule {
+  id            String    @id @default(cuid())
+  jYear         Int // Jalali year (e.g. 1405)
+  // Registry key (stable machine id): min_daily_wage, min_monthly_wage,
+  // hourly_wage, base_seniority, housing_allowance, food_allowance,
+  // child_allowance, marriage_allowance, ot_premium_multiplier,
+  // night_premium_multiplier, holiday_premium_multiplier,
+  // insurance_employee_rate, insurance_employer_rate, insurance_ceiling,
+  // tax_monthly_exemption, tax_brackets, eidi_cap, wage_days_per_month,
+  // work_hours_per_day, ... (registry in src/lib/payroll.ts — extensible)
+  key           String
+  value         Float? // null = نامشخص (unknown — never guessed)
+  unit          String // rial | rial_per_day | rial_per_month | rial_per_hour | multiplier | percent | structure
+  // Structured value for keys like tax_brackets (JSON array of
+  // [{upTo, rate}] bands + notes) — kept in sync with `value` where numeric.
+  valueJson     String?
+  source        String? // URL / bulletin reference the value came from
+  fetchedAt     DateTime? // when the source was read
+  effectiveFrom DateTime? // Tehran-day marker of validity start (year start)
+  status        String    @default("DRAFT") // DRAFT | APPROVED | REJECTED
+  note          String?
+  editedBy      String? // last editor (audit)
+  editedAt      DateTime? // last manual edit
+  createdAt     DateTime  @default(now())
+
+  @@unique([jYear, key])
+  @@index([jYear])
+  @@index([status])
+}
+
+// Effective-dated per-employee salary profile (like DefaultShiftHistory: a
+// mid-year raise creates a NEW row effective from its date and never rewrites
+// history — payroll of past periods resolves the profile AS OF that period).
+model SalaryProfile {
+  id                String    @id @default(cuid())
+  personnelId       String
+  effectiveFrom     DateTime // Tehran-day marker this profile becomes effective
+  effectiveTo       DateTime? // null = current (set when superseded; never deleted)
+  contractType      String    @default("FULL_TIME") // FULL_TIME | PART_TIME | TEMP | CONTRACTOR
+  contractStart     DateTime?
+  contractEnd       DateTime?
+  baseSalaryMonthly Int       @default(0) // حقوق پایه ماهانه (ریال)
+  dailyWage         Int? // مزد روزانه — null => derived (monthly ÷ wage_days_per_month rule)
+  housingAllowance  Int       @default(0) // حق مسکن (ریال/ماه)
+  foodAllowance     Int       @default(0) // بن کارگری (ریال/ماه)
+  childAllowance    Int       @default(0) // حق اولاد به‌ازای هر فرزند مشمول (ریال/ماه)
+  childCount        Int       @default(0) // تعداد فرزندان مشمول
+  baseSeniority     Int       @default(0) // پایه سنوات (ریال/ماه)
+  // [{key,label,amount,insuranceSubject,taxSubject}] — other fixed benefits.
+  otherAllowancesJson String?
+  // [{key,label,amount}] — agreed deductions (قسط، سایر).
+  otherDeductionsJson String?
+  insuranceStatus   String    @default("INSURED") // INSURED | NOT_INSURED | EXEMPT
+  taxStatus         String    @default("TAXABLE") // TAXABLE | EXEMPT
+  paymentMethod     String    @default("BANK") // BANK | CASH | CHEQUE
+  bankAccount       String?
+  // Per-employee OVERTIME pay overrides (null => company settings):
+  otPayMethod      String? // FIXED_HOURLY | WAGE_MULTIPLIER | LEGAL
+  otFixedHourly    Int? // ریال به‌ازای هر ساعت (method=FIXED_HOURLY)
+  otWageMultiplier Float? // ضریب روی مزد ساعتی (method=WAGE_MULTIPLIER)
+  note             String?
+  changedBy        String? // acting user (audit)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  personnel        Personnel @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+
+  @@index([personnelId, effectiveFrom])
+}
+
+// One payroll period (a Jalali month). DRAFT runs are recomputable; FINALIZED
+// runs are frozen (their lines keep the snapshot of profiles/rules used, so
+// later setting changes never silently rewrite paid periods). Corrections to
+// a finalized period go through AMENDMENT lines (amendedFromLineId + audit).
+model PayrollRun {
+  id          String       @id @default(cuid())
+  jYear       Int
+  jMonth      Int
+  title       String?
+  status      String       @default("DRAFT") // DRAFT | FINALIZED
+  periodStart DateTime // Tehran-day marker
+  periodEnd   DateTime
+  finalizedAt DateTime?
+  finalizedBy String?
+  note        String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  lines       PayrollLine[]
+
+  @@unique([jYear, jMonth])
+}
+
+// Per-employee payslip line of a run. earningsJson/deductionsJson rows:
+//   {key, label, formula, amount, insuranceSubject, taxSubject, source?}
+// — every amount is explainable from its formula string. Adjustments by the
+// admin are recorded (adjusted/adjustmentReason/adjustedBy/adjustedAt) and
+// audited; a finalized line can only be corrected via a new amendment line.
+model PayrollLine {
+  id                  String   @id @default(cuid())
+  runId               String
+  personnelId         String
+  salaryProfileId     String?
+  snapshotJson        String // profile + rules + settings snapshot used
+  // ---- workday aggregates consumed from the attendance engine ----
+  workedMinutes       Int      @default(0)
+  presentDays         Float    @default(0)
+  absentDays          Float    @default(0)
+  leaveDaysAnnual     Float    @default(0)
+  leaveDaysSick       Float    @default(0)
+  leaveDaysUnpaid     Float    @default(0)
+  missionDays         Float    @default(0)
+  lateMinutes         Int      @default(0)
+  earlyMinutes        Int      @default(0)
+  overtimeMinutes     Int      @default(0) // normal-day OT minutes
+  holidayOvertimeMinutes Int  @default(0) // holiday/off-day OT minutes
+  nightMinutes        Int      @default(0) // 22:00–06:00 work minutes
+  // ---- results ----
+  earningsJson        String // explainable earnings lines (JSON array)
+  deductionsJson      String // explainable deduction lines (JSON array)
+  grossEarnings       Int      @default(0)
+  totalDeductions     Int      @default(0)
+  netPay              Int      @default(0)
+  warningsJson        String? // engine warnings (missing rules etc.)
+  // ---- control ----
+  adjusted            Boolean  @default(false)
+  adjustmentReason    String?
+  adjustedBy          String?
+  adjustedAt          DateTime?
+  amendedFromLineId   String? // اصلاحیهٔ فیش نهایی‌شدهٔ قبلی
+  createdAt           DateTime @default(now())
+  run                 PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  personnel           Personnel @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, personnelId])
+}
+
+// v1.9.3 (§8) — saved report presets per user (frequently-used filter sets).
+model ReportPreset {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String
+  type        String // attendance | workday | payroll
+  filtersJson String
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+}
+
+// =====================================================================
+// v1.9.3 (§9) — SMS notifications (ParsGreen)
+// =====================================================================
+// Connection settings live in the Setting table (sms_provider / sms_api_key /
+// sms_sender / sms_enabled / sms_templates / sms_max_attempts ...). The API
+// key is a SECRET: stored server-side only, never sent to the frontend (the
+// settings API masks it) and never written to logs.
+
+// Who receives IN/OUT SMS about which employee (a manager may watch several
+// employees; an employee may notify several phones).
+model SmsSubscription {
+  id          String   @id @default(cuid())
+  personnelId String // the employee whose punches generate the SMS
+  targetPhone String // recipient mobile (Iranian format 09xxxxxxxxx)
+  onIn        Boolean  @default(true)
+  onOut       Boolean  @default(true)
+  enabled     Boolean  @default(true)
+  note        String?
+  createdAt   DateTime @default(now())
+  personnel   Personnel @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+
+  @@index([personnelId])
+  @@index([targetPhone])
+}
+
+// Reliable OUTBOX: punch recording only ENQUEUES (never sends inline — a
+// failing SMS service can never block/fail the punch pipeline). A background
+// dispatch tick (src/lib/scheduler.ts) sends due messages with exponential
+// backoff and a bounded retry count; every attempt/result is recorded here.
+// Structural dedupe: unique(punchId, phone) — re-running a sync, re-running
+// the scheduler or re-receiving the same punch can NEVER enqueue a duplicate.
+model SmsOutbox {
+  id                String    @id @default(cuid())
+  punchId           String? // PunchRecord.id (null for non-punch messages)
+  personId          String?
+  person            Personnel? @relation(fields: [personId], references: [id], onDelete: SetNull)
+  direction          String // IN | OUT
+  phone             String
+  body              String
+  status            String    @default("PENDING") // PENDING | SENT | FAILED | SKIPPED
+  attempts          Int       @default(0)
+  maxAttempts       Int       @default(5)
+  nextAttemptAt     DateTime  @default(now())
+  lastAttemptAt     DateTime?
+  providerMessageId String? // ParsGreen ReqID
+  error             String? // sanitized provider/transport error (no secrets)
+  createdAt         DateTime  @default(now())
+  sentAt            DateTime?
+
+  @@unique([punchId, phone])
+  @@index([status, nextAttemptAt])
+  @@index([createdAt])
+  @@index([personId])
+}

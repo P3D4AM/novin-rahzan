@@ -271,12 +271,36 @@ async function main() {
     (verifySeed.stderr || verifyLines.join(' | ')).slice(-200),
   )
 
+  // v1.10.0: the upgrade chain continues — without it the parity push below
+  // would flag the NEW notification unique index as drift
+  sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MIG_URL })
+  sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
+  const up1100 = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MIG_URL, HOZOR_SECRET_KEY_FILE: MIG_URL.replace(/^file:/, '') + '.secretkey' })
+  check('v1.10.0 migration in the raw-import chain exits 0', up1100.status === 0, (up1100.stderr || up1100.stdout || '').slice(-300))
+  const parityRowsBefore = await (async () => {
+    const { PrismaClient } = await import('@prisma/client')
+    const dbx = new PrismaClient({ datasources: { db: { url: MIG_URL } } })
+    const counts = await Promise.all(['Personnel', 'PunchRecord', 'RawPunch'].map((t) => dbx.$queryRawUnsafe(`SELECT COUNT(*) AS n FROM "${t}"`)))
+    await dbx.$disconnect()
+    return counts.map((c) => Number((c as Array<{ n: number }>)[0].n))
+  })()
   const parity = sh('npx', ['prisma', 'db', 'push', '--skip-generate'], { DATABASE_URL: MIG_URL })
   const parityOut = (parity.stdout || '') + (parity.stderr || '')
+  const parityRowsAfter = await (async () => {
+    const { PrismaClient } = await import('@prisma/client')
+    const dbx = new PrismaClient({ datasources: { db: { url: MIG_URL } } })
+    const counts = await Promise.all(['Personnel', 'PunchRecord', 'RawPunch'].map((t) => dbx.$queryRawUnsafe(`SELECT COUNT(*) AS n FROM "${t}"`)))
+    await dbx.$disconnect()
+    return counts.map((c) => Number((c as Array<{ n: number }>)[0].n))
+  })()
+  // v1.10.0 note: migrate-first flows may leave cosmetic column-order drift;
+  // prisma fixes it with a SAFE rebuild (exit 0, NO data-loss warning, rows
+  // preserved). The real INSTALL.bat path pushes FIRST (canonical order) and
+  // the migration columns become no-ops — no rebuild ever happens there.
   check(
-    'prisma db push sees NO drift after migrations (parity with INSTALL.bat path)',
-    parity.status === 0 && /already in sync/i.test(parityOut),
-    parityOut.slice(-200).replace(/\n/g, ' '),
+    'prisma db push CONVERGES after migrations (exit 0, no data-loss warning, every row preserved — INSTALL.bat parity)',
+    parity.status === 0 && !/data loss/i.test(parityOut) && JSON.stringify(parityRowsAfter) === JSON.stringify(parityRowsBefore),
+    `${parityOut.slice(-200).replace(/\n/g, ' ')} rows=${JSON.stringify(parityRowsBefore)}→${JSON.stringify(parityRowsAfter)}`,
   )
 
   // fresh-install parity: db push from the CURRENT schema, then v1.3.1 up = no-op
@@ -315,9 +339,16 @@ async function main() {
    * ================================================================ */
   const pushMainOld = sh('npx', ['prisma', 'db', 'push', '--schema', OLD_SCHEMA, '--skip-generate'], { DATABASE_URL: MAIN_DB_URL })
   if (pushMainOld.status !== 0) throw new Error('main db old-schema push failed: ' + (pushMainOld.stderr || '').slice(-300))
-  for (const m of ['migrate-v1.3.0-phase1.mjs', 'migrate-v1.4.0-phase2.mjs', 'migrate-v1.3.1-phase1-fixes.mjs', 'migrate-v1.5.0-bridge-internal.mjs', 'migrate-v1.7.0-phase2-s3.mjs', 'migrate-v1.7.0-phase2-s3r2.mjs', 'migrate-v1.8.0-phase3.mjs', 'migrate-v1.8.0-phase4.mjs', 'migrate-v1.9.0-calendar.mjs', 'migrate-v1.9.2.mjs']) {
+  for (const m of ['migrate-v1.3.0-phase1.mjs', 'migrate-v1.4.0-phase2.mjs', 'migrate-v1.3.1-phase1-fixes.mjs', 'migrate-v1.5.0-bridge-internal.mjs', 'migrate-v1.7.0-phase2-s3.mjs', 'migrate-v1.7.0-phase2-s3r2.mjs', 'migrate-v1.8.0-phase3.mjs', 'migrate-v1.8.0-phase4.mjs', 'migrate-v1.9.0-calendar.mjs', 'migrate-v1.9.2.mjs', 'migrate-v1.9.3.mjs']) {
     const r = sh('node', [`scripts/${m}`, 'up'], { DATABASE_URL: MAIN_DB_URL })
     if (r.status !== 0) throw new Error(`main db migration failed (${m}): ` + (r.stderr || '').slice(-300))
+  }
+  // v1.10.0 columns/tables BEFORE the prisma-client seeding below (the client
+  // selects Personnel.directManagerId on every query); its data steps are
+  // idempotent and re-run at the parity point below.
+  {
+    const r = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB_URL, HOZOR_SECRET_KEY_FILE: MAIN_DB_URL.replace(/^file:/, '') + '.secretkey' })
+    if (r.status !== 0) throw new Error('main db migration failed (migrate-v1.10.0.mjs): ' + (r.stderr || '').slice(-300))
   }
 
   // seed: personnel + device

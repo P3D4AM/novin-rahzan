@@ -103,6 +103,10 @@ async function main() {
 sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 // v1.9.2: the device-direction column joins the upgrade chain
 sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+// v1.10.0: rbac/amendment/recipient/notification columns BEFORE the current
+// Prisma client seeds (it selects Personnel.directManagerId on every query)
+sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB, HOZOR_SECRET_KEY_FILE: MAIN_DB.replace(/^file:/, '') + '.secretkey' })
 
   await db.personnel.create({ data: { personnelCode: '1001', firstName: 'علی', lastName: 'محمدی', pin: '1001', deviceUserId: 1001 } })
   const device = await db.device.create({

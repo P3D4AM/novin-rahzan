@@ -101,6 +101,9 @@ async function main() {
   // Phase 3 stage 6: tombstone + manual-override columns (the engine's recalc prefetch selects manualOverride)
   sh('node', ['scripts/migrate-v1.8.0-phase4.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+// v1.9.3 + v1.10.0 chain (the current client selects Personnel.directManagerId)
+sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB, HOZOR_SECRET_KEY_FILE: MAIN_DB.replace(/^file:/, '') + '.secretkey' })
 // v1.9.2: the device-direction column joins the upgrade chain
 sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 

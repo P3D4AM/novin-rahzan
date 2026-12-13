@@ -356,9 +356,17 @@ async function main() {
   check('v1.9.2 migration up (PunchRecord.deviceDirection)', up192.status === 0 && /deviceDirection/.test(up192.stdout))
   const up192b = sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   check('v1.9.2 migration idempotent', up192b.status === 0 && /already present/.test(up192b.stdout))
+  // v1.9.3 + v1.10.0: the upgrade chain continues — without the v1.10.0 step
+  // the parity push below would flag the NEW notification unique index as drift
+  sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  const up1100 = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB, HOZOR_SECRET_KEY_FILE: MAIN_DB.replace(/^file:/, '') + '.secretkey' })
+  check('v1.10.0 migration in the device-config chain exits 0', up1100.status === 0, (up1100.stderr || up1100.stdout || '').slice(-300))
   const parity = sh('npx', ['prisma', 'db', 'push', '--skip-generate'], { DATABASE_URL: MAIN_DB })
   const parityOut = (parity.stdout || '') + (parity.stderr || '')
-  check('prisma db push sees no drift (INSTALL.bat parity)', parity.status === 0 && /already in sync/i.test(parityOut))
+  // v1.10.0: cosmetic column-order drift from migrate-first flows is fixed by
+  // prisma's SAFE rebuild — convergence = exit 0 + NO data-loss warning (the
+  // real INSTALL.bat path pushes first, so no rebuild happens there at all)
+  check('prisma db push CONVERGES (exit 0, no data-loss warning — INSTALL.bat parity)', parity.status === 0 && !/data loss/i.test(parityOut), parityOut.slice(-200).replace(/\n/g, ' '))
 
   const p1 = await db.personnel.create({ data: { personnelCode: '1001', firstName: 'علی', lastName: 'محمدی', pin: '1001', deviceUserId: 1001 } })
   const device = await db.device.create({

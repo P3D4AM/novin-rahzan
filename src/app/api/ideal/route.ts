@@ -1,0 +1,111 @@
+import { NextRequest, NextResponse } from 'next/server'
+import { db } from '@/lib/db'
+import { ApiError } from '@/lib/auth'
+import { fail } from '@/lib/api'
+import { requirePerm, auditSensitive } from '@/lib/rbac'
+import { readIdealSettings } from '@/lib/ideal-adapter'
+import { isEncryptedSecret, secretUnreadable, encryptSecret } from '@/lib/secret-box'
+
+/**
+ * v1.10.0 (§9) — Ideal integration status & configuration.
+ *
+ *   GET                          → status: settings (key masked + unreadable flag),
+ *                                  path templates, mapping stats, last sync runs,
+ *                                  override count. (ideal.view)
+ *   PUT { enabled?, baseUrl?, apiKey?, personnelSync?, leaveSync?, missionSync?,
+ *        pollMinutes?, paths?: { listEmployees?, listLeaves?, listMissions? } }
+ *                               → update configuration. (ideal.configure) The API
+ *                                  key is ENCRYPTED AT REST (same enc:v1: scheme as
+ *                                  the SMS key) and masked on read; the path
+ *                                  templates are plain settings (not secrets).
+ */
+export async function GET() {
+  try {
+    await requirePerm('ideal.view')
+    const settings = await readIdealSettings()
+    const row = await db.idealSetting.findUnique({ where: { id: 'ideal' } })
+    const [maps, runs, overrides] = await Promise.all([
+      db.idealPersonMap.groupBy({ by: ['status'], _count: { _all: true } }),
+      db.idealSyncRun.findMany({ orderBy: { startedAt: 'desc' }, take: 10 }),
+      db.idealOverrideLog.count(),
+    ])
+    const mapStats: Record<string, number> = {}
+    for (const m of maps) mapStats[m.status] = m._count._all
+    return NextResponse.json({
+      settings: {
+        enabled: settings.enabled,
+        baseUrl: settings.baseUrl ?? '',
+        hasKey: !!settings.apiKey,
+        keyUnreadable: !!(row?.apiKeyEnc && secretUnreadable(row.apiKeyEnc)),
+        personnelSync: settings.personnelSync,
+        leaveSync: settings.leaveSync,
+        missionSync: settings.missionSync,
+        conflictPolicy: settings.conflictPolicy,
+        pollMinutes: settings.pollMinutes,
+        lastSyncAt: row?.lastSyncAt ?? null,
+        paths: {
+          listEmployees: settings.templates.listEmployeesPath ?? '',
+          listLeaves: settings.templates.listLeavesPath ?? '',
+          listMissions: settings.templates.listMissionsPath ?? '',
+        },
+      },
+      mapStats,
+      runs,
+      overrideCount: overrides,
+    })
+  } catch (err) {
+    return fail(err)
+  }
+}
+
+const PATH_KEYS: Record<string, string> = {
+  listEmployees: 'ideal_path_list_employees',
+  listLeaves: 'ideal_path_list_leaves',
+  listMissions: 'ideal_path_list_missions',
+}
+
+export async function PUT(req: NextRequest) {
+  try {
+    const ctx = await requirePerm('ideal.configure')
+    const b = await req.json()
+    const data: Record<string, unknown> = {}
+    const changed: string[] = []
+    if (b.enabled !== undefined) data.enabled = !!b.enabled
+    if (b.baseUrl !== undefined) data.baseUrl = String(b.baseUrl).trim() || null
+    if (b.apiKey !== undefined && String(b.apiKey) !== '' && String(b.apiKey) !== '•••') {
+      data.apiKeyEnc = isEncryptedSecret(String(b.apiKey)) ? String(b.apiKey) : encryptSecret(String(b.apiKey))
+      changed.push('apiKey(encrypted)')
+    }
+    if (b.personnelSync !== undefined) data.personnelSync = !!b.personnelSync
+    if (b.leaveSync !== undefined) data.leaveSync = !!b.leaveSync
+    if (b.missionSync !== undefined) data.missionSync = !!b.missionSync
+    if (b.pollMinutes !== undefined) {
+      const n = Number(b.pollMinutes)
+      if (!Number.isInteger(n) || n < 0 || n > 1440) throw new ApiError(400, 'بازهٔ polling باید عدد صحیح بین 0 تا 1440 دقیقه باشد')
+      data.pollMinutes = n
+    }
+    if (Object.keys(data).length) {
+      await db.idealSetting.upsert({
+        where: { id: 'ideal' },
+        create: { id: 'ideal', ...data },
+        update: data,
+      })
+      changed.push(...Object.keys(data).filter((k) => k !== 'apiKeyEnc'))
+    }
+    if (b.paths && typeof b.paths === 'object') {
+      for (const [field, key] of Object.entries(PATH_KEYS)) {
+        if (b.paths[field] !== undefined) {
+          await db.setting.upsert({ where: { id: key }, create: { id: key, value: String(b.paths[field]).trim() }, update: { value: String(b.paths[field]).trim() } })
+          changed.push(key)
+        }
+      }
+    }
+    await auditSensitive({
+      userId: ctx.user.id, action: 'IDEAL_CONFIGURE', entity: 'IdealSetting', entityId: 'ideal',
+      new: { keys: changed }, reason: 'پیکربندی یکپارچه‌سازی ایده‌آل (مقادیر ماسک شدند)', source: 'IDEAL',
+    })
+    return NextResponse.json({ ok: true })
+  } catch (err) {
+    return fail(err)
+  }
+}

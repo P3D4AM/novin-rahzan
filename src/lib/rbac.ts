@@ -311,8 +311,19 @@ export async function getAccess(user?: SessionUser): Promise<AccessContext> {
   const scopeDepartmentIds = new Set(parseJsonArray(row?.scopeDepartmentIds))
   if (acting.role === 'SUPER_ADMIN') scopeType = 'ALL'
   if (!row) {
-    // No Role row (unmigrated DB / unknown custom slug): legacy rank fallback.
-    scopeType = acting.role === 'EMPLOYEE' ? 'SELF' : 'ALL'
+    // No Role row (unmigrated DB / unknown custom slug): the SAME fallback the
+    // migration (S2) materializes — the EMPLOYEE permission set + SELF scope.
+    // Custom roles and unknown slugs are never given a bigger reach than that.
+    const employeePerms = SYSTEM_ROLES.find((r) => r.slug === 'EMPLOYEE')?.permissions ?? []
+    return {
+      user: acting,
+      roleSlug: acting.role,
+      roleName: acting.role, // no Role row (unmigrated DB / unknown slug)
+      permissions: new Set(acting.role === 'SUPER_ADMIN' ? ALL_PERMISSION_KEYS : employeePerms),
+      allPermissions: acting.role === 'SUPER_ADMIN',
+      scopeType: acting.role === 'SUPER_ADMIN' ? 'ALL' : 'SELF',
+      scopeDepartmentIds: new Set<string>(),
+    }
   }
   return {
     user: acting,
@@ -331,9 +342,11 @@ export function can(ctx: AccessContext, perm: string): boolean {
   return ctx.permissions.has(perm)
 }
 
-/** API guard: returns the access context or throws 401/403. */
-export async function requirePerm(perm: string): Promise<AccessContext> {
-  const ctx = await getAccess()
+/** API guard: returns the access context or throws 401/403. The optional
+ *  `user` is for direct/unit invocation (scripts) — routes pass nothing and the
+ *  session user from cookies is used (per-request, instant revocation). */
+export async function requirePerm(perm: string, user?: SessionUser): Promise<AccessContext> {
+  const ctx = await getAccess(user)
   if (!can(ctx, perm)) throw new ApiError(403, 'دسترسی لازم را ندارید')
   return ctx
 }

@@ -48,7 +48,7 @@
  *   node scripts/migrate-v1.10.0.mjs down --confirm
  */
 import { createRequire } from 'module'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, randomBytes } from 'fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs'
 import { fileURLToPath } from 'url'
 import path from 'path'
 import crypto from 'crypto'
@@ -94,7 +94,7 @@ function loadOrCreateSecretKey() {
     if (raw.length === 32) return raw
     throw new Error(`secret key file ${file} is corrupt (expected 32 bytes, got ${raw.length})`)
   }
-  const key = randomBytes(32)
+  const key = crypto.randomBytes(32)
   const dir = path.dirname(file)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   writeFileSync(file, key)
@@ -104,7 +104,7 @@ function loadOrCreateSecretKey() {
 }
 
 function encryptSecret(key, plaintext) {
-  const iv = randomBytes(12)
+  const iv = crypto.randomBytes(12)
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
   const ct = Buffer.concat([cipher.update(String(plaintext), 'utf-8'), cipher.final()])
   const tag = cipher.getAuthTag()
@@ -330,6 +330,7 @@ const NEW_TABLES = [
 
 const NEW_INDEXES = [
   `CREATE UNIQUE INDEX IF NOT EXISTS "Role_slug_key" ON "Role"("slug")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "IdealPersonMap_personnelId_key" ON "IdealPersonMap"("personnelId")`,
   `CREATE INDEX IF NOT EXISTS "PayrollAmendment_runId_idx" ON "PayrollAmendment"("runId")`,
   `CREATE INDEX IF NOT EXISTS "PayrollAmendment_personnelId_idx" ON "PayrollAmendment"("personnelId")`,
   `CREATE INDEX IF NOT EXISTS "PayrollAmendment_status_idx" ON "PayrollAmendment"("status")`,
@@ -340,6 +341,8 @@ const NEW_INDEXES = [
   `CREATE INDEX IF NOT EXISTS "IdealOverrideLog_personnelId_idx" ON "IdealOverrideLog"("personnelId")`,
   `CREATE INDEX IF NOT EXISTS "IdealOverrideLog_createdAt_idx" ON "IdealOverrideLog"("createdAt")`,
   `CREATE INDEX IF NOT EXISTS "Notification_userId_read_idx" ON "Notification"("userId", "read")`,
+  // structural idempotency (schema @@unique([userId, dedupeKey]) — same form
+  // prisma db push creates; the index is added as an INDEX, never a rebuild)
   `CREATE UNIQUE INDEX IF NOT EXISTS "Notification_userId_dedupeKey_key" ON "Notification"("userId", "dedupeKey")`,
   `CREATE INDEX IF NOT EXISTS "Notification_dedupeKey_idx" ON "Notification"("dedupeKey")`,
   `CREATE INDEX IF NOT EXISTS "Notification_createdAt_idx" ON "Notification"("createdAt")`,
@@ -589,18 +592,33 @@ async function up() {
     }
   }
   let indexesAdded = 0
+  let indexesSkipped = 0
   for (const ddl of NEW_INDEXES) {
     try {
       await db.$executeRawUnsafe(ddl)
       indexesAdded++
     } catch (e) {
-      // unique index on existing dirty data (two identical dedupeKey rows) —
-      // report honestly instead of failing the whole migration.
-      console.log(`[migrate v1.10.0] index step skipped: ${e instanceof Error ? e.message.split('\n')[0] : e}`)
+      // a UNIQUE index over pre-existing duplicate data cannot be created —
+      // report the duplicates HONESTLY (count + how to resolve) and continue:
+      // the app-level dedupe (notifyUser's P2002-as-no-op) still protects new
+      // writes; the admin resolves the legacy duplicates at their discretion.
+      indexesSkipped++
+      const m = ddl.match(/ON "([^"]+)"\(([^)]+)\)/)
+      const table = m?.[1] ?? '?'
+      const cols = (m?.[2] ?? '').split(',').map((c) => c.trim().replace(/"/g, ''))
+      try {
+        const dupRows = await db.$queryRawUnsafe(
+          `SELECT ${cols.map((c) => `"${c}"`).join(', ')}, COUNT(*) AS n FROM "${table}" WHERE ${cols.map((c) => `"${c}" IS NOT NULL`).join(' AND ')} GROUP BY ${cols.map((c) => `"${c}"`).join(', ')} HAVING COUNT(*) > 1`
+        )
+        console.log(`[migrate v1.10.0] index step SKIPPED (${ddl.includes('UNIQUE') ? 'unique' : 'index'} on ${table}): ${dupRows.length} duplicate groups block it — e.g. ${JSON.stringify(dupRows[0] ?? {})}. Resolve duplicates (keep the newest row) and re-run the migration to install the index; new writes stay protected by the application-level dedupe.`)
+      } catch {
+        console.log(`[migrate v1.10.0] index step skipped: ${e instanceof Error ? e.message.split('\n')[0] : e}`)
+      }
     }
   }
   console.log(
-    `[migrate v1.10.0] tables: ${NEW_TABLES.length} examined, ${tablesAdded} created, ${tablesAlready} already present; indexes ensured: ${indexesAdded}/${NEW_INDEXES.length}`
+    `[migrate v1.10.0] tables: ${NEW_TABLES.length} examined, ${tablesAdded} created, ${tablesAlready} already present; indexes ensured: ${indexesAdded}/${NEW_INDEXES.length}` +
+      (indexesSkipped ? ` (${indexesSkipped} skipped — duplicate data, reported above)` : '')
   )
 
   // ---- data steps ----
@@ -641,7 +659,7 @@ async function status() {
 }
 
 async function selftest() {
-  const key = randomBytes(32)
+  const key = crypto.randomBytes(32)
   const secret = 'hk-test-کلید-فارسی-!@#'
   const enc = encryptSecret(key, secret)
   const dec = decryptSecret(key, enc)

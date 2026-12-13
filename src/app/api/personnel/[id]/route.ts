@@ -70,6 +70,25 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
       rest.directManagerId = null
     }
     const p = await db.personnel.update({ where: { id }, data: { ...rest } })
+    // v1.10.0 (§9): a local edit of an Ideal-mapped person is RECORDED as an
+    // override (both values + reason + actor) — never silently deleted; the
+    // next sync flags the mapping CONFLICT for an admin decision.
+    {
+      const { recordLocalOverride } = await import('@/lib/ideal-adapter')
+      await recordLocalOverride({
+        personnelId: id,
+        entity: 'PERSONNEL',
+        localId: id,
+        localValue: {
+          personnelCode: p.personnelCode, firstName: p.firstName, lastName: p.lastName,
+          departmentId: p.departmentId, status: p.status,
+        },
+        idealValue: { note: 'آخرین مقدار ایده‌آل در دسترس نیست — با همگام‌سازی بعدی تکمیل می‌شود' },
+        reason: 'ویرایش محلی پروندهٔ پرسنل توسط ' + ctxOrAccessUser(),
+        changedBy: access.user.username,
+      }).catch(() => {})
+    }
+    function ctxOrAccessUser() { return access.user.username }
     // Phase 2 S3 review fix 1: a defaultShiftId CHANGE records its effective
     // date (optional `defaultShiftEffectiveFrom` day param, default TODAY) —
     // historical recalculation resolves the default AS OF each day from the

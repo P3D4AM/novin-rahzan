@@ -134,6 +134,8 @@ async function main() {
   // writes effectiveDirection/directionSource/nightMinutes/reviewStatus — the
   // columns must exist before any recalc runs.
   sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
+  // v1.10.0: the upgrade chain continues (roles for the notification writers)
+  sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB, HOZOR_SECRET_KEY_FILE: MAIN_DB.replace(/^file:/, '') + '.secretkey' })
 
   /* ---- users + personnel ---- */
   const { hashPassword } = await import('../src/lib/auth')
@@ -179,13 +181,14 @@ async function main() {
   check('direction NEVER claimed (no ورود/خروج wording)', !(userNotifs[0]?.body ?? '').includes('ورود') && !(userNotifs[0]?.body ?? '').includes('خروج'))
 
 
-  const adminRoleNotifs = notifs.filter((n) => n.role === 'ADMIN' || n.role === 'SUPER_ADMIN')
-  const employeeRoleNotifs = notifs.filter((n) => n.role === 'EMPLOYEE' || n.role === 'APPROVER')
-  check('unmatched punches → ONE aggregated notification per admin role (ADMIN + SUPER_ADMIN)', adminRoleNotifs.length === 2, `count=${adminRoleNotifs.length}`)
-  check('unmatched notification mentions the count and that records are KEPT', (adminRoleNotifs[0]?.body ?? '').includes('۲') && (adminRoleNotifs[0]?.body ?? '').includes('نگه‌داشته شد'))
-  check('no EMPLOYEE-role broadcast ever (isolation)', employeeRoleNotifs.length === 0)
+  // v1.10.0 (§7): NO role-broadcast rows exist anymore — notifyRoles resolves
+  // to per-user rows ONLY (independent read state, no double rows)
+  const broadcastRows = notifs.filter((n) => n.role === 'ADMIN' || n.role === 'SUPER_ADMIN')
+  check('NO role-broadcast rows created (per-user only)', broadcastRows.length === 0, `count=${broadcastRows.length}`)
   const adminUserRows = notifs.filter((n) => n.userId === uAdmin.id || n.userId === uSuper.id)
-  check('admin USERS also get their own row copies (existing notifyRoles pattern)', adminUserRows.length === 2)
+  check('unmatched punches → ONE aggregated notification per ADMIN USER (2 users)', adminUserRows.length === 2, `count=${adminUserRows.length}`)
+  check('unmatched notification mentions the count and that records are KEPT', adminUserRows.every((n) => (n.body ?? '').includes('۲') && n.body.includes('نگه‌داشته شد')))
+  check('no EMPLOYEE/APPROVER user got the unmatched rows (isolation)', notifs.every((n) => n.userId !== uAli.id || n.body.includes('شما')))
   check('all notifications start unread (markable later)', notifs.every((n) => n.read === false))
 
   /* ---- notification visibility isolation (acceptance item 9, data level) ---- */
@@ -237,9 +240,11 @@ async function main() {
   check('the employee has exactly 2 notifications after the second import (1+1)', totalAli === 2, `total=${totalAli}`)
   const aliBodies = (await db.notification.findMany({ where: { userId: uAli.id } })).map((n) => n.body)
   check('the new notification describes exactly the new punch', aliBodies.some((b) => b.includes('یک تردد جدید')))
-  const adminRoleTotal = await db.notification.count({ where: { role: 'ADMIN' } })
-  check('admins have exactly 2 aggregated unmatched notifications after the second import', adminRoleTotal === 2, `total=${adminRoleTotal}`)
-  const adminBodies = (await db.notification.findMany({ where: { role: 'ADMIN' } })).map((n) => n.body)
+  // v1.10.0: per-run dedupe — the SECOND run's unmatched row is ONE new row
+  // per admin user (1 unmatched), the first run's row stays as its own row
+  const adminTotals = await Promise.all([uAdmin, uSuper].map((u) => db.notification.count({ where: { userId: u.id, type: 'UNMATCHED_PUNCH' } })))
+  check('each admin has exactly 2 unmatched notifications after the second import', adminTotals.every((t) => t === 2), `totals=${JSON.stringify(adminTotals)}`)
+  const adminBodies = (await db.notification.findMany({ where: { userId: uAdmin.id, type: 'UNMATCHED_PUNCH' } })).map((n) => n.body)
   check('the new admin notification says exactly «۱ تردد بدون تطبیق»', adminBodies.some((b) => b.includes('۱ تردد بدون تطبیق')))
 
   /* ================================================================

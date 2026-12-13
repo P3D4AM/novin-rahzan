@@ -206,10 +206,16 @@ async function main() {
       // must run cleanly on the previous version's real data.
       const up193 = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
       check('v1.9.3 migration (payroll/sick/review/sms columns + tables) exits 0 in the chain', up193.status === 0, (up193.stderr || up193.stdout || '').slice(-300))
+      // v1.10.0: the chain continues (RBAC/amendments/recipients/notification
+      // columns+tables) — real upgrades run EVERY versioned migration.
+      const up1100 = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MIG_URL, HOZOR_SECRET_KEY_FILE: MIG_URL.replace(/^file:/, '') + '.secretkey' })
+      check('v1.10.0 migration (rbac/payroll-amendment/sms-recipient/notification columns+tables) exits 0 in the chain', up1100.status === 0, (up1100.stderr || up1100.stdout || '').slice(-300))
       const up2 = sh('node', ['scripts/migrate-v1.7.0-phase2-s3.mjs'], { DATABASE_URL: MIG_URL })
       check('migration up is idempotent (second run exits 0, no changes)', up2.status === 0, (up2.stderr || '').slice(-300))
       const up193b = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
       check('v1.9.3 migration is IDEMPOTENT (second run exits 0, nothing changed)', up193b.status === 0, (up193b.stderr || '').slice(-300))
+      const up1100b = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MIG_URL, HOZOR_SECRET_KEY_FILE: MIG_URL.replace(/^file:/, '') + '.secretkey' })
+      check('v1.10.0 migration is IDEMPOTENT (second run exits 0, nothing changed)', up1100b.status === 0, (up1100b.stderr || '').slice(-300))
 
       const db = new PrismaClient({ datasources: { db: { url: MIG_URL } } })
       try {
@@ -678,6 +684,12 @@ async function main() {
       // v1.9.3 chain step + idempotency (payroll/sick/review/sms additions)
       const upL193 = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG2_URL })
       check('v1.9.3 migration in the chain exits 0', upL193.status === 0, (upL193.stderr || upL193.stdout || '').slice(-300))
+      // v1.10.0 chain step + idempotency (rbac/amendments/recipients/notification —
+      // the Prisma client reads Personnel.directManagerId on every query)
+      const upL110 = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MIG2_URL, HOZOR_SECRET_KEY_FILE: MIG2_URL.replace(/^file:/, '') + '.secretkey' })
+      check('v1.10.0 migration in the chain exits 0', upL110.status === 0, (upL110.stderr || upL110.stdout || '').slice(-300))
+      const upL110b = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MIG2_URL, HOZOR_SECRET_KEY_FILE: MIG2_URL.replace(/^file:/, '') + '.secretkey' })
+      check('v1.10.0 migration is IDEMPOTENT (second run exits 0)', upL110b.status === 0, (upL110b.stderr || '').slice(-300))
       const upL193b = sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG2_URL })
       check('v1.9.3 migration is IDEMPOTENT (second run exits 0)', upL193b.status === 0, (upL193b.stderr || '').slice(-300))
 

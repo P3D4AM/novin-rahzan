@@ -234,6 +234,26 @@ export function startDeviceScheduler(opts: SchedulerOptions = {}): SchedulerHand
       } catch {
         /* guarded inside dispatchSmsOutbox — never breaks the tick */
       }
+
+      // ---- v1.10.0 (§9): IDEAL periodic sync (polling) --------------------
+      // Off unless IdealSetting.enabled && pollMinutes > 0. One bounded attempt
+      // per minute-check; every run (success OR honest failure) is recorded in
+      // IdealSyncRun; a failure leaves local data untouched.
+      try {
+        const row = await db.idealSetting.findUnique({ where: { id: 'ideal' } })
+        if (row?.enabled && row.pollMinutes > 0) {
+          const due = !row.lastSyncAt || Date.now() - row.lastSyncAt.getTime() >= row.pollMinutes * 60_000
+          if (due) {
+            const { runIdealSync } = await import('@/lib/ideal-adapter')
+            const r = await runIdealSync('SCHEDULED', { id: 'scheduler', username: 'scheduler' })
+            if (r.status !== 'SUCCESS') {
+              console.log(`[scheduler] ideal sync: ${r.status} — ${r.error ?? ''}`)
+            }
+          }
+        }
+      } catch {
+        /* guarded — a broken Ideal config never breaks the tick */
+      }
     } catch (err) {
       console.error('[scheduler] tick error:', (err as Error)?.message ?? String(err))
     } finally {

@@ -73,8 +73,10 @@ export async function buildReportWorkbookObj(input: BuildWorkbookInput) {
   const ws = wb.addWorksheet(input.sheetName, {
     views: [{ rightToLeft: true, state: 'frozen', ySplit: 6 }],
   })
-  // column widths + Persian headers
-  ws.columns = input.columns.map((c) => ({ header: c.fa, key: c.key, width: c.width }))
+  // column definitions (keys + widths ONLY — headers are written manually at
+  // row 6 below; passing `header` here would auto-create row 1 and shift the
+  // whole layout)
+  ws.columns = input.columns.map((c) => ({ key: c.key, width: c.width }))
 
   // ---- report header block (rows 1..5), merged full-width ----
   const nCols = input.columns.length

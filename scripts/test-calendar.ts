@@ -256,6 +256,11 @@ async function main() {
     check('مهاجرت up با موفقیت اجرا شد', up.status === 0, (up.stderr || up.stdout || '').slice(-300))
     const up2 = sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MIG_URL })
     check('مهاجرت idempotent است (اجرای دوم بدون تغییر)', up2.status === 0)
+    // v1.10.0: the full chain a real v1.8.1 upgrade runs today (rbac tables,
+    // notification idempotency index, etc.) — without it the convergence push
+    // below would demand --accept-data-loss for the NEW unique index
+    const up110 = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MIG_URL, HOZOR_SECRET_KEY_FILE: MIG_URL.replace(/^file:/, '') + '.secretkey' })
+    check('migrate v1.10.0 up exits 0 (full upgrade chain)', up110.status === 0, (up110.stderr || up110.stdout || '').slice(-300))
 
     const { PrismaClient } = await import('@prisma/client')
     const dbA = new PrismaClient({ datasources: { db: { url: MIG_URL } } })

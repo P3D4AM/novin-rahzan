@@ -95,3 +95,6 @@ FIRST-LOGIN.txt
 
 # v1.9.1: throwaway databases of the calendar test suite (test-db-guard)
 scripts/.test-calendar-tmp/
+
+# v1.10.0: local AES key for at-rest secret encryption (deployment-local, NEVER in the repo)
+db/.hozor-secret.key

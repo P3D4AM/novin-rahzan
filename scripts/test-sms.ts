@@ -133,8 +133,8 @@ async function main() {
   process.env.HOZOR_SMS_URL = `http://127.0.0.1:${mockPort}/Apiv2/Message/SendSms`
 
   try {
-    await runSection('۴. صف ارسال: ضدتکرار ساختاری + صداقت جهت', async () => {
-      // settings + person + subscriptions (two phones) + punches
+    await runSection('۴. صف ارسال: ضدتکرار ساختاری + صداقت جهت (گیرندگان = کاربران سیستم)', async () => {
+      // settings + person + RECIPIENTS (system users; multi-phone) + punches
       for (const [id, value] of [
         ['sms_enabled', 'true'], ['sms_api_key', 'TEST-KEY'], ['sms_sender', '1000200'],
         ['sms_template_in', 'ورود {{firstName}} {{lastName}} - {{time}}'], ['sms_template_out', 'خروج {{firstName}} {{lastName}} - {{time}}'],
@@ -142,8 +142,11 @@ async function main() {
         await db.setting.create({ data: { id, value } })
       }
       const person = await db.personnel.create({ data: { personnelCode: 'S100', firstName: 'مریم', lastName: 'حسینی', pin: '9955', qrToken: 'q-sms' } })
-      await db.smsSubscription.create({ data: { personnelId: person.id, targetPhone: '09120000001', onIn: true, onOut: true } })
-      await db.smsSubscription.create({ data: { personnelId: person.id, targetPhone: '09120000002', onIn: true, onOut: false } })
+      // v1.10.0 (§6): recipients watch THIS person (PERSONS mode) with two
+      // phones: rec1 gets IN+OUT, rec2 gets IN only (the old per-phone onOut
+      // expectation preserved via a second recipient)
+      await db.smsRecipient.create({ data: { phonesJson: JSON.stringify(['09120000001']), onIn: true, onOut: true, watchMode: 'PERSONS', watchJson: JSON.stringify([person.id]) } })
+      await db.smsRecipient.create({ data: { phonesJson: JSON.stringify(['09120000002']), onIn: true, onOut: false, watchMode: 'PERSONS', watchJson: JSON.stringify([person.id]) } })
       const inPunch = await db.punchRecord.create({ data: { personId: person.id, timestamp: TEHRAN(2026, 12, 7, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
       const outPunch = await db.punchRecord.create({ data: { personId: person.id, timestamp: TEHRAN(2026, 12, 7, 17), direction: 'AUTO', effectiveDirection: 'OUT', directionSource: 'SEQUENCE', source: 'DEVICE' } })
       const unknownPunch = await db.punchRecord.create({ data: { personId: person.id, timestamp: TEHRAN(2026, 12, 7, 12), direction: 'AUTO', effectiveDirection: null, directionSource: 'UNKNOWN', source: 'DEVICE' } })
@@ -172,7 +175,7 @@ async function main() {
 
       // a failing message: backoff then exhaust
       const person2 = await db.personnel.create({ data: { personnelCode: 'S200', firstName: 'دوم', lastName: 'تست', pin: '9956', qrToken: 'q-sms2' } })
-      await db.smsSubscription.create({ data: { personnelId: person2.id, targetPhone: '09120000009' } })
+      await db.smsRecipient.create({ data: { phonesJson: JSON.stringify(['09120000009']), onIn: true, onOut: true, watchMode: 'PERSONS', watchJson: JSON.stringify([person2.id]) } })
       await db.punchRecord.create({ data: { personId: person2.id, timestamp: TEHRAN(2026, 12, 8, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
       await enqueuePunchSmsCatchUp({ personId: person2.id, since: TEHRAN(2026, 12, 8, 0) })
       mockMode = 'fail'
@@ -197,11 +200,65 @@ async function main() {
     await runSection('۶. خاموش بودن سرویس: هیچ صف/ارسالی رخ نمی‌دهد', async () => {
       await db.setting.update({ where: { id: 'sms_enabled' }, data: { value: 'false' } })
       const person3 = await db.personnel.create({ data: { personnelCode: 'S300', firstName: 'سوم', lastName: 'تست', pin: '9957', qrToken: 'q-sms3' } })
-      await db.smsSubscription.create({ data: { personnelId: person3.id, targetPhone: '09120000008' } })
+      await db.smsRecipient.create({ data: { phonesJson: JSON.stringify(['09120000008']), onIn: true, onOut: true, watchMode: 'PERSONS', watchJson: JSON.stringify([person3.id]) } })
       await db.punchRecord.create({ data: { personId: person3.id, timestamp: TEHRAN(2026, 12, 9, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
       const r = await enqueuePunchSmsCatchUp({ personId: person3.id, since: TEHRAN(2026, 12, 9, 0) })
       const s = await dispatchSmsOutbox(new Date())
       check('با sms_enabled=false: صف خالی و dispatch کاری نمی‌کند', r.enqueued === 0 && s.due === 0)
+    })
+    await runSection('۷. گیرندهٔ چندشماره‌ای + دامنه‌های watch (SELF/DEPARTMENTS/ALL)', async () => {
+      await db.setting.update({ where: { id: 'sms_enabled' }, data: { value: 'true' } }).catch(() => db.setting.create({ data: { id: 'sms_enabled', value: 'true' } }))
+      // one recipient with MULTIPLE phones watching via DEPARTMENTS
+      const dept = await db.department.create({ data: { name: 'پیامک-دپارتمان' } })
+      const personA = await db.personnel.create({ data: { personnelCode: 'S400', firstName: 'چهارم', lastName: 'تست', pin: '9958', qrToken: 'q-s4', departmentId: dept.id } })
+      const userA = await db.user.create({ data: { username: 'watcher', passwordHash: 'x', role: 'EMPLOYEE', fullName: 'ناظر', personnelId: personA.id } })
+      await db.smsRecipient.create({ data: { userId: userA.id, phonesJson: JSON.stringify(['09121110001', '09121110002']), onIn: true, onOut: false, watchMode: 'DEPARTMENTS', watchJson: JSON.stringify([dept.id]) } })
+      await db.punchRecord.create({ data: { personId: personA.id, timestamp: TEHRAN(2026, 12, 10, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      await db.punchRecord.create({ data: { personId: personA.id, timestamp: TEHRAN(2026, 12, 10, 17), direction: 'AUTO', effectiveDirection: 'OUT', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const r = await enqueuePunchSmsCatchUp({ personId: personA.id, since: TEHRAN(2026, 12, 10, 0) })
+      check('گیرندهٔ چندشماره‌ای: ورود به هر دو شماره', r.enqueued === 2, JSON.stringify(r))
+      const bodies = await db.smsOutbox.findMany({ where: { phone: { in: ['09121110001', '09121110002'] } } })
+      check('هر دو شماره فقط ورود گرفتند (onOut=false)', bodies.length === 2 && bodies.every((b) => b.direction === 'IN'))
+      // watchMode SELF: a recipient user linked to their own person (its OWN
+      // person row — User.personnelId is unique)
+      const personSelf = await db.personnel.create({ data: { personnelCode: 'S402', firstName: 'ناظر', lastName: 'خود', pin: '9960', qrToken: 'q-s6' } })
+      const userSelf = await db.user.create({ data: { username: 'selfwatch', passwordHash: 'x', role: 'EMPLOYEE', fullName: 'خود', personnelId: personSelf.id } })
+      await db.smsRecipient.create({ data: { userId: userSelf.id, phonesJson: JSON.stringify(['09121110003']), onIn: true, onOut: true, watchMode: 'SELF', watchJson: '[]' } })
+      const personB = await db.personnel.create({ data: { personnelCode: 'S401', firstName: 'پنجم', lastName: 'تست', pin: '9959', qrToken: 'q-s5' } })
+      await db.punchRecord.create({ data: { personId: personB.id, timestamp: TEHRAN(2026, 12, 10, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const rB = await enqueuePunchSmsCatchUp({ personId: personB.id, since: TEHRAN(2026, 12, 10, 0) })
+      check('SELF فقط تردد شخص خودِ کاربر را می‌گیرد (غریبه پیام نمی‌گیرد)', rB.enqueued === 0, JSON.stringify(rB))
+      await db.punchRecord.create({ data: { personId: personSelf.id, timestamp: TEHRAN(2026, 12, 10, 9), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const rSelf = await enqueuePunchSmsCatchUp({ personId: personSelf.id, since: TEHRAN(2026, 12, 10, 0) })
+      check('SELF تردد شخصِ خودِ کاربر را می‌گیرد', rSelf.enqueued === 1, JSON.stringify(rSelf))
+    })
+
+    await runSection('۸. کلید API در سکون رمزنگاری می‌شود (readSmsApiKey)', async () => {
+      const { encryptSecret, isEncryptedSecret } = await import('../src/lib/secret-box')
+      const { readSmsApiKey } = await import('../src/lib/sms')
+      const enc = encryptSecret('TEST-KEY')
+      check('مقدار رمزشده با پیشوند enc:v1: ذخیره می‌شود', isEncryptedSecret(enc))
+      // the v1.10.0 write path: storing the key ENCRYPTS it first
+      await db.setting.update({ where: { id: 'sms_api_key' }, data: { value: enc } })
+      const rawRow = await db.setting.findUnique({ where: { id: 'sms_api_key' } })
+      check('DB خام مقدار enc:v1 دارد (متن خام کلید در DB نیست)', isEncryptedSecret(rawRow?.value ?? '') && !(rawRow?.value ?? '').includes('TEST-KEY'))
+      check('readSmsApiKey همان کلید را decrypt می‌کند', readSmsApiKey(rawRow?.value) === 'TEST-KEY')
+      check('readSmsApiKey مقدار legacy خام را عبور می‌دهد', readSmsApiKey('PLAIN-OLD') === 'PLAIN-OLD')
+      check('readSmsApiKey بدون کلید خالی برمی‌گرداند', readSmsApiKey(undefined) === '')
+    })
+
+    await runSection('۹. غلط املایی «پارس گرین» در UI + راهنمای متغیرها', async () => {
+      const { readFileSync } = await import('fs')
+      const ui = readFileSync(path.join(ROOT, 'src/components/app/settings-view.tsx'), 'utf-8')
+      check('UI دیگر «پارزگرین» ندارد', !ui.includes('پارزگرین'))
+      check('UI املای درست «پارس گرین» دارد', ui.includes('پارس گرین'))
+      const { renderSmsTemplate } = await import('../src/lib/sms')
+      const rendered = renderSmsTemplate('ورود {{firstName}} {{lastName}} {{time}} {{date}} {{direction}} {{device}} {{department}}', {
+        firstName: 'مریم', lastName: 'حسینی', time: '۰۸:۳۲', date: '۱۴۰۵/۰۹/۱۲', direction: 'ورود', device: 'د۱', department: 'فروش',
+      })
+      check('همهٔ متغیرهای راهنما واقعاً رندر می‌شوند', rendered === 'ورود مریم حسینی ۰۸:۳۲ ۱۴۰۵/۰۹/۱۲ ورود د۱ فروش')
+      check('متغیر ناشناخته عیناً باقی می‌ماند (بی‌صدا حذف نمی‌شود)', renderSmsTemplate('{{unknown}}', {}) === '{{unknown}}')
+      check('پیش‌فرض قالب ورود متغیرهای استاندارد را دارد', (await import('../src/lib/sms')).SMS_SETTING_DEFAULTS.sms_template_in.includes('{{firstName}}') && (await import('../src/lib/sms')).SMS_SETTING_DEFAULTS.sms_template_in.includes('{{time}}'))
     })
   } finally {
     await new Promise<void>((resolve) => mockServer.close(() => resolve()))
