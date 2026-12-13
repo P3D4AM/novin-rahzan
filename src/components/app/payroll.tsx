@@ -10,18 +10,21 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { SessionUser, Bootstrap, api, Person, full_name } from './types'
+import { SessionUser, Bootstrap, api, Person, full_name, hasPerm, AccessT } from './types'
 import { JalaliDatePicker, FA_MONTHS, faDigits, durationFa, gregKeyToJalali, jFormatFa } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
-import { Calculator, Loader2, Check, X, Undo2, Pencil, Lock, FileSpreadsheet, AlertTriangle, Info, Plus, RefreshCw, Printer, FilePen } from 'lucide-react'
+import { Calculator, Loader2, Check, X, Undo2, Pencil, Lock, FileSpreadsheet, AlertTriangle, Info, Plus, RefreshCw, Printer, FilePen, Trash2 } from 'lucide-react'
 
 /* ============================================================
- * v1.9.3 (§7) — payroll module: annual rules, per-person salary
- * profiles and payroll runs (periods & payslips). ADMIN+ only —
- * the API enforces the same boundary; salary data never reaches
- * lower roles.
+ * v1.9.3 (§7) / v1.10.0 (§2) — payroll module: annual rules,
+ * per-person salary profiles and payroll runs (periods & payslips).
+ * v1.10.0: every tab/action is permission-gated via boot.access
+ * (payroll.manage_rules / manage_profiles / view / compute /
+ * finalize / adjust / amend / export) — hiding is cosmetic only;
+ * the API re-checks every permission.
  * ============================================================ */
 
 const YEARS = [1403, 1404, 1405, 1406, 1407]
@@ -61,17 +64,24 @@ interface YearRuleRow {
   fetchedAt?: string | null; editedAt?: string | null
 }
 
-export function PayrollView({ user }: { boot: Bootstrap; user: SessionUser; reloadBoot: () => void }) {
+export function PayrollView({ user, boot }: { boot: Bootstrap; user: SessionUser; reloadBoot: () => void }) {
+  // v1.10.0 (§2): tab visibility is permission-driven — a custom role with
+  // only e.g. payroll.view sees just the runs tab; the default open tab is the
+  // first one the user may actually open.
+  const canRules = hasPerm(boot.access, 'payroll.manage_rules')
+  const canProfiles = hasPerm(boot.access, 'payroll.manage_profiles')
+  const canRuns = hasPerm(boot.access, 'payroll.view')
+  const defaultTab = canRules ? 'rules' : canProfiles ? 'profiles' : 'runs'
   return (
-    <Tabs defaultValue="rules" dir="rtl">
+    <Tabs defaultValue={defaultTab} dir="rtl">
       <TabsList className="mb-4 flex-wrap">
-        <TabsTrigger value="rules">قوانین سالانه</TabsTrigger>
-        <TabsTrigger value="profiles">پروفایل حقوقی پرسنل</TabsTrigger>
-        <TabsTrigger value="runs">دوره‌ها و فیش‌ها</TabsTrigger>
+        {canRules && <TabsTrigger value="rules">قوانین سالانه</TabsTrigger>}
+        {canProfiles && <TabsTrigger value="profiles">پروفایل حقوقی پرسنل</TabsTrigger>}
+        {canRuns && <TabsTrigger value="runs">دوره‌ها و فیش‌ها</TabsTrigger>}
       </TabsList>
-      <TabsContent value="rules"><RulesTab /></TabsContent>
-      <TabsContent value="profiles"><ProfilesTab /></TabsContent>
-      <TabsContent value="runs"><RunsTab user={user} /></TabsContent>
+      {canRules && <TabsContent value="rules"><RulesTab /></TabsContent>}
+      {canProfiles && <TabsContent value="profiles"><ProfilesTab /></TabsContent>}
+      {canRuns && <TabsContent value="runs"><RunsTab access={boot.access} /></TabsContent>}
     </Tabs>
   )
 }
@@ -542,6 +552,8 @@ function ProfilesTab() {
 interface RunSummary {
   id: string; jYear: number; jMonth: number; status: string; lineCount: number
   totalGross: number; totalDeductions: number; totalNet: number; adjustedCount: number
+  // v1.10.0 (§3): amendment counters — totalNet ALREADY includes APPROVED deltas
+  amendmentCount: number; approvedAmendmentCount: number
   finalizedAt?: string | null; finalizedBy?: string | null
 }
 
@@ -555,7 +567,26 @@ interface PayrollLineRow {
   personnel: { personnelCode: string; firstName: string; lastName: string; department?: { name: string } | null }
 }
 
-interface RunDetail { id: string; jYear: number; jMonth: number; status: string; lines: PayrollLineRow[] }
+/** v1.10.0 (§3): one adjustment row inside a PayrollAmendment (adjustmentsJson). */
+interface AmendmentAdjT {
+  kind: 'earning' | 'deduction'; key: string; label: string; amount: number
+  insuranceSubject?: boolean; taxSubject?: boolean
+}
+
+/** v1.10.0 (§3): PayrollAmendment — a correction on a FINALIZED line. The
+ *  original line is frozen; the APPROVED delta folds into the run totals. */
+interface PayrollAmendmentRow {
+  id: string; runId: string; personnelId: string; sourceLineId: string
+  adjustmentsJson: string; oldNetPay: number; newNetPay: number; reason: string
+  status: 'DRAFT' | 'APPROVED'; createdBy: string; createdAt: string
+  approvedBy?: string | null; approvedAt?: string | null
+  personnel?: { firstName: string; lastName: string; personnelCode: string } | null
+}
+
+interface RunDetail {
+  id: string; jYear: number; jMonth: number; status: string
+  lines: PayrollLineRow[]; amendments?: PayrollAmendmentRow[]
+}
 
 interface PayLineItem { key: string; label: string; formula: string; amount: number }
 
@@ -563,6 +594,15 @@ function parseLineItems(s: string | null | undefined): PayLineItem[] {
   try {
     const v = JSON.parse(s ?? '[]')
     return Array.isArray(v) ? (v as PayLineItem[]) : []
+  } catch {
+    return []
+  }
+}
+
+function parseAmendmentAdjustments(s: string | null | undefined): AmendmentAdjT[] {
+  try {
+    const v = JSON.parse(s ?? '[]')
+    return Array.isArray(v) ? (v as AmendmentAdjT[]) : []
   } catch {
     return []
   }
@@ -579,9 +619,29 @@ function lineWarnings(l: PayrollLineRow): string[] {
 
 const periodFa = (jy: number, jm: number) => faDigits(`${jy}/${String(jm).padStart(2, '0')}`)
 
-function RunsTab({ user }: { user: SessionUser }) {
+/** One repeater row of the «ثبت اصلاحیه» dialog (amend on a FINALIZED line). */
+interface AmendRowForm {
+  kind: 'earning' | 'deduction'; key: string; label: string; amount: string
+  insuranceSubject: boolean; taxSubject: boolean
+}
+const blankAmendRow = (): AmendRowForm => ({ kind: 'earning', key: '', label: '', amount: '', insuranceSubject: false, taxSubject: false })
+
+/** DRAFT=«پیش‌نویس» (yellow) / APPROVED=«تأییدشده» (green) pill for amendments. */
+const AMEND_STATUS_FA: Record<string, string> = { DRAFT: 'پیش‌نویس', APPROVED: 'تأییدشده' }
+const AMEND_STATUS_COLOR: Record<string, string> = {
+  DRAFT: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
+  APPROVED: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200',
+}
+
+function RunsTab({ access }: { access: AccessT }) {
   const { toast } = useToast()
-  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+  // v1.10.0 (§2): every action is permission-gated (hiding is cosmetic only —
+  // the API re-checks). Legacy isAdmin role-string checks are gone.
+  const canCompute = hasPerm(access, 'payroll.compute')
+  const canFinalize = hasPerm(access, 'payroll.finalize')
+  const canAdjust = hasPerm(access, 'payroll.adjust')
+  const canAmend = hasPerm(access, 'payroll.amend')
+  const canExport = hasPerm(access, 'payroll.export')
   const [runs, setRuns] = useState<RunSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
@@ -599,6 +659,15 @@ function RunsTab({ user }: { user: SessionUser }) {
   const [adjustOpen, setAdjustOpen] = useState(false)
   const [adjustForm, setAdjustForm] = useState({ kind: 'earning', label: '', amount: '', reason: '' })
   const [adjustBusy, setAdjustBusy] = useState(false)
+  // v1.10.0 (§3): amendment dialog (FINALIZED runs) + approve confirm + delete
+  const [amendOpen, setAmendOpen] = useState(false)
+  const [amendBusy, setAmendBusy] = useState(false)
+  const [amendTarget, setAmendTarget] = useState<PayrollLineRow | null>(null)
+  const [amendReason, setAmendReason] = useState('')
+  const [amendRows, setAmendRows] = useState<AmendRowForm[]>([blankAmendRow()])
+  const [approveTarget, setApproveTarget] = useState<PayrollAmendmentRow | null>(null)
+  const [approveBusy, setApproveBusy] = useState(false)
+  const [amendActionBusy, setAmendActionBusy] = useState(false)
 
   const loadRuns = async () => {
     setLoading(true)
@@ -699,15 +768,105 @@ function RunsTab({ user }: { user: SessionUser }) {
     } finally { setAdjustBusy(false) }
   }
 
-  const amendLine = async (lineId: string) => {
+  /* ---------------- v1.10.0 (§3): amendments on FINALIZED runs ---------------- */
+
+  /** Σ APPROVED (new − old) already recorded for one line — the server uses the
+   *  same rule for the amendment's oldNetPay, so the live preview matches it. */
+  const approvedDeltaForLine = (lineId: string): number =>
+    (run?.amendments ?? []).filter((a) => a.status === 'APPROVED' && a.sourceLineId === lineId)
+      .reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
+
+  const amendmentsForLine = (lineId: string): PayrollAmendmentRow[] =>
+    (run?.amendments ?? []).filter((a) => a.sourceLineId === lineId)
+
+  const updateAmendRow = (i: number, patch: Partial<AmendRowForm>) => {
+    setAmendRows((rows) => rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
+  }
+
+  const openAmendDialog = (line: PayrollLineRow) => {
+    setAmendTarget(line)
+    setAmendRows([blankAmendRow()])
+    setAmendReason('')
+    setAmendOpen(true)
+  }
+
+  const saveAmend = async () => {
+    if (!amendTarget) return
+    if (!amendReason.trim()) {
+      toast({ title: 'دلیل اصلاحیه الزامی است', variant: 'destructive' })
+      return
+    }
+    const rows = amendRows.filter((r) => r.key.trim() || r.label.trim() || r.amount.trim())
+    if (!rows.length) {
+      toast({ title: 'حداقل یک ردیف اصلاحیه لازم است', variant: 'destructive' })
+      return
+    }
+    for (const r of rows) {
+      const amt = Number(r.amount)
+      if (!r.key.trim() || !r.label.trim() || !Number.isFinite(amt) || amt <= 0) {
+        toast({ title: 'ردیف اصلاحیه ناقص است', description: 'هر ردیف باید کلید، عنوان و مبلغ مثبت (ریال) داشته باشد.', variant: 'destructive' })
+        return
+      }
+    }
+    setAmendBusy(true)
     try {
-      await api('/api/payroll/runs', { method: 'PUT', body: JSON.stringify({ action: 'amend', lineId }) })
-      setSlip(null)
-      if (run) await loadRun(run.id)
-      await loadRuns()
-      toast({ title: 'اصلاحیه صادر شد', description: 'فیش اصلاحی با قوانین و پروفایل فعلی بازمحاسبه و به دوره اضافه شد.' })
+      await api('/api/payroll/runs', {
+        method: 'PUT',
+        body: JSON.stringify({
+          action: 'amend', lineId: amendTarget.id,
+          adjustments: rows.map((r) => ({
+            kind: r.kind, key: r.key.trim(), label: r.label.trim(),
+            amount: Math.round(Number(r.amount)),
+            insuranceSubject: r.insuranceSubject, taxSubject: r.taxSubject,
+          })),
+          reason: amendReason.trim(),
+        }),
+      })
+      setAmendOpen(false)
+      await refreshRun()
+      toast({ title: 'اصلاحیه ثبت شد', description: 'اصلاحیه با وضعیت «پیش‌نویس» ثبت شد — پس از تأیید، اثر آن در جمع خالص مؤثر دوره اعمال می‌شود.' })
+    } catch (err) {
+      toast({ title: 'خطا در ثبت اصلاحیه', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setAmendBusy(false) }
+  }
+
+  const approveAmendment = async () => {
+    if (!approveTarget) return
+    setApproveBusy(true)
+    try {
+      await api('/api/payroll/runs', { method: 'PUT', body: JSON.stringify({ action: 'amend-approve', amendmentId: approveTarget.id }) })
+      setApproveTarget(null)
+      await refreshRun()
+      toast({ title: 'اصلاحیه تأیید شد', description: 'اثر اصلاحیه در جمع خالص مؤثر دوره اعمال شد.' })
     } catch (err) {
       toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setApproveBusy(false) }
+  }
+
+  const deleteAmendment = async (a: PayrollAmendmentRow) => {
+    if (!confirm('حذف این اصلاحیهٔ پیش‌نویس؟')) return
+    setAmendActionBusy(true)
+    try {
+      await api('/api/payroll/runs', { method: 'PUT', body: JSON.stringify({ action: 'amend-delete', amendmentId: a.id }) })
+      await refreshRun()
+      toast({ title: 'اصلاحیه حذف شد' })
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setAmendActionBusy(false) }
+  }
+
+  /** v1.10.0: delete a DRAFT run (payroll.compute) — FINALIZED is server-locked. */
+  const removeRun = async () => {
+    if (!run) return
+    if (!confirm(`حذف دورهٔ ${periodFa(run.jYear, run.jMonth)} و همهٔ فیش‌های آن؟ (دورهٔ نهایی‌شده حذف نمی‌شود)`)) return
+    try {
+      await api(`/api/payroll/runs?id=${run.id}`, { method: 'DELETE' })
+      setRun(null)
+      setSelectedRunId(null)
+      await loadRuns()
+      toast({ title: 'دوره حذف شد' })
+    } catch (err) {
+      toast({ title: 'خطا در حذف دوره', description: err instanceof Error ? err.message : '', variant: 'destructive' })
     }
   }
 
@@ -727,9 +886,11 @@ function RunsTab({ user }: { user: SessionUser }) {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <Button onClick={() => { setCalcForm({ jYear: 1405, jMonth: 1 }); setCalcOpen(true) }} className="gap-1.5">
-          <Calculator className="h-4 w-4" /> محاسبه دورهٔ جدید
-        </Button>
+        {canCompute && (
+          <Button onClick={() => { setCalcForm({ jYear: 1405, jMonth: 1 }); setCalcOpen(true) }} className="gap-1.5">
+            <Calculator className="h-4 w-4" /> محاسبه دورهٔ جدید
+          </Button>
+        )}
         <Button variant="outline" onClick={loadRuns} disabled={loading}><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} /></Button>
       </div>
 
@@ -752,9 +913,17 @@ function RunsTab({ user }: { user: SessionUser }) {
                   <TableRow key={r.id} className={`cursor-pointer ${selectedRunId === r.id ? 'bg-accent/50' : ''}`} onClick={() => loadRun(r.id)}>
                     <TableCell className="font-medium text-sm" dir="ltr">{periodFa(r.jYear, r.jMonth)}</TableCell>
                     <TableCell>
-                      <span className={`px-2 py-0.5 rounded-full text-[11px] ${r.status === 'FINALIZED' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'}`}>
-                        {r.status === 'FINALIZED' ? 'نهایی‌شده' : 'در پیش‌نویس'}
-                      </span>
+                      <div className="flex flex-col items-start gap-1">
+                        <span className={`px-2 py-0.5 rounded-full text-[11px] ${r.status === 'FINALIZED' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'}`}>
+                          {r.status === 'FINALIZED' ? 'نهایی‌شده' : 'در پیش‌نویس'}
+                        </span>
+                        {/* v1.10.0 (§3): per-run amendment counters (totalNet already includes APPROVED deltas) */}
+                        {r.amendmentCount > 0 && (
+                          <Badge variant="outline" className="text-[10px] font-normal whitespace-nowrap">
+                            اصلاحیه: {faDigits(r.amendmentCount)} ({faDigits(r.approvedAmendmentCount)} تأییدشده)
+                          </Badge>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell className="text-sm text-center">{faDigits(r.lineCount)}</TableCell>
                     <TableCell className="text-sm whitespace-nowrap">{rial(r.totalGross)} <span className="text-[10px] text-muted-foreground">ریال</span></TableCell>
@@ -774,77 +943,199 @@ function RunsTab({ user }: { user: SessionUser }) {
         runLoading ? (
           <div className="flex items-center justify-center py-10 text-muted-foreground text-sm gap-2"><Loader2 className="h-4 w-4 animate-spin" /> در حال بارگذاری دوره…</div>
         ) : run ? (
-          <Card>
-            <CardContent className="p-4 space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="secondary" dir="ltr">{periodFa(run.jYear, run.jMonth)}</Badge>
-                <span className={`px-2 py-0.5 rounded-full text-[11px] ${run.status === 'FINALIZED' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'}`}>
-                  {run.status === 'FINALIZED' ? 'نهایی‌شده' : 'در پیش‌نویس'}
-                </span>
-                <div className="flex-1" />
-                <Button variant="outline" size="sm" className="gap-1.5" disabled={run.status === 'FINALIZED'} onClick={() => computeRun(run.jYear, run.jMonth)}>
-                  <RefreshCw className="h-4 w-4" /> بازمحاسبه
-                </Button>
-                <Button size="sm" className="gap-1.5" disabled={run.status === 'FINALIZED'} onClick={() => setFinalizeOpen(true)}>
-                  <Lock className="h-4 w-4" /> نهایی‌سازی دوره
-                </Button>
-                <a href={`/api/payroll/export?runId=${run.id}`} title="خروجی Excel">
-                  <Button variant="outline" size="sm" className="gap-1.5"><FileSpreadsheet className="h-4 w-4" /> خروجی Excel</Button>
-                </a>
-              </div>
+          (() => {
+            // v1.10.0 (§3): effective total = Σ line netPay + Σ APPROVED deltas
+            const linesNet = run.lines.reduce((s, l) => s + l.netPay, 0)
+            const approvedDelta = (run.amendments ?? []).filter((a) => a.status === 'APPROVED')
+              .reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
+            const effectiveNet = linesNet + approvedDelta
+            // per-line «اصلاحیه» action only exists on a FINALIZED run (payroll.amend)
+            const showLineActions = canAmend && run.status === 'FINALIZED'
+            return (
+              <Card>
+                <CardContent className="p-4 space-y-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="secondary" dir="ltr">{periodFa(run.jYear, run.jMonth)}</Badge>
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] ${run.status === 'FINALIZED' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'}`}>
+                      {run.status === 'FINALIZED' ? 'نهایی‌شده' : 'در پیش‌نویس'}
+                    </span>
+                    <div className="flex-1" />
+                    {canCompute && run.status !== 'FINALIZED' && (
+                      <>
+                        <Button variant="outline" size="sm" className="gap-1.5" onClick={() => computeRun(run.jYear, run.jMonth)}>
+                          <RefreshCw className="h-4 w-4" /> بازمحاسبه
+                        </Button>
+                        <Button variant="outline" size="sm" className="gap-1.5 text-destructive hover:text-destructive" onClick={removeRun} title="حذف دورهٔ پیش‌نویس">
+                          <Trash2 className="h-4 w-4" /> حذف دوره
+                        </Button>
+                      </>
+                    )}
+                    {canFinalize && run.status !== 'FINALIZED' && (
+                      <Button size="sm" className="gap-1.5" onClick={() => setFinalizeOpen(true)}>
+                        <Lock className="h-4 w-4" /> نهایی‌سازی دوره
+                      </Button>
+                    )}
+                    {canExport && (
+                      <a href={`/api/payroll/export?runId=${run.id}`} title="خروجی Excel">
+                        <Button variant="outline" size="sm" className="gap-1.5"><FileSpreadsheet className="h-4 w-4" /> خروجی Excel</Button>
+                      </a>
+                    )}
+                  </div>
 
-              <div className="overflow-auto">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <SortableHead label="کد" sortKey="code" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
-                      <SortableHead label="نام" sortKey="name" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
-                      <TableHead className="hidden md:table-cell">دپارتمان</TableHead>
-                      <SortableHead label="روز حضور" sortKey="present" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} align="center" />
-                      <SortableHead label="روز غیبت" sortKey="absent" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} align="center" />
-                      <SortableHead label="مرخصی استعلاجی" sortKey="sick" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} align="center" />
-                      <SortableHead label="دقیقه اضافه‌کاری" sortKey="ot" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
-                      <SortableHead label="جمع مزایا" sortKey="gross" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
-                      <SortableHead label="جمع کسور" sortKey="deductions" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
-                      <SortableHead label="خالص" sortKey="net" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
-                      <TableHead>نشان‌ها</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {lineSort.sorted.map((l) => {
-                      const warns = lineWarnings(l)
-                      return (
-                        <TableRow key={l.id} className="cursor-pointer" onClick={() => setSlip(l)}>
-                          <TableCell dir="ltr" className="font-mono text-xs">{l.personnel.personnelCode}</TableCell>
-                          <TableCell className="font-medium text-sm">{full_name(l.personnel)}</TableCell>
-                          <TableCell className="hidden md:table-cell text-xs text-muted-foreground">{l.personnel.department?.name ?? '—'}</TableCell>
-                          <TableCell className="text-sm text-center">{faDigits(l.presentDays)}</TableCell>
-                          <TableCell className="text-sm text-center">{l.absentDays ? faDigits(l.absentDays) : '—'}</TableCell>
-                          <TableCell className="text-sm text-center">{l.leaveDaysSick ? faDigits(l.leaveDaysSick) : '—'}</TableCell>
-                          <TableCell className="text-sm">{durationFa(l.overtimeMinutes + l.holidayOvertimeMinutes)}</TableCell>
-                          <TableCell className="text-sm whitespace-nowrap">{rial(l.grossEarnings)}</TableCell>
-                          <TableCell className="text-sm whitespace-nowrap">{rial(l.totalDeductions)}</TableCell>
-                          <TableCell className="text-sm font-medium whitespace-nowrap">{rial(l.netPay)}</TableCell>
-                          <TableCell>
-                            <div className="flex items-center gap-1 flex-wrap">
-                              {l.adjusted && <Badge variant="outline" className="text-[10px]">اصلاح‌شده</Badge>}
-                              {l.amendedFromLineId && <Badge variant="outline" className="text-[10px] text-amber-700 dark:text-amber-300">اصلاحیه</Badge>}
-                              {warns.length > 0 && (
-                                <span title={warns.join(' | ')} className="inline-flex">
-                                  <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
-                                </span>
-                              )}
-                            </div>
-                          </TableCell>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                    <div className="rounded-md bg-muted/50 p-2">تعداد فیش: <b>{faDigits(run.lines.length)}</b></div>
+                    <div className="rounded-md bg-muted/50 p-2">جمع خالص فیش‌ها: <b dir="ltr">{rial(linesNet)}</b> <span className="text-[10px] text-muted-foreground">ریال</span></div>
+                    <div className={`rounded-md p-2 border ${approvedDelta !== 0 ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900' : 'bg-muted/50 border-transparent'}`}>
+                      جمع خالص مؤثر (با اصلاحیه‌های تأییدشده): <b dir="ltr">{rial(effectiveNet)}</b> <span className="text-[10px] text-muted-foreground">ریال</span>
+                    </div>
+                  </div>
+
+                  <div className="overflow-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <SortableHead label="کد" sortKey="code" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
+                          <SortableHead label="نام" sortKey="name" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
+                          <TableHead className="hidden md:table-cell">دپارتمان</TableHead>
+                          <SortableHead label="روز حضور" sortKey="present" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} align="center" />
+                          <SortableHead label="روز غیبت" sortKey="absent" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} align="center" />
+                          <SortableHead label="مرخصی استعلاجی" sortKey="sick" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} align="center" />
+                          <SortableHead label="دقیقه اضافه‌کاری" sortKey="ot" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
+                          <SortableHead label="جمع مزایا" sortKey="gross" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
+                          <SortableHead label="جمع کسور" sortKey="deductions" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
+                          <SortableHead label="خالص" sortKey="net" sortState={lineSort.sortState} onHeaderClick={lineSort.onHeaderClick} />
+                          <TableHead>نشان‌ها</TableHead>
+                          {showLineActions && <TableHead>عملیات</TableHead>}
                         </TableRow>
-                      )
-                    })}
-                    {lineSort.sorted.length === 0 && <TableRow><TableCell colSpan={11} className="text-center text-muted-foreground py-10">فیشی در این دوره نیست</TableCell></TableRow>}
-                  </TableBody>
-                </Table>
-              </div>
-            </CardContent>
-          </Card>
+                      </TableHeader>
+                      <TableBody>
+                        {lineSort.sorted.map((l) => {
+                          const warns = lineWarnings(l)
+                          const lineAmends = amendmentsForLine(l.id)
+                          return (
+                            <TableRow key={l.id} className="cursor-pointer" onClick={() => setSlip(l)}>
+                              <TableCell dir="ltr" className="font-mono text-xs">{l.personnel.personnelCode}</TableCell>
+                              <TableCell className="font-medium text-sm">{full_name(l.personnel)}</TableCell>
+                              <TableCell className="hidden md:table-cell text-xs text-muted-foreground">{l.personnel.department?.name ?? '—'}</TableCell>
+                              <TableCell className="text-sm text-center">{faDigits(l.presentDays)}</TableCell>
+                              <TableCell className="text-sm text-center">{l.absentDays ? faDigits(l.absentDays) : '—'}</TableCell>
+                              <TableCell className="text-sm text-center">{l.leaveDaysSick ? faDigits(l.leaveDaysSick) : '—'}</TableCell>
+                              <TableCell className="text-sm">{durationFa(l.overtimeMinutes + l.holidayOvertimeMinutes)}</TableCell>
+                              <TableCell className="text-sm whitespace-nowrap">{rial(l.grossEarnings)}</TableCell>
+                              <TableCell className="text-sm whitespace-nowrap">{rial(l.totalDeductions)}</TableCell>
+                              <TableCell className="text-sm font-medium whitespace-nowrap">{rial(l.netPay)}</TableCell>
+                              <TableCell>
+                                <div className="flex items-center gap-1 flex-wrap">
+                                  {l.adjusted && <Badge variant="outline" className="text-[10px]">اصلاح‌شده</Badge>}
+                                  {l.amendedFromLineId && <Badge variant="outline" className="text-[10px] text-amber-700 dark:text-amber-300">اصلاحیه</Badge>}
+                                  {lineAmends.length > 0 && (
+                                    <Badge variant="outline" className="text-[10px] text-amber-700 dark:text-amber-300" title="اصلاحیه‌های ثبت‌شدهٔ این فیش">{faDigits(lineAmends.length)} اصلاحیه</Badge>
+                                  )}
+                                  {warns.length > 0 && (
+                                    <span title={warns.join(' | ')} className="inline-flex">
+                                      <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+                                    </span>
+                                  )}
+                                </div>
+                              </TableCell>
+                              {showLineActions && (
+                                <TableCell onClick={(e) => e.stopPropagation()}>
+                                  <Button variant="outline" size="sm" className="h-7 gap-1 text-[11px]" onClick={() => openAmendDialog(l)} title="ثبت اصلاحیه برای این فیش نهایی‌شده">
+                                    <FileSpreadsheet className="h-3.5 w-3.5" /> اصلاحیه
+                                  </Button>
+                                </TableCell>
+                              )}
+                            </TableRow>
+                          )
+                        })}
+                        {lineSort.sorted.length === 0 && <TableRow><TableCell colSpan={showLineActions ? 12 : 11} className="text-center text-muted-foreground py-10">فیشی در این دوره نیست</TableCell></TableRow>}
+                      </TableBody>
+                    </Table>
+                  </div>
+
+                  {/* ---- v1.10.0 (§3): amendments of this run ---- */}
+                  {(run.amendments ?? []).length > 0 && (
+                    <div className="rounded-lg border p-3 space-y-2">
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                        اصلاحیه‌های دوره
+                        <Badge variant="secondary" className="text-[10px]">{faDigits((run.amendments ?? []).length)}</Badge>
+                        <span className="text-[10px] font-normal text-muted-foreground">فیش‌های دورهٔ نهایی‌شده تغییر نمی‌کنند — اثر اصلاحیه‌های تأییدشده در «جمع خالص مؤثر» اعمال می‌شود.</span>
+                      </div>
+                      <div className="overflow-auto">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>پرسنل</TableHead>
+                              <TableHead className="hidden lg:table-cell">ردیف‌های اصلاح</TableHead>
+                              <TableHead>دلیل</TableHead>
+                              <TableHead>وضعیت</TableHead>
+                              <TableHead>خالص (ریال)</TableHead>
+                              <TableHead className="hidden md:table-cell">ایجاد</TableHead>
+                              <TableHead className="hidden md:table-cell">تأیید</TableHead>
+                              {canAmend && <TableHead>عملیات</TableHead>}
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {(run.amendments ?? []).map((a) => {
+                              const adjs = parseAmendmentAdjustments(a.adjustmentsJson)
+                              const line = run.lines.find((li) => li.id === a.sourceLineId)
+                              const person = a.personnel ?? (line ? line.personnel : null)
+                              return (
+                                <TableRow key={a.id}>
+                                  <TableCell className="text-xs whitespace-nowrap">
+                                    {person ? (
+                                      <>{full_name(person)} <span className="text-muted-foreground" dir="ltr">({person.personnelCode})</span></>
+                                    ) : '—'}
+                                  </TableCell>
+                                  <TableCell className="hidden lg:table-cell text-xs max-w-52">
+                                    {adjs.length ? (
+                                      <span title={adjs.map((x) => `${x.label} (${x.kind === 'earning' ? 'مزایا' : 'کسور'}): ${faDigits(x.amount)} ریال${x.insuranceSubject ? ' · مشمول بیمه' : ''}${x.taxSubject ? ' · مشمول مالیات' : ''}`).join(' | ')}>
+                                        {adjs.map((x) => `${x.label} ${x.kind === 'earning' ? '+' : '−'}${faDigits(x.amount)}`).join(' · ')}
+                                      </span>
+                                    ) : '—'}
+                                  </TableCell>
+                                  <TableCell className="text-xs max-w-52">{a.reason}</TableCell>
+                                  <TableCell>
+                                    <span className={`px-2 py-0.5 rounded-full text-[11px] whitespace-nowrap ${AMEND_STATUS_COLOR[a.status] ?? 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300'}`}>
+                                      {AMEND_STATUS_FA[a.status] ?? a.status}
+                                    </span>
+                                  </TableCell>
+                                  <TableCell className="text-xs whitespace-nowrap" dir="ltr">{rial(a.oldNetPay)} → {rial(a.newNetPay)}</TableCell>
+                                  <TableCell className="hidden md:table-cell text-xs text-muted-foreground whitespace-nowrap">
+                                    <div>{a.createdBy ?? '—'}</div>
+                                    <div>{a.createdAt ? jFormatFa(a.createdAt) : '—'}</div>
+                                  </TableCell>
+                                  <TableCell className="hidden md:table-cell text-xs text-muted-foreground whitespace-nowrap">
+                                    {a.status === 'APPROVED' ? (
+                                      <><div>{a.approvedBy ?? '—'}</div><div>{a.approvedAt ? jFormatFa(a.approvedAt) : '—'}</div></>
+                                    ) : '—'}
+                                  </TableCell>
+                                  {canAmend && (
+                                    <TableCell>
+                                      {a.status === 'DRAFT' ? (
+                                        <div className="flex gap-1">
+                                          <Button variant="outline" size="sm" className="h-7 gap-1 text-emerald-600 hover:text-emerald-600" onClick={() => setApproveTarget(a)} title="تأیید اصلاحیه">
+                                            <Check className="h-3.5 w-3.5" /> تأیید
+                                          </Button>
+                                          <Button variant="outline" size="sm" className="h-7 gap-1 text-destructive hover:text-destructive" onClick={() => deleteAmendment(a)} disabled={amendActionBusy} title="حذف پیش‌نویس">
+                                            <Trash2 className="h-3.5 w-3.5" /> حذف
+                                          </Button>
+                                        </div>
+                                      ) : <span className="text-xs text-muted-foreground">—</span>}
+                                    </TableCell>
+                                  )}
+                                </TableRow>
+                              )
+                            })}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            )
+          })()
         ) : null
       )}
 
@@ -895,6 +1186,7 @@ function RunsTab({ user }: { user: SessionUser }) {
             const earnings = parseLineItems(slip.earningsJson)
             const deductions = parseLineItems(slip.deductionsJson)
             const warns = lineWarnings(slip)
+            const slipAmends = amendmentsForLine(slip.id)
             return (
               <>
                 <DialogHeader>
@@ -904,6 +1196,7 @@ function RunsTab({ user }: { user: SessionUser }) {
                     {run && <Badge variant="secondary" className="text-[10px]" dir="ltr">{periodFa(run.jYear, run.jMonth)}</Badge>}
                     {slip.adjusted && <Badge variant="outline" className="text-[10px]">اصلاح‌شده</Badge>}
                     {slip.amendedFromLineId && <Badge variant="outline" className="text-[10px] text-amber-700 dark:text-amber-300">اصلاحیه</Badge>}
+                    {slipAmends.length > 0 && <Badge variant="outline" className="text-[10px] text-amber-700 dark:text-amber-300">{faDigits(slipAmends.length)} اصلاحیه</Badge>}
                   </DialogTitle>
                 </DialogHeader>
                 <div className="space-y-3 text-sm">
@@ -955,16 +1248,42 @@ function RunsTab({ user }: { user: SessionUser }) {
                     <span className="font-medium">خالص پرداختی</span>
                     <span className="font-bold" dir="ltr">{rial(slip.netPay)} ریال</span>
                   </div>
+                  {/* v1.10.0 (§3): this person's amendments shown inline (frozen line + corrections) */}
+                  {slipAmends.length > 0 && (
+                    <div className="rounded-md border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/40 p-2.5 space-y-1.5">
+                      <div className="text-xs font-semibold text-amber-800 dark:text-amber-200">اصلاحیه‌های این فیش</div>
+                      {slipAmends.map((a) => {
+                        const adjs = parseAmendmentAdjustments(a.adjustmentsJson)
+                        return (
+                          <div key={a.id} className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] whitespace-nowrap ${AMEND_STATUS_COLOR[a.status] ?? ''}`}>
+                              {AMEND_STATUS_FA[a.status] ?? a.status}
+                            </span>
+                            <span className="max-w-56 truncate" title={a.reason}>{a.reason}</span>
+                            <span className="text-muted-foreground truncate max-w-44" title={adjs.map((x) => `${x.label}: ${faDigits(x.amount)} ریال`).join(' · ')}>
+                              {adjs.map((x) => `${x.label} ${x.kind === 'earning' ? '+' : '−'}${faDigits(x.amount)}`).join(' · ')}
+                            </span>
+                            <span dir="ltr" className="font-medium">{rial(a.oldNetPay)} → {rial(a.newNetPay)} ریال</span>
+                            {a.status === 'DRAFT' && canAmend && (
+                              <Button variant="outline" size="sm" className="h-6 gap-1 text-[10px] text-emerald-600 hover:text-emerald-600" onClick={() => setApproveTarget(a)}><Check className="h-3 w-3" /> تأیید</Button>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
                 <DialogFooter className="flex-wrap gap-2">
                   <Button variant="outline" onClick={() => window.print()} className="gap-1.5"><Printer className="h-4 w-4" /> چاپ فیش</Button>
-                  {isAdmin && (
+                  {/* v1.10.0: direct adjust only on DRAFT runs (server rejects FINALIZED with 400) */}
+                  {canAdjust && run?.status !== 'FINALIZED' && (
                     <Button variant="outline" onClick={() => { setAdjustForm({ kind: 'earning', label: '', amount: '', reason: '' }); setAdjustOpen(true) }} className="gap-1.5">
                       <FilePen className="h-4 w-4" /> اصلاح دستی
                     </Button>
                   )}
-                  {run?.status === 'FINALIZED' && (
-                    <Button onClick={() => amendLine(slip.id)} className="gap-1.5"><FileSpreadsheet className="h-4 w-4" /> اصلاحیه</Button>
+                  {/* v1.10.0: FINALIZED → the amendment path (payroll.amend) */}
+                  {canAmend && run?.status === 'FINALIZED' && (
+                    <Button onClick={() => openAmendDialog(slip)} className="gap-1.5"><FileSpreadsheet className="h-4 w-4" /> ثبت اصلاحیه</Button>
                   )}
                 </DialogFooter>
               </>
@@ -995,6 +1314,122 @@ function RunsTab({ user }: { user: SessionUser }) {
           <DialogFooter>
             <Button variant="outline" onClick={() => setAdjustOpen(false)}>انصراف</Button>
             <Button onClick={saveAdjust} disabled={adjustBusy}>{adjustBusy && <Loader2 className="h-4 w-4 animate-spin" />} ثبت اصلاح</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---- v1.10.0 (§3): amendment dialog (FINALIZED run, payroll.amend) ---- */}
+      <Dialog open={amendOpen} onOpenChange={setAmendOpen}>
+        <DialogContent dir="rtl" className="max-w-xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex flex-wrap items-center gap-2">
+              ثبت اصلاحیه
+              {amendTarget && (
+                <>
+                  <span>{full_name(amendTarget.personnel)}</span>
+                  <Badge variant="secondary" className="text-[10px]" dir="ltr">{amendTarget.personnel.personnelCode}</Badge>
+                  {run && <Badge variant="secondary" className="text-[10px]" dir="ltr">{periodFa(run.jYear, run.jMonth)}</Badge>}
+                </>
+              )}
+            </DialogTitle>
+          </DialogHeader>
+          {amendTarget && (() => {
+            // the SAME oldNet rule as the server: frozen line + prior APPROVED deltas
+            const oldNet = amendTarget.netPay + approvedDeltaForLine(amendTarget.id)
+            const delta = amendRows.reduce((s, r) => {
+              const amt = Number(r.amount)
+              if (!r.key.trim() || !r.label.trim() || !Number.isFinite(amt) || amt <= 0) return s
+              return s + (r.kind === 'earning' ? amt : -amt)
+            }, 0)
+            return (
+              <div className="space-y-3">
+                <p className="text-xs text-muted-foreground leading-6">
+                  این دوره نهایی شده است؛ فیش اصلی تغییری نمی‌کند. اصلاحیه با وضعیت «پیش‌نویس» ثبت می‌شود و پس از تأیید، اثر آن در «جمع خالص مؤثر» دوره اعمال می‌شود.
+                </p>
+                {amendRows.map((row, i) => (
+                  <div key={i} className="rounded-lg border p-2.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-muted-foreground">ردیف {faDigits(i + 1)}</span>
+                      {amendRows.length > 1 && (
+                        <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive" onClick={() => setAmendRows(amendRows.filter((_, j) => j !== i))} aria-label={`حذف ردیف ${i + 1}`}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-xs">نوع</Label>
+                        <Select value={row.kind} onValueChange={(v) => updateAmendRow(i, { kind: v === 'deduction' ? 'deduction' : 'earning' })}>
+                          <SelectTrigger><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="earning">مزایا (افزودن)</SelectItem>
+                            <SelectItem value="deduction">کسورات (کم کردن)</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">کلید (لاتین) *</Label>
+                        <Input dir="ltr" value={row.key} onChange={(e) => updateAmendRow(i, { key: e.target.value })} placeholder="مثلاً bonus" />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">عنوان *</Label>
+                        <Input value={row.label} onChange={(e) => updateAmendRow(i, { label: e.target.value })} placeholder="مثلاً پاداش" />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">مبلغ (ریال، عدد مثبت) *</Label>
+                        <Input dir="ltr" type="number" min="1" value={row.amount} onChange={(e) => updateAmendRow(i, { amount: e.target.value })} />
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-4">
+                      <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                        <Checkbox checked={row.insuranceSubject} onCheckedChange={(v) => updateAmendRow(i, { insuranceSubject: v === true })} /> مشمول بیمه
+                      </label>
+                      <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                        <Checkbox checked={row.taxSubject} onCheckedChange={(v) => updateAmendRow(i, { taxSubject: v === true })} /> مشمول مالیات
+                      </label>
+                    </div>
+                  </div>
+                ))}
+                <Button variant="outline" size="sm" onClick={() => setAmendRows([...amendRows, blankAmendRow()])} className="gap-1">
+                  <Plus className="h-3.5 w-3.5" /> ردیف جدید
+                </Button>
+                <div className="space-y-1.5">
+                  <Label>دلیل اصلاحیه (الزامی) *</Label>
+                  <Textarea rows={2} value={amendReason} onChange={(e) => setAmendReason(e.target.value)} placeholder="مثلاً پاداش پایان سالکار طبق نامهٔ مدیریت" />
+                </div>
+                <div className="rounded-md bg-muted/50 p-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <span>خالص فعلی: <b dir="ltr">{rial(oldNet)}</b> <span className="text-[10px] text-muted-foreground">ریال</span></span>
+                  <span>
+                    خالص جدید: <b dir="ltr" className={delta < 0 ? 'text-red-600' : 'text-emerald-700 dark:text-emerald-400'}>{rial(oldNet + delta)}</b> <span className="text-[10px] text-muted-foreground">ریال</span>
+                    {delta !== 0 && <span className={`mr-1 ${delta > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600'}`}>({delta > 0 ? '+' : '−'}{faDigits(Math.abs(delta))})</span>}
+                  </span>
+                </div>
+              </div>
+            )
+          })()}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAmendOpen(false)}>انصراف</Button>
+            <Button onClick={saveAmend} disabled={amendBusy}>{amendBusy && <Loader2 className="h-4 w-4 animate-spin" />} ثبت اصلاحیه</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ---- v1.10.0 (§3): amendment approve confirm ---- */}
+      <Dialog open={!!approveTarget} onOpenChange={(o) => !o && setApproveTarget(null)}>
+        <DialogContent dir="rtl" className="max-w-sm">
+          <DialogHeader><DialogTitle>تأیید اصلاحیه</DialogTitle></DialogHeader>
+          {approveTarget && (() => {
+            const person = approveTarget.personnel ?? run?.lines.find((l) => l.id === approveTarget.sourceLineId)?.personnel ?? null
+            return (
+              <p className="text-sm leading-6">
+                اصلاحیهٔ {person ? <b>{full_name(person)}</b> : 'این فیش'} با اثر <b dir="ltr">{rial(approveTarget.oldNetPay)} → {rial(approveTarget.newNetPay)}</b> ریال تأیید شود؟
+                پس از تأیید، اثر آن در «جمع خالص مؤثر» دوره اعمال می‌شود و اصلاحیه قابل حذف نیست.
+              </p>
+            )
+          })()}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setApproveTarget(null)}>انصراف</Button>
+            <Button onClick={approveAmendment} disabled={approveBusy} className="gap-1.5">{approveBusy && <Loader2 className="h-4 w-4 animate-spin" />} <Check className="h-4 w-4" /> تأیید</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

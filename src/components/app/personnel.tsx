@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Label } from '@/components/ui/label'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Switch } from '@/components/ui/switch'
-import { SessionUser, Bootstrap, api, Person, full_name, STATUS_COLOR } from './types'
+import { SessionUser, Bootstrap, api, Person, full_name, STATUS_COLOR, hasPerm } from './types'
 import { JalaliDateInput } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
@@ -36,7 +36,16 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
   const [importOpen, setImportOpen] = useState(false)
   const [importing, setImporting] = useState(false)
   const { toast } = useToast()
-  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+  // v1.10.0 (§2): permission sweep — the API re-checks every mutation:
+  //   personnel.create/edit/delete/export · import.run (ورود از Excel)
+  //   personnel.view_sensitive → کد ملی/موبایل/نشانی (masked server-side otherwise)
+  const access = boot.access
+  const canCreate = hasPerm(access, 'personnel.create')
+  const canEdit = hasPerm(access, 'personnel.edit')
+  const canDelete = hasPerm(access, 'personnel.delete')
+  const canExport = hasPerm(access, 'personnel.export')
+  const canImport = hasPerm(access, 'import.run')
+  const canSensitive = hasPerm(access, 'personnel.view_sensitive')
 
   const load = async () => {
     const res = await api<{ personnel: Person[] }>(`/api/personnel?q=${encodeURIComponent(q)}&departmentId=${dept === 'all' ? '' : dept}`)
@@ -66,7 +75,7 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
     }
     setSaving(true)
     try {
-      const payload = {
+      const payload: Record<string, unknown> = {
         ...form,
         departmentId: form.departmentId || null,
         jobTitleId: form.jobTitleId || null,
@@ -80,6 +89,13 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
         phone: form.phone || null,
         email: form.email || null,
         pin: form.pin || undefined,
+      }
+      // v1.10.0 (§2): for a user WITHOUT personnel.view_sensitive the API
+      // returns nationalId/phone as undefined — sending the empty form values
+      // would null out the STORED data. Never send fields we cannot see.
+      if (!canSensitive) {
+        delete payload.nationalId
+        delete payload.phone
       }
       if (editing) {
         await api(`/api/personnel/${editing.id}`, { method: 'PUT', body: JSON.stringify(payload) })
@@ -174,13 +190,22 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
               {boot.departments.map((d) => <SelectItem key={d.id} value={d.id}>{d.name}</SelectItem>)}
             </SelectContent>
           </Select>
-          {isAdmin && (
-            <>
-              <Button onClick={openNew} className="gap-1.5"><Plus className="h-4 w-4" /> پرسنل جدید</Button>
-              <Button variant="outline" onClick={() => setImportOpen(true)} className="gap-1.5"><Upload className="h-4 w-4" /> ورود از Excel</Button>
-            </>
+          {canCreate && (
+            <Button onClick={openNew} className="gap-1.5"><Plus className="h-4 w-4" /> پرسنل جدید</Button>
           )}
-          <Button variant="outline" onClick={exportExcel} className="gap-1.5"><Download className="h-4 w-4" /> خروجی Excel</Button>
+          {canImport && (
+            <Button variant="outline" onClick={() => setImportOpen(true)} className="gap-1.5"><Upload className="h-4 w-4" /> ورود از Excel</Button>
+          )}
+          {canExport && (
+            <Button variant="outline" onClick={exportExcel} className="gap-1.5"><Download className="h-4 w-4" /> خروجی Excel</Button>
+          )}
+          {/* v1.10.0 (§2): the API masks کد ملی/موبایل/نشانی without view_sensitive —
+              one hint chip explains the empty cells (masking is uniform per role). */}
+          {!canSensitive && (
+            <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground" title="برای مشاهدهٔ کد ملی، موبایل و نشانی، مجوز «مشاهدهٔ کد ملی/تلفن پرسنل» لازم است.">
+              اطلاعات حساس مخفی است
+            </Badge>
+          )}
         </div>
 
         <Card>
@@ -196,7 +221,7 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
                     <TableHead className="hidden lg:table-cell">شیفت</TableHead>
                     <SortableHead label="موبایل" sortKey="phone" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden sm:table-cell" />
                     <SortableHead label="وضعیت" sortKey="status" sortState={sortState} onHeaderClick={onHeaderClick} />
-                    {isAdmin && <TableHead>عملیات</TableHead>}
+                    {(canEdit || canDelete) && <TableHead>عملیات</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -220,18 +245,18 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
                           {p.status === 'ACTIVE' ? 'فعال' : p.status === 'TERMINATED' ? 'قطع همکاری' : 'غیرفعال'}
                         </span>
                       </TableCell>
-                      {isAdmin && (
+                      {(canEdit || canDelete) && (
                         <TableCell onClick={(e) => e.stopPropagation()}>
                           <div className="flex gap-1">
-                            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEdit(p)}><Pencil className="h-4 w-4" /></Button>
-                            <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => remove(p)}><Trash2 className="h-4 w-4" /></Button>
+                            {canEdit && <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEdit(p)} title="ویرایش پرسنل"><Pencil className="h-4 w-4" /></Button>}
+                            {canDelete && <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => remove(p)} title="حذف پرسنل"><Trash2 className="h-4 w-4" /></Button>}
                           </div>
                         </TableCell>
                       )}
                     </TableRow>
                   ))}
                   {sorted.length === 0 && (
-                    <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-10">موردی یافت نشد</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={(canEdit || canDelete) ? 8 : 7} className="text-center text-muted-foreground py-10">موردی یافت نشد</TableCell></TableRow>
                   )}
                 </TableBody>
               </Table>
@@ -250,12 +275,15 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
           <DialogHeader>
             <DialogTitle>{editing ? `ویرایش ${full_name(editing)}` : 'پرونده پرسنلی جدید'}</DialogTitle>
           </DialogHeader>
+          {!canEdit && (
+            <p className="text-xs text-muted-foreground">شما دسترسی ویرایش پرسنل ندارید — پرونده فقط برای مشاهده باز شده است.</p>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5"><Label>کد پرسنلی *</Label><Input dir="ltr" value={form.personnelCode} onChange={(e) => setForm({ ...form, personnelCode: e.target.value })} /></div>
             <div className="space-y-1.5"><Label>پین کیشی (۴ رقم)</Label><Input dir="ltr" maxLength={4} value={form.pin} onChange={(e) => setForm({ ...form, pin: e.target.value.replace(/\D/g, '') })} placeholder="مثلاً 1234" /></div>
             <div className="space-y-1.5"><Label>نام *</Label><Input value={form.firstName} onChange={(e) => setForm({ ...form, firstName: e.target.value })} /></div>
             <div className="space-y-1.5"><Label>نام خانوادگی *</Label><Input value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} /></div>
-            <div className="space-y-1.5"><Label>کد ملی</Label><Input dir="ltr" value={form.nationalId} onChange={(e) => setForm({ ...form, nationalId: e.target.value })} /></div>
+            <div className="space-y-1.5"><Label>کد ملی {!canSensitive && <span className="text-[10px] text-muted-foreground">(مخفی — بدون تغییر می‌ماند)</span>}</Label><Input dir="ltr" value={form.nationalId} onChange={(e) => setForm({ ...form, nationalId: e.target.value })} disabled={!canSensitive} /></div>
             <div className="space-y-1.5"><Label>نام پدر</Label><Input value={form.fatherName} onChange={(e) => setForm({ ...form, fatherName: e.target.value })} /></div>
             <div className="space-y-1.5">
               <Label>جنسیت</Label>
@@ -265,7 +293,7 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
               </Select>
             </div>
             <div className="space-y-1.5"><Label>تاریخ تولد (شمسی)</Label><JalaliDateInput value={form.birthDate} onChange={(v) => setForm({ ...form, birthDate: v })} /></div>
-            <div className="space-y-1.5"><Label>موبایل</Label><Input dir="ltr" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></div>
+            <div className="space-y-1.5"><Label>موبایل {!canSensitive && <span className="text-[10px] text-muted-foreground">(مخفی — بدون تغییر می‌ماند)</span>}</Label><Input dir="ltr" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} disabled={!canSensitive} /></div>
             <div className="space-y-1.5"><Label>ایمیل</Label><Input dir="ltr" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></div>
             <div className="space-y-1.5">
               <Label>دپارتمان</Label>
@@ -324,7 +352,7 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDialogOpen(false)}>انصراف</Button>
-            <Button onClick={save} disabled={saving}>{saving && <Loader2 className="h-4 w-4 animate-spin" />} ذخیره</Button>
+            <Button onClick={save} disabled={saving || !canEdit}>{saving && <Loader2 className="h-4 w-4 animate-spin" />} ذخیره</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -349,6 +377,8 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
 function OrgManager({ boot, reloadBoot, deptCounts }: { boot: Bootstrap; reloadBoot: () => void; deptCounts: Array<[string, number]> }) {
   const { toast } = useToast()
   const [newName, setNewName] = useState('')
+  // v1.10.0 (§2): /api/org mutations require org.manage — the view (list) stays
+  const canManage = hasPerm(boot.access, 'org.manage')
 
   const add = async (type: 'dept' | 'job' | 'emptype') => {
     if (!newName.trim()) return
@@ -388,20 +418,24 @@ function OrgManager({ boot, reloadBoot, deptCounts }: { boot: Bootstrap; reloadB
               <CardTitle className="text-base flex items-center gap-2"><Icon className="h-4 w-4 text-primary" /> {s.title}</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="flex gap-2">
-                <Input placeholder={`نام ${s.title}…`} value={newName} onChange={(e) => setNewName(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && add(s.type)} />
-                <Button size="icon" onClick={() => add(s.type)}><Plus className="h-4 w-4" /></Button>
-              </div>
+              {canManage && (
+                <div className="flex gap-2">
+                  <Input placeholder={`نام ${s.title}…`} value={newName} onChange={(e) => setNewName(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && add(s.type)} />
+                  <Button size="icon" onClick={() => add(s.type)}><Plus className="h-4 w-4" /></Button>
+                </div>
+              )}
               <div className="max-h-72 overflow-y-auto space-y-1">
                 {s.items.map((item) => {
                   const count = s.type === 'dept' ? deptCounts.find(([n]) => n === item.name)?.[1] : undefined
                   return (
                     <div key={item.id} className="flex items-center justify-between p-2 rounded-lg bg-muted/40 text-sm">
                       <span className="truncate">{item.name}{count ? <Badge variant="secondary" className="mr-2 text-[10px]">{count} نفر</Badge> : null}</span>
-                      <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => remove(s.type, item.id)}>
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      {canManage && (
+                        <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => remove(s.type, item.id)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
                     </div>
                   )
                 })}

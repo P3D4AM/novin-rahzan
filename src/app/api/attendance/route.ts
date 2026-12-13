@@ -29,10 +29,12 @@ export async function GET(req: NextRequest) {
     // ---- v1.10.0 (§5): server-side late/early-leave filters (full data, not page) ----
     const late = sp.get('late') // '1' = only days with late; '0' = only days without
     const early = sp.get('early') // '1' = only days with تعجیل; '0' = only days without
+    const review = sp.get('review') // '1' = only review-needed days
     const where: Record<string, unknown> = {
       date: { gte: from, lte: to },
       ...(late === '1' ? { lateMinutes: { gt: 0 } } : late === '0' ? { lateMinutes: 0 } : {}),
       ...(early === '1' ? { earlyLeaveMinutes: { gt: 0 } } : early === '0' ? { earlyLeaveMinutes: 0 } : {}),
+      ...(review === '1' ? { reviewStatus: 'NEEDED' } : {}),
     }
     if (status) where.status = status
 

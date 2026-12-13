@@ -12,7 +12,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { SessionUser, Bootstrap, api, DeviceT } from './types'
+import { SessionUser, Bootstrap, api, DeviceT, hasPerm } from './types'
 import { faDigits, faTime } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
@@ -44,6 +44,17 @@ interface GatewayStatus {
 }
 
 export function DevicesView({ user, boot, reloadBoot }: Props) {
+  // v1.10.0 (§2): permission sweep — the role-string days are gone. Hiding is
+  // cosmetic only; every /api/devices mutation re-checks server-side:
+  //   devices.manage → create/edit/delete + test/users/gateway (server PATCH)
+  //   devices.sync   → دانلود/همگام‌سازی ترددها
+  //   devices.logs   → تاریخچهٔ عملیات tab
+  //   import.run     → ورود داده از فایل (/api/import)
+  const access = boot.access
+  const canManage = hasPerm(access, 'devices.manage')
+  const canSync = hasPerm(access, 'devices.sync')
+  const canLogs = hasPerm(access, 'devices.logs')
+  const canImport = hasPerm(access, 'import.run')
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<DeviceT | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -97,7 +108,7 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
       setBridgeSvc(res.bridge ?? null)
     } catch { setBridgeSvc(null) }
   }
-  useEffect(() => { loadLogs(); loadGateway(); loadBridgeStatus() }, [])
+  useEffect(() => { loadLogs(); if (canManage) loadGateway(); loadBridgeStatus() }, [])
 
   const openNew = () => { setEditing(null); setForm({ ...blank }); setOpen(true) }
   const openEdit = (d: DeviceT) => {
@@ -221,18 +232,21 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
     <Tabs defaultValue="devices" dir="rtl">
       <TabsList className="mb-4">
         <TabsTrigger value="devices">دستگاه‌ها</TabsTrigger>
-        <TabsTrigger value="import">ورود داده از فایل</TabsTrigger>
-        <TabsTrigger value="logs">تاریخچه عملیات</TabsTrigger>
+        {canImport && <TabsTrigger value="import">ورود داده از فایل</TabsTrigger>}
+        {canLogs && <TabsTrigger value="logs">تاریخچه عملیات</TabsTrigger>}
       </TabsList>
 
       <TabsContent value="devices" className="space-y-4">
         <div className="flex flex-wrap gap-2">
-          <Button onClick={openNew} className="gap-1.5"><Plus className="h-4 w-4" /> دستگاه جدید</Button>
-          <Button variant="outline" onClick={() => setImportOpen(true)} className="gap-1.5"><Upload className="h-4 w-4" /> ورود سریع از فایل</Button>
-          <Button variant="outline" onClick={loadGateway} className="gap-1.5"><Activity className="h-4 w-4" /> وضعیت گیت‌وی</Button>
+          {canManage && <Button onClick={openNew} className="gap-1.5"><Plus className="h-4 w-4" /> دستگاه جدید</Button>}
+          {canImport && <Button variant="outline" onClick={() => setImportOpen(true)} className="gap-1.5"><Upload className="h-4 w-4" /> ورود سریع از فایل</Button>}
+          {canManage && <Button variant="outline" onClick={loadGateway} className="gap-1.5"><Activity className="h-4 w-4" /> وضعیت گیت‌وی</Button>}
         </div>
 
-        {/* Novin Pardaz push gateway status */}
+        {/* Novin Pardaz push gateway status — the status itself is a
+            devices.manage-gated PATCH, so the card is only rendered for
+            managers (others would stare at an eternal spinner). */}
+        {canManage && (
         <Card className={gateway?.running ? 'border-emerald-400' : 'border-amber-400'}>
           <CardHeader className="pb-2">
             <CardTitle className="text-base flex items-center gap-2">
@@ -269,6 +283,7 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
             </div>
           </CardContent>
         </Card>
+        )}
 
         {boot.devices.some((d) => d.type === 'NOVIN_NP' && d.protocolFamily === 'FKATTEND') && (
           <div className="flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-sm">
@@ -346,29 +361,33 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
                 {d.type === 'NOVIN_NP' ? (
                   <div className="space-y-2 pt-1">
                     <div className="flex flex-wrap gap-1.5">
-                      <Button size="sm" variant="outline" onClick={() => action(d.id, 'test')} disabled={busy !== null} className="gap-1">
-                        {busy === `${d.id}:test` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />} تست اتصال
-                      </Button>
+                      {canManage && (
+                        <Button size="sm" variant="outline" onClick={() => action(d.id, 'test')} disabled={busy !== null} className="gap-1">
+                          {busy === `${d.id}:test` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />} تست اتصال
+                        </Button>
+                      )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Select value={syncDays[d.id] ?? 'auto'} onValueChange={(v) => setSyncDays({ ...syncDays, [d.id]: v })}>
-                        <SelectTrigger className="h-8 w-[170px] text-xs"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="auto" className="text-xs">ادامه از آخرین دریافت</SelectItem>
-                          <SelectItem value="1" className="text-xs">۱ روز اخیر</SelectItem>
-                          <SelectItem value="3" className="text-xs">۳ روز اخیر</SelectItem>
-                          <SelectItem value="7" className="text-xs">۷ روز اخیر</SelectItem>
-                          <SelectItem value="14" className="text-xs">۱۴ روز اخیر</SelectItem>
-                          <SelectItem value="30" className="text-xs">۳۰ روز اخیر</SelectItem>
-                          <SelectItem value="90" className="text-xs">۹۰ روز اخیر</SelectItem>
-                          <SelectItem value="365" className="text-xs">یک سال اخیر</SelectItem>
-                          <SelectItem value="3650" className="text-xs">همه ترددهای حافظه</SelectItem>
-                        </SelectContent>
-                      </Select>
-                      <Button size="sm" onClick={() => action(d.id, 'sync', syncDays[d.id] === 'auto' ? null : Number(syncDays[d.id] ?? 'auto'))} disabled={busy !== null} className="gap-1">
-                        {busy === `${d.id}:sync` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} دانلود ترددها
-                      </Button>
-                    </div>
+                    {canSync && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Select value={syncDays[d.id] ?? 'auto'} onValueChange={(v) => setSyncDays({ ...syncDays, [d.id]: v })}>
+                          <SelectTrigger className="h-8 w-[170px] text-xs"><SelectValue /></SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="auto" className="text-xs">ادامه از آخرین دریافت</SelectItem>
+                            <SelectItem value="1" className="text-xs">۱ روز اخیر</SelectItem>
+                            <SelectItem value="3" className="text-xs">۳ روز اخیر</SelectItem>
+                            <SelectItem value="7" className="text-xs">۷ روز اخیر</SelectItem>
+                            <SelectItem value="14" className="text-xs">۱۴ روز اخیر</SelectItem>
+                            <SelectItem value="30" className="text-xs">۳۰ روز اخیر</SelectItem>
+                            <SelectItem value="90" className="text-xs">۹۰ روز اخیر</SelectItem>
+                            <SelectItem value="365" className="text-xs">یک سال اخیر</SelectItem>
+                            <SelectItem value="3650" className="text-xs">همه ترددهای حافظه</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <Button size="sm" onClick={() => action(d.id, 'sync', syncDays[d.id] === 'auto' ? null : Number(syncDays[d.id] ?? 'auto'))} disabled={busy !== null} className="gap-1">
+                          {busy === `${d.id}:sync` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} دانلود ترددها
+                        </Button>
+                      </div>
+                    )}
                     <div className="text-xs rounded-lg bg-muted/60 p-2.5 leading-6 text-muted-foreground">
                       {d.protocolFamily === 'FKATTEND'
                         ? 'دکمه «دانلود ترددها» کل حافظهٔ دستگاه را از طریق سرویس ارتباط داخلی نرم‌افزار می‌خواند و فقط رکوردهای جدید را ذخیره می‌کند (تکراری‌ها idempotent نادیده گرفته می‌شوند). «تست اتصال» فقط وضعیت/زمان پاسخ را می‌خواند و چیزی روی دستگاه تغییر نمی‌دهد.'
@@ -377,21 +396,29 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-1.5 pt-1">
-                    <Button size="sm" variant="outline" onClick={() => action(d.id, 'test')} disabled={busy !== null} className="gap-1">
-                      {busy === `${d.id}:test` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />} تست اتصال
-                    </Button>
-                    <Button size="sm" variant="outline" onClick={() => action(d.id, 'users')} disabled={busy !== null} className="gap-1">
-                      {busy === `${d.id}:users` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Users className="h-3.5 w-3.5" />} کاربران
-                    </Button>
-                    <Button size="sm" onClick={() => action(d.id, 'sync')} disabled={busy !== null} className="gap-1">
-                      {busy === `${d.id}:sync` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} همگام‌سازی ترددها
-                    </Button>
+                    {canManage && (
+                      <>
+                        <Button size="sm" variant="outline" onClick={() => action(d.id, 'test')} disabled={busy !== null} className="gap-1">
+                          {busy === `${d.id}:test` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plug className="h-3.5 w-3.5" />} تست اتصال
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => action(d.id, 'users')} disabled={busy !== null} className="gap-1">
+                          {busy === `${d.id}:users` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Users className="h-3.5 w-3.5" />} کاربران
+                        </Button>
+                      </>
+                    )}
+                    {canSync && (
+                      <Button size="sm" onClick={() => action(d.id, 'sync')} disabled={busy !== null} className="gap-1">
+                        {busy === `${d.id}:sync` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} همگام‌سازی ترددها
+                      </Button>
+                    )}
                   </div>
                 )}
-                <div className="flex gap-1.5">
-                  <Button size="sm" variant="ghost" onClick={() => openEdit(d)}><Pencil className="h-3.5 w-3.5" /></Button>
-                  <Button size="sm" variant="ghost" className="text-destructive" onClick={async () => { if (confirm('حذف دستگاه؟')) { await api(`/api/devices?id=${d.id}`, { method: 'DELETE' }); reloadBoot() } }}><Trash2 className="h-3.5 w-3.5" /></Button>
-                </div>
+                {canManage && (
+                  <div className="flex gap-1.5">
+                    <Button size="sm" variant="ghost" onClick={() => openEdit(d)} title="ویرایش دستگاه"><Pencil className="h-3.5 w-3.5" /></Button>
+                    <Button size="sm" variant="ghost" className="text-destructive" onClick={async () => { if (confirm('حذف دستگاه؟')) { await api(`/api/devices?id=${d.id}`, { method: 'DELETE' }); reloadBoot() } }} title="حذف دستگاه"><Trash2 className="h-3.5 w-3.5" /></Button>
+                  </div>
+                )}
               </CardContent>
             </Card>
           ))}
@@ -457,6 +484,7 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
         </Card>
       </TabsContent>
 
+      {canImport && (
       <TabsContent value="import" className="space-y-4">
         <Card>
           <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Upload className="h-4 w-4 text-primary" /> ورود داده از فایل Excel / CSV</CardTitle></CardHeader>
@@ -478,7 +506,9 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
           </CardContent>
         </Card>
       </TabsContent>
+      )}
 
+      {canLogs && (
       <TabsContent value="logs" className="space-y-4">
         <Card>
           <CardContent className="p-0">
@@ -506,6 +536,7 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
           </CardContent>
         </Card>
       </TabsContent>
+      )}
 
       <Dialog open={open} onOpenChange={setOpen}>
         {/* device-form fix: wider dialog, FIXED header/footer, ONLY the body scrolls

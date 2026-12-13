@@ -12,7 +12,7 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Switch } from '@/components/ui/switch'
-import { SessionUser, Bootstrap, api, LeaveRequestT, Person, full_name, ROLE_FA } from './types'
+import { SessionUser, Bootstrap, api, LeaveRequestT, Person, full_name, hasPerm } from './types'
 import { JalaliDatePicker, TimeInput, faDigits, durationFa, faTime, gregKeyToJalali } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { tehranTodayMarker, markerKey, tehranWallClockStringToInstant } from '@/lib/time'
@@ -78,9 +78,14 @@ export function LeaveView({ user, boot, reloadBoot }: Props) {
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [persons, setPersons] = useState<Person[]>([])
-  const isEmployee = user.role === 'EMPLOYEE'
-  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
-  const canDecide = user.role === 'APPROVER' || user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+  // v1.10.0 (§2): server-driven permission gating (API re-checks everything)
+  const canDecide = hasPerm(boot.access, 'leave.approve')
+  const canCreateAny = hasPerm(boot.access, 'leave.create_any')
+  const canSeeAll = hasPerm(boot.access, 'leave.view_all')
+  const canDeleteAny = hasPerm(boot.access, 'leave.delete')
+  const isAdmin = canCreateAny || canDeleteAny
+  const isEmployee = !canSeeAll && !canCreateAny // own-requests-only UX copy
+  void user
   const { toast } = useToast()
 
   const [form, setForm] = useState({ personId: '', leaveTypeId: '', kind: 'DAILY', date: '', time: '08:00', endDate: '', endTime: '16:00', reason: '', certNumber: '', certDate: '' })
@@ -97,7 +102,7 @@ export function LeaveView({ user, boot, reloadBoot }: Props) {
   useEffect(() => { api<{ personnel: Person[] }>('/api/personnel').then((r) => setPersons(r.personnel)).catch(() => {}) }, [])
 
   const load = async () => {
-    const mine = isEmployee ? '&mine=1' : ''
+    const mine = canSeeAll ? '' : '&mine=1' // API also enforces this server-side
     const res = await api<{ items: LeaveRequestT[] }>(`/api/leave/requests?status=${status === 'all' ? '' : status}${mine}`)
     setItems(res.items)
   }
@@ -135,7 +140,7 @@ export function LeaveView({ user, boot, reloadBoot }: Props) {
       await api('/api/leave/requests', {
         method: 'POST',
         body: JSON.stringify({
-          personId: user.role === 'EMPLOYEE' ? undefined : form.personId || undefined,
+          personId: canCreateAny ? form.personId || undefined : undefined,
           leaveTypeId: form.leaveTypeId, kind: form.kind,
           startDateTime: start.toISOString(), endDateTime: end.toISOString(), reason: form.reason,
           // v1.9.3 (10): sick-leave certificate metadata (isSick types only)
@@ -292,7 +297,7 @@ export function LeaveView({ user, boot, reloadBoot }: Props) {
                               <Stethoscope className="h-4 w-4" />
                             </Button>
                           )}
-                          {(r.status === 'PENDING' || user.role !== 'EMPLOYEE') && (
+                          {(r.status === 'PENDING' || canDeleteAny) && (
                             <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" title="حذف" onClick={() => remove(r.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
                           )}
                         </div>
@@ -549,8 +554,11 @@ export function OvertimeView({ user, boot, reloadBoot }: Props) {
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [persons, setPersons] = useState<Person[]>([])
-  const canDecide = user.role === 'APPROVER' || user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
-  const isEmployee = user.role === 'EMPLOYEE'
+  // v1.10.0 (§2): server-driven permissions
+  const canDecide = hasPerm(boot.access, 'overtime.approve')
+  const canCreateAny = hasPerm(boot.access, 'overtime.create_any')
+  const canDeleteAny = hasPerm(boot.access, 'overtime.delete')
+  const isEmployee = !canDecide && !canCreateAny
   const { toast } = useToast()
   // v1.6.0 (phase 1 stage 4): Tehran-based default day (was UTC slice)
   const [form, setForm] = useState({ personId: '', date: markerKey(tehranTodayMarker()), hours: 2, minutes: 0, reason: '' })

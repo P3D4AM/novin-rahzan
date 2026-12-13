@@ -167,9 +167,12 @@ export async function DELETE(req: NextRequest) {
 /** device actions: test | sync | users | gateway */
 export async function PATCH(req: NextRequest) {
   try {
-    (await requirePerm('devices.manage'))
     const b = await req.json()
     if (!b.action) throw new ApiError(400, 'عملیات الزامی است')
+    // v1.10.0 (§2, follow-up): per-action permissions — sync actions need
+    // devices.sync, everything else devices.manage (the UI mirrors this).
+    const ctx = await requirePerm(b.action === 'sync' ? 'devices.sync' : 'devices.manage')
+    void ctx
 
     if (b.action === 'gateway') {
       return NextResponse.json({ result: getEbioStatus() })

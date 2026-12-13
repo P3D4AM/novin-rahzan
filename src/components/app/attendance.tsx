@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
-import { SessionUser, Bootstrap, api, DailyRecordT, STATUS_FA, STATUS_COLOR, Person, full_name } from './types'
+import { SessionUser, Bootstrap, api, DailyRecordT, STATUS_FA, STATUS_COLOR, Person, full_name, hasPerm } from './types'
 import { JalaliDatePicker, TimeInput, faTime, faDigits, durationFa, gregKeyToJalali } from './jalali-ui'
 import { tehranTodayMarker, addDaysMarker, markerKey, tehranWallClockStringToInstant, formatJalaliInstant, dayMarkerOf, formatTehranTime, jalaliOfMarker, jalaliMonthRange } from '@/lib/time'
 import { useToast } from '@/hooks/use-toast'
@@ -24,7 +24,10 @@ import { DAY_DISPLAY_COLOR, DAY_DISPLAY_FA, dayDisplayStatus, REVIEW_OUTCOME_FA,
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
 
 export function AttendanceView({ user, boot, reloadBoot, dataVersion }: Props & { dataVersion?: number }) {
-  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+  // v1.10.0 (§2): permission-driven UI — boot.access is SERVER-provided and
+  // every API re-checks, so hiding here is cosmetic only. The raw-punch
+  // (device landing zone) tab needs devices.logs.
+  const canSeeRawPunches = hasPerm(boot.access, 'devices.logs')
   return (
     <Tabs defaultValue="daily" dir="rtl">
       <TabsList className="mb-4">
@@ -33,14 +36,14 @@ export function AttendanceView({ user, boot, reloadBoot, dataVersion }: Props & 
             PunchRecord (the OPERATIONAL attendance layer), so its title says so;
             the RawPunch device landing zone has its own tab below. */}
         <TabsTrigger value="punches">ترددها (عملیاتی)</TabsTrigger>
-        {isAdmin && <TabsTrigger value="raw">ترددهای خام دستگاه</TabsTrigger>}
+        {canSeeRawPunches && <TabsTrigger value="raw">ترددهای خام دستگاه</TabsTrigger>}
       </TabsList>
       <TabsContent value="daily"><DailyTab boot={boot} user={user} dataVersion={dataVersion} /></TabsContent>
       <TabsContent value="punches"><PunchesTab boot={boot} user={user} reloadBoot={reloadBoot} dataVersion={dataVersion} /></TabsContent>
       {/* RawPunch: the traceable device history (landing zone) — admins only
           (the API enforces ADMIN too); UNMATCHED/AMBIGUOUS rows and the
           quarantine are never hidden from the administrator. */}
-      {isAdmin && <TabsContent value="raw"><RawPunchTab dataVersion={dataVersion} /></TabsContent>}
+      {canSeeRawPunches && <TabsContent value="raw"><RawPunchTab dataVersion={dataVersion} /></TabsContent>}
     </Tabs>
   )
 }
@@ -109,6 +112,11 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   const [to, setTo] = useState(tehranTodayKey())
   const [dept, setDept] = useState('all')
   const [status, setStatus] = useState('all')
+  // v1.10.0 (§5): server-side تأخیر/تعجیل filters — '1' = only days with,
+  // '0' = only days without (wired into the /api/attendance query, never
+  // display-only; the page resets to 1 on change).
+  const [late, setLate] = useState('all')
+  const [early, setEarly] = useState('all')
   const [q, setQ] = useState('')
   const [records, setRecords] = useState<DailyRecordT[]>([])
   const [loading, setLoading] = useState(false)
@@ -117,7 +125,16 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   const [page, setPage] = useState(1)
   const pageSize = 100
   const { toast } = useToast()
-  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+  // v1.10.0 (§2): per-permission gating (boot.access is server-provided; the
+  // API re-checks each operation — hiding here is cosmetic only).
+  const can = (p: string) => hasPerm(boot.access, p)
+  const canOverride = can('attendance.override') // اصلاح دستی روز (bulk override)
+  const canDelete = can('attendance.delete')     // حذف گروهی رکوردهای روزانه
+  const canReview = can('attendance.review')     // بازبینی روز غیرعادی
+  // بازمحاسبهٔ بازه recalcs ALL active personnel company-wide — the affordance
+  // only makes sense for org-wide users (scopeType === 'ALL').
+  const canRecalc = can('attendance.edit') && boot.access.scopeType === 'ALL'
+  const canSel = canOverride || canDelete        // checkbox column = bulk ops
   // Phase 3 stage 6 (item 6): bulk selection + OVERRIDE edit on the derived rows
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [bulkOpen, setBulkOpen] = useState<'edit' | 'delete' | null>(null)
@@ -187,11 +204,11 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   const load = async () => {
     setLoading(true)
     try {
-      const res = await api<{ records: DailyRecordT[] }>(`/api/attendance?from=${from}&to=${to}&departmentId=${dept === 'all' ? '' : dept}&status=${status === 'all' ? '' : status}`)
+      const res = await api<{ records: DailyRecordT[] }>(`/api/attendance?from=${from}&to=${to}&departmentId=${dept === 'all' ? '' : dept}&status=${status === 'all' ? '' : status}&late=${late === 'all' ? '' : late}&early=${early === 'all' ? '' : early}`)
       setRecords(res.records)
     } finally { setLoading(false) }
   }
-  useEffect(() => { load()   }, [from, to, dept, status])
+  useEffect(() => { load()   }, [from, to, dept, status, late, early])
   // v1.4.3 (addendum P4): device-sync events refetch the report WITHOUT a
   // manual page refresh (role-scoped data comes from the API — no names are
   // broadcast over the socket)
@@ -214,6 +231,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
     lastOut: (r) => (r.lastOut ? new Date(r.lastOut).getTime() : null),
     worked: (r) => r.workedMinutes,
     late: (r) => r.lateMinutes,
+    early: (r) => r.earlyLeaveMinutes,
     ot: (r) => r.overtimeMinutes,
     status: (r) => r.status,
   }, 'date', 'desc')
@@ -224,12 +242,13 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
     worked: records.reduce((a, r) => a + r.workedMinutes, 0),
     ot: records.reduce((a, r) => a + r.overtimeMinutes, 0),
     late: records.reduce((a, r) => a + r.lateMinutes, 0),
+    early: records.reduce((a, r) => a + (r.earlyLeaveMinutes ?? 0), 0),
     absent: records.filter((r) => r.status === 'ABSENT').length,
   }
 
   return (
     <div className="space-y-4">
-      <BulkBar count={selected.size} onClear={() => setSelected(new Set())} onEdit={isAdmin ? () => setBulkOpen('edit') : undefined} onDelete={isAdmin ? () => setBulkOpen('delete') : undefined} busy={bulkBusy} />
+      <BulkBar count={selected.size} onClear={() => setSelected(new Set())} onEdit={canOverride ? () => setBulkOpen('edit') : undefined} onDelete={canDelete ? () => setBulkOpen('delete') : undefined} busy={bulkBusy} />
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative flex-1 min-w-44">
           <Search className="absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
@@ -249,13 +268,31 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
             <ObjectEntries obj={STATUS_FA} />
           </SelectContent>
         </Select>
+        {/* v1.10.0 (§5): server-side تأخیر/تعجیل filters — wired into the
+            /api/attendance query string (page resets to 1 on change) */}
+        <Select value={late} onValueChange={(v) => { setLate(v); setPage(1) }}>
+          <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">تأخیر: همه</SelectItem>
+            <SelectItem value="1">دارای تأخیر</SelectItem>
+            <SelectItem value="0">بدون تأخیر</SelectItem>
+          </SelectContent>
+        </Select>
+        <Select value={early} onValueChange={(v) => { setEarly(v); setPage(1) }}>
+          <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">تعجیل: همه</SelectItem>
+            <SelectItem value="1">دارای تعجیل</SelectItem>
+            <SelectItem value="0">بدون تعجیل</SelectItem>
+          </SelectContent>
+        </Select>
         <div className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">از</span>
           <div className="w-32"><JalaliDatePicker value={from} onChange={setFrom} /></div>
           <span className="text-muted-foreground">تا</span>
           <div className="w-32"><JalaliDatePicker value={to} onChange={setTo} /></div>
         </div>
-        {isAdmin && (
+        {canRecalc && (
           <Button variant="outline" size="sm" onClick={() => setRecalcOpen(true)} className="gap-1.5" title="بازمحاسبهٔ همهٔ روزهای بازه برای همهٔ پرسنل فعال — روزهای بدون تردد هم با وضعیت مناسب (غیبت/تعطیلی/مرخصی) ساخته می‌شوند">
             <Calculator className="h-4 w-4" /> بازمحاسبهٔ بازه
           </Button>
@@ -335,6 +372,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
         <Badge variant="secondary">جمع کارکرد: {durationFa(totals.worked)}</Badge>
         <Badge variant="secondary">جمع اضافه‌کاری: {durationFa(totals.ot)}</Badge>
         <Badge variant="secondary">جمع تأخیر: {durationFa(totals.late)}</Badge>
+        <Badge variant="secondary">جمع تعجیل: {durationFa(totals.early)}</Badge>
         <Badge variant="secondary">روزهای غیبت: {faDigits(totals.absent)}</Badge>
       </div>
 
@@ -343,7 +381,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
       <div className="rounded-lg border bg-muted/30 p-2.5">
         <div className="text-[11px] font-medium text-muted-foreground mb-1.5">راهنمای رنگ وضعیت‌ها</div>
         <div className="flex flex-wrap gap-1.5">
-          {(['NORMAL', 'LATE', 'EARLY', 'ABSENT', 'HOLIDAY', 'OFF', 'LEAVE_ANNUAL', 'LEAVE_SICK', 'MISSION', 'INCOMPLETE', 'PENDING', 'REVIEW'] as const).map((k) => (
+          {(['NORMAL', 'LATE', 'EARLY', 'BOTH_LATE_EARLY', 'ABSENT', 'HOLIDAY', 'OFF', 'LEAVE_ANNUAL', 'LEAVE_SICK', 'MISSION', 'INCOMPLETE', 'PENDING', 'REVIEW'] as const).map((k) => (
             <span key={k} className={`px-2 py-0.5 rounded-full text-[10px] ${DAY_DISPLAY_COLOR[k]}`}>{DAY_DISPLAY_FA[k]}</span>
           ))}
         </div>
@@ -355,7 +393,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
             <Table>
               <TableHeader className="sticky top-0 bg-background z-10">
                 <TableRow>
-                  {isAdmin && <TableHead className="w-8"><Checkbox checked={paged.length > 0 && paged.every((r) => selected.has(r.id))} onCheckedChange={(v) => (v ? setSelected(new Set(paged.map((r) => r.id))) : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>}
+                  {canSel && <TableHead className="w-8"><Checkbox checked={paged.length > 0 && paged.every((r) => selected.has(r.id))} onCheckedChange={(v) => (v ? setSelected(new Set(paged.map((r) => r.id))) : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>}
                   <SortableHead label="تاریخ" sortKey="date" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="پرسنل" sortKey="person" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <TableHead className="hidden md:table-cell">شیفت</TableHead>
@@ -363,6 +401,8 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                   <SortableHead label="خروج" sortKey="lastOut" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="کارکرد" sortKey="worked" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="تأخیر" sortKey="late" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden sm:table-cell" />
+                  {/* v1.10.0 (§5): تعجیل column — mirrors تأخیر (sortable, yellow) */}
+                  <SortableHead label="تعجیل" sortKey="early" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden sm:table-cell" />
                   <SortableHead label="اضافه‌کاری" sortKey="ot" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden sm:table-cell" />
                   <SortableHead label="وضعیت" sortKey="status" sortState={sortState} onHeaderClick={onHeaderClick} />
                 </TableRow>
@@ -370,7 +410,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
               <TableBody>
                 {paged.map((r) => (
                   <TableRow key={r.id}>
-                    {isAdmin && <TableCell className="w-8"><Checkbox checked={selected.has(r.id)} onCheckedChange={() => toggleSel(r.id)} aria-label="انتخاب این رکورد" /></TableCell>}
+                    {canSel && <TableCell className="w-8"><Checkbox checked={selected.has(r.id)} onCheckedChange={() => toggleSel(r.id)} aria-label="انتخاب این رکورد" /></TableCell>}
                     <TableCell className="text-xs" dir="ltr">
                       <div dir="rtl" className="flex flex-col items-start">
                         <span>{gregKeyToJalali(r.date)}</span>
@@ -387,6 +427,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                     <TableCell className="text-xs">{faTime(r.lastOut)}</TableCell>
                     <TableCell className="text-xs font-medium">{durationFa(r.workedMinutes)}</TableCell>
                     <TableCell className="hidden sm:table-cell text-xs">{r.lateMinutes ? <span className="text-orange-600">{durationFa(r.lateMinutes)}</span> : '—'}</TableCell>
+                    <TableCell className="hidden sm:table-cell text-xs">{r.earlyLeaveMinutes ? <span className="text-yellow-700 dark:text-yellow-300">{durationFa(r.earlyLeaveMinutes)}</span> : '—'}</TableCell>
                     <TableCell className="hidden sm:table-cell text-xs">{r.overtimeMinutes ? <span className="text-teal-600">{durationFa(r.overtimeMinutes)}</span> : '—'}</TableCell>
                     <TableCell>
                       {/* v1.9.3 (§3): the status cell is colored by the DISPLAY
@@ -400,7 +441,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                       {r.reviewStatus === 'NEEDED' && (
                         <span className="mt-0.5 inline-flex items-center gap-1">
                           <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-fuchsia-100 text-fuchsia-800 dark:bg-fuchsia-900 dark:text-fuchsia-200">نیازمند بازبینی</span>
-                          {isAdmin && <Button variant="ghost" size="sm" className="h-6 px-2 text-[10px]" onClick={() => setReviewRow(r)}>بازبینی</Button>}
+                          {canReview && <Button variant="ghost" size="sm" className="h-6 px-2 text-[10px]" onClick={() => setReviewRow(r)}>بازبینی</Button>}
                         </span>
                       )}
                       {r.reviewStatus === 'RESOLVED' && (
@@ -411,7 +452,7 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                     </TableCell>
                   </TableRow>
                 ))}
-                {paged.length === 0 && <TableRow><TableCell colSpan={isAdmin ? 10 : 9} className="text-center text-muted-foreground py-10">رکوردی نیست</TableCell></TableRow>}
+                {paged.length === 0 && <TableRow><TableCell colSpan={canSel ? 11 : 10} className="text-center text-muted-foreground py-10">رکوردی نیست</TableCell></TableRow>}
               </TableBody>
             </Table>
           </div>
@@ -588,7 +629,14 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
   const [persons, setPersons] = useState<Person[]>([])
   const [saving, setSaving] = useState(false)
   const { toast } = useToast()
-  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+  // v1.10.0 (§2): per-permission gating — POST /api/punches needs
+  // attendance.create, PUT attendance.edit, DELETE attendance.delete
+  // (the API re-checks each one server-side; hiding here is cosmetic only).
+  const can = (p: string) => hasPerm(boot.access, p)
+  const canCreate = can('attendance.create') // «ثبت دستی»
+  const canEdit = can('attendance.edit')      // ویرایش تردد (تکی/گروهی)
+  const canDelete = can('attendance.delete')  // حذف تردد (تکی/گروهی)
+  const canModify = canEdit || canDelete      // checkbox + «عملیات» column
   const pageSize = 50
   // Phase 3 stage 3 (item 5): REAL date-range filter with presets — the range
   // is sent to /api/punches (server-side Tehran-day window), not just displayed
@@ -684,7 +732,7 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
 
   return (
     <div className="space-y-4">
-      <BulkBar count={selected.size} onClear={() => setSelected(new Set())} onEdit={isAdmin ? () => setBulkOpen('edit') : undefined} onDelete={isAdmin ? () => setBulkOpen('delete') : undefined} busy={bulkBusy} />
+      <BulkBar count={selected.size} onClear={() => setSelected(new Set())} onEdit={canEdit ? () => setBulkOpen('edit') : undefined} onDelete={canDelete ? () => setBulkOpen('delete') : undefined} busy={bulkBusy} />
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative flex-1 min-w-44">
           <Search className="absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
@@ -698,7 +746,7 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
           </SelectContent>
         </Select>
         <RangePresets value={range} onChange={(r) => { setRange(r); setPage(1) }} />
-        {isAdmin && <Button onClick={() => setAddOpen(true)} className="gap-1.5"><Plus className="h-4 w-4" /> ثبت دستی</Button>}
+        {canCreate && <Button onClick={() => setAddOpen(true)} className="gap-1.5"><Plus className="h-4 w-4" /> ثبت دستی</Button>}
         <Button variant="outline" size="sm" onClick={load} disabled={loading}><RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} /></Button>
       </div>
 
@@ -708,19 +756,19 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
             <Table>
               <TableHeader className="sticky top-0 bg-background z-10">
                 <TableRow>
-                  {isAdmin && <TableHead className="w-8"><Checkbox checked={punches.length > 0 && punches.every((p) => selected.has(p.id))} onCheckedChange={(v) => (v ? selAllPage() : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>}
+                  {canModify && <TableHead className="w-8"><Checkbox checked={punches.length > 0 && punches.every((p) => selected.has(p.id))} onCheckedChange={(v) => (v ? selAllPage() : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>}
                   <SortableHead label="زمان" sortKey="timestamp" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="پرسنل" sortKey="person" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="جهت مؤثر" sortKey="direction" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="منبع" sortKey="source" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <TableHead>یادداشت</TableHead>
-                  {isAdmin && <TableHead>عملیات</TableHead>}
+                  {canModify && <TableHead>عملیات</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {punches.map((p) => (
                   <TableRow key={p.id} data-selected={selected.has(p.id)}>
-                    {isAdmin && (
+                    {canModify && (
                       <TableCell className="w-8"><Checkbox checked={selected.has(p.id)} onCheckedChange={() => toggleSel(p.id)} aria-label="انتخاب این رکورد" /></TableCell>
                     )}
                     <TableCell className="text-xs" dir="ltr">
@@ -756,24 +804,24 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
                     </TableCell>
                     <TableCell><Badge variant="secondary" className="text-[10px]">{SOURCE_FA[p.source] ?? p.source}</Badge></TableCell>
                     <TableCell className="text-xs text-muted-foreground max-w-40 truncate">{p.editReason ?? (p.edited ? 'ویرایش‌شده' : '')}</TableCell>
-                    {isAdmin && (
+                    {canModify && (
                       <TableCell>
                         <div className="flex gap-1">
-                          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => {
+                          {canEdit && <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => {
                             const inst = new Date(p.timestamp)
                             setEditPunch(p)
                             setEditDate(markerKey(dayMarkerOf(inst)))
                             setEditTs(formatTehranTime(inst))
                             setEditReason('')
                             setEditOpen(true)
-                          }}><Pencil className="h-3.5 w-3.5" /></Button>
-                          <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => remove(p.id)}><Trash2 className="h-3.5 w-3.5" /></Button>
+                          }}><Pencil className="h-3.5 w-3.5" /></Button>}
+                          {canDelete && <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={() => remove(p.id)}><Trash2 className="h-3.5 w-3.5" /></Button>}
                         </div>
                       </TableCell>
                     )}
                   </TableRow>
                 ))}
-                {punches.length === 0 && <TableRow><TableCell colSpan={isAdmin ? 6 : 5} className="text-center text-muted-foreground py-10">ترددی نیست (۷ روز اخیر)</TableCell></TableRow>}
+                {punches.length === 0 && <TableRow><TableCell colSpan={canModify ? 6 : 5} className="text-center text-muted-foreground py-10">ترددی نیست (۷ روز اخیر)</TableCell></TableRow>}
               </TableBody>
             </Table>
           </div>

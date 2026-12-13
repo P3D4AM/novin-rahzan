@@ -99,6 +99,12 @@ export async function POST(req: NextRequest) {
     const ctx = await requirePerm('attendance.create')
     const b = await req.json()
     if (!b.personId || !b.timestamp) throw new ApiError(400, 'پرسنل و زمان الزامی است')
+    // v1.10.0 (§2, follow-up): a scoped operator may only punch for people
+    // INSIDE their org scope (404 — never reveal existence).
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(b.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
     // Phase 2 S5 (host-tz independence): timestamps are INSTANTS and must carry
     // an explicit timezone (full ISO with Z/±HH:MM) — timezone-less datetimes
     // parsed host-locally before, silently shifting the punch with the server's
@@ -131,6 +137,11 @@ export async function PUT(req: NextRequest) {
     if (!b.id || !b.timestamp) throw new ApiError(400, 'شناسه و زمان الزامی است')
     const old = await db.punchRecord.findUnique({ where: { id: b.id } })
     if (!old) throw new ApiError(404, 'تردد یافت نشد')
+    // v1.10.0 (§2, follow-up): scope-check the row's person on edit
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(old.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
     // Phase 2 S5: same strict instant contract as POST (full ISO with an
     // explicit timezone — never a host-local guess; see S5-A3).
     const ts = parseInstantParam(String(b.timestamp))
@@ -154,6 +165,11 @@ export async function DELETE(req: NextRequest) {
     const id = req.nextUrl.searchParams.get('id') || ''
     const punch = await db.punchRecord.findUnique({ where: { id } })
     if (!punch) throw new ApiError(404, 'تردد یافت نشد')
+    // v1.10.0 (§2, follow-up): scope-check the row's person on delete
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(punch.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
     await db.punchRecord.delete({ where: { id } })
     await db.auditLog.create({ data: { userId: ctx.user.id, action: 'PUNCH_DELETE', entity: 'PunchRecord', entityId: id } })
     await recalcDayForPerson(punch.personId, punch.timestamp, punch.direction)

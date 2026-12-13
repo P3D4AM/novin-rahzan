@@ -5,9 +5,25 @@ export type Role = 'SUPER_ADMIN' | 'ADMIN' | 'APPROVER' | 'EMPLOYEE'
 export interface SessionUser {
   id: string
   username: string
-  role: Role
+  /** Role slug (legacy values or a custom role slug — see /api/roles) */
+  role: string
   fullName: string
   personId: string | null
+}
+
+/** v1.10.0 (§2): server-driven access for the UI — returned by /api/auth and
+ *  /api/bootstrap; hiding a nav item is cosmetic only, the API re-checks. */
+export interface AccessT {
+  roleSlug: string
+  roleName: string
+  scopeType: 'ALL' | 'SELF' | 'DEPARTMENTS' | 'MANAGED'
+  permissions: string[] // '*' = everything (SUPER_ADMIN)
+}
+
+export function hasPerm(access: AccessT | null | undefined, perm: string): boolean {
+  if (!access) return false
+  if (access.permissions.includes('*')) return true
+  return access.permissions.includes(perm)
 }
 
 export interface Person {
@@ -188,6 +204,7 @@ export interface NotificationT {
 }
 
 export interface Bootstrap {
+  access: AccessT
   departments: { id: string; name: string; description?: string | null }[]
   jobTitles: { id: string; name: string }[]
   employmentTypes: { id: string; name: string }[]
@@ -224,44 +241,22 @@ export const STATUS_COLOR: Record<string, string> = {
   MISSION: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900 dark:text-cyan-200',
 }
 
-/** v1.9.3 (§3) — DISPLAY status of a daily row: the engine status enriched
- *  with the day's minutes/type/review flag. Each has a distinct color usable
- *  in light & dark themes (DAY_DISPLAY_COLOR below) + the legend component. */
-export type DayDisplayStatus =
-  | 'NORMAL' // روز عادی (حاضر بدون تأخیر/تعجیل)
-  | 'LATE' // تأخیر
-  | 'EARLY' // تعجیل
-  | 'ABSENT' // غیبت
-  | 'HOLIDAY' // تعطیل
-  | 'OFF' // تعطیلی
-  | 'LEAVE_ANNUAL' // مرخصی استحقاقی
-  | 'LEAVE_SICK' // مرخصی استعلاجی
-  | 'MISSION' // مأموریت
-  | 'INCOMPLETE' // ناقص
-  | 'PENDING' // در انتظار
-  | 'REVIEW' // نیازمند بازبینی
+// v1.10.0 (§5): the day-status functions now live in src/lib/day-status.ts
+// (the single source shared with the reports/exports/print). Re-exported here
+// for the existing UI imports.
+export type { DayDisplayStatus } from '@/lib/day-status'
+export { DAY_DISPLAY_FA, dayDisplayStatus, statusLegendRows } from '@/lib/day-status'
 
-export const DAY_DISPLAY_FA: Record<DayDisplayStatus, string> = {
-  NORMAL: 'روز عادی',
-  LATE: 'تأخیر',
-  EARLY: 'تعجیل',
-  ABSENT: 'غیبت',
-  HOLIDAY: 'تعطیل',
-  OFF: 'تعطیلی',
-  LEAVE_ANNUAL: 'مرخصی استحقاقی',
-  LEAVE_SICK: 'مرخصی استعلاجی',
-  MISSION: 'مأموریت',
-  INCOMPLETE: 'ناقص',
-  PENDING: 'در انتظار',
-  REVIEW: 'نیازمند بازبینی',
-}
-
-export const DAY_DISPLAY_COLOR: Record<DayDisplayStatus, string> = {
+/** Tailwind classes per display status (light + dark themes) — the EXPORT hexes
+ *  in day-status.ts are the Excel/print counterparts of these. */
+export const DAY_DISPLAY_COLOR: Record<string, string> = {
   NORMAL: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200',
   LATE: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200',
   EARLY: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200',
+  BOTH_LATE_EARLY: 'bg-orange-200 text-orange-900 dark:bg-orange-900/70 dark:text-orange-100',
   ABSENT: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
   HOLIDAY: 'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200',
+  FRIDAY: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
   OFF: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300',
   LEAVE_ANNUAL: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
   LEAVE_SICK: 'bg-rose-100 text-rose-800 dark:bg-rose-900 dark:text-rose-200',
@@ -269,25 +264,6 @@ export const DAY_DISPLAY_COLOR: Record<DayDisplayStatus, string> = {
   INCOMPLETE: 'bg-orange-200 text-orange-900 dark:bg-orange-900/70 dark:text-orange-100',
   PENDING: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
   REVIEW: 'bg-fuchsia-100 text-fuchsia-800 dark:bg-fuchsia-900 dark:text-fuchsia-200',
-}
-
-/** Derive the display status of a daily row (order matters: review > leave type
- *  > late/early > engine status). Review-needed wins ONLY as an extra badge —
- *  the base color keeps describing the day itself; this function is used for
- *  the STATUS CELL while the review badge is rendered separately. */
-export function dayDisplayStatus(
-  r: { status: string; lateMinutes: number; earlyLeaveMinutes: number; leaveTypeName?: string | null; leaveTypeSick?: boolean | null },
-): DayDisplayStatus {
-  if (r.status === 'LEAVE') return r.leaveTypeSick ? 'LEAVE_SICK' : 'LEAVE_ANNUAL'
-  if (r.status === 'MISSION') return 'MISSION'
-  if (r.status === 'HOLIDAY') return 'HOLIDAY'
-  if (r.status === 'OFF') return 'OFF'
-  if (r.status === 'ABSENT') return 'ABSENT'
-  if (r.status === 'INCOMPLETE') return 'INCOMPLETE'
-  if (r.status === 'PENDING') return 'PENDING'
-  if (r.lateMinutes > 0) return 'LATE'
-  if (r.earlyLeaveMinutes > 0) return 'EARLY'
-  return 'NORMAL'
 }
 
 /** Review-outcome categories (the manager's CHOICE — never auto-diagnosed). */

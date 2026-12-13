@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { io, Socket } from 'socket.io-client'
-import { SessionUser, Bootstrap, NotificationT, api, ROLE_FA, Role } from './types'
+import { SessionUser, Bootstrap, NotificationT, api, hasPerm, AccessT } from './types'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -34,28 +34,28 @@ interface NavItem {
   id: ViewId
   label: string
   icon: React.ComponentType<{ className?: string }>
-  minRole?: Role
+  /** v1.10.0 (§2): permission keys — the nav is driven by the SERVER-provided
+   *  permission list (any of these grants the item; hiding is cosmetic only). */
+  perms?: string[]
   onlyPersonnel?: boolean
 }
 
 const NAV: NavItem[] = [
-  { id: 'dashboard', label: 'داشبورد زنده', icon: LayoutDashboard },
-  { id: 'mycard', label: 'کارت من', icon: CreditCard, onlyPersonnel: true },
-  { id: 'attendance', label: 'ترددها و کارکرد', icon: ClipboardList, minRole: 'ADMIN' },
-  { id: 'personnel', label: 'پرسنل و سازمان', icon: Users, minRole: 'ADMIN' },
-  { id: 'shifts', label: 'شیفت‌ها و تقویم', icon: CalendarClock, minRole: 'ADMIN' },
-  { id: 'leave', label: 'مرخصی‌ها', icon: Palmtree },
-  { id: 'overtime', label: 'اضافه‌کاری', icon: Clock4 },
-  // v1.9.3 (§7): the payroll module — ADMIN+ only (salary data never reaches
-  // lower roles; the API enforces the same boundary).
-  { id: 'payroll', label: 'حقوق و دستمزد', icon: Wallet, minRole: 'ADMIN' },
-  { id: 'reports', label: 'گزارش‌ها', icon: FileBarChart, minRole: 'ADMIN' },
-  { id: 'devices', label: 'دستگاه‌ها و ورود داده', icon: Fingerprint, minRole: 'ADMIN' },
-  { id: 'assistant', label: 'دستیار هوشمند', icon: Sparkles, minRole: 'APPROVER' },
-  { id: 'settings', label: 'تنظیمات', icon: Settings, minRole: 'ADMIN' },
+  { id: 'dashboard', label: 'داشبورد زنده', icon: LayoutDashboard, perms: ['dashboard.view'] },
+  { id: 'mycard', label: 'کارت من', icon: CreditCard, perms: ['mycard.view'], onlyPersonnel: true },
+  { id: 'attendance', label: 'ترددها و کارکرد', icon: ClipboardList, perms: ['attendance.view', 'attendance.view_others'] },
+  { id: 'personnel', label: 'پرسنل و سازمان', icon: Users, perms: ['personnel.view'] },
+  { id: 'shifts', label: 'شیفت‌ها و تقویم', icon: CalendarClock, perms: ['shifts.view', 'calendar.view'] },
+  { id: 'leave', label: 'مرخصی‌ها', icon: Palmtree, perms: ['leave.view_own'] },
+  { id: 'overtime', label: 'اضافه‌کاری', icon: Clock4, perms: ['overtime.view_own'] },
+  // v1.9.3 (§7) + v1.10.0: payroll is permission-gated (payroll.view) — salary
+  // data never reaches unauthorized roles; the API enforces the same boundary.
+  { id: 'payroll', label: 'حقوق و دستمزد', icon: Wallet, perms: ['payroll.view'] },
+  { id: 'reports', label: 'گزارش‌ها', icon: FileBarChart, perms: ['reports.view'] },
+  { id: 'devices', label: 'دستگاه‌ها و ورود داده', icon: Fingerprint, perms: ['devices.view'] },
+  { id: 'assistant', label: 'دستیار هوشمند', icon: Sparkles, perms: ['ai.use'] },
+  { id: 'settings', label: 'تنظیمات', icon: Settings, perms: ['settings.view', 'settings.edit'] },
 ]
-
-const RANK: Record<Role, number> = { EMPLOYEE: 0, APPROVER: 1, ADMIN: 2, SUPER_ADMIN: 3 }
 
 export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () => void }) {
   const [view, setView] = useState<ViewId>('dashboard')
@@ -172,11 +172,17 @@ export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () =
     loadNotifications()
   }
 
+  const access: AccessT | null = boot?.access ?? null
   const navItems = NAV.filter((n) => {
-    if (n.minRole && RANK[user.role] < RANK[n.minRole]) return false
+    if (n.perms && !n.perms.some((p) => hasPerm(access, p))) return false
     if (n.onlyPersonnel && !user.personId) return false
     return true
   })
+  // v1.10.0: after permissions load, drop the user onto an allowed view if the
+  // current one is not permitted for them (e.g. role downgraded mid-session)
+  useEffect(() => {
+    if (boot && navItems.length && !navItems.some((n) => n.id === view)) setView(navItems[0].id)
+  }, [boot?.access?.roleSlug, boot?.access?.scopeType])
 
   // views render only inside the `!boot ? loading : …` branch — the cast documents that guard
   const viewProps = { user, boot: boot as Bootstrap, reloadBoot: loadBoot }
@@ -224,7 +230,7 @@ export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () =
             </div>
             <div className="flex-1 min-w-0">
               <div className="text-xs font-semibold truncate">{user.fullName}</div>
-              <div className="text-[10px] text-sidebar-foreground/70">{ROLE_FA[user.role]}</div>
+              <div className="text-[10px] text-sidebar-foreground/70">{access?.roleName ?? user.role}</div>
             </div>
             <Button variant="ghost" size="icon" onClick={onLogout} className="h-8 w-8 text-sidebar-foreground hover:text-red-300" title="خروج">
               <LogOut className="h-4 w-4" />

@@ -12,7 +12,7 @@ import { Label } from '@/components/ui/label'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
-import { SessionUser, Bootstrap, api, Person, full_name } from './types'
+import { SessionUser, Bootstrap, api, Person, full_name, hasPerm, AccessT } from './types'
 import { MonthPicker, monthGrid, monthLabel, WEEKDAY_HEADERS, faDigits, JalaliDateInput, minutesToHM, durationFa, ShiftTimePicker } from './jalali-ui'
 // Phase 3, item 9: the shift-dialog time control delegates to ONE pure module —
 // the same gate runs in the form AND on the server (/api/shifts).
@@ -30,7 +30,11 @@ interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
 
 const COLORS = ['#10b981', '#f59e0b', '#8b5cf6', '#06b6d4', '#ef4444', '#ec4899', '#84cc16', '#6366f1']
 
-export function ShiftsView({ user, boot, reloadBoot }: Props) {
+export function ShiftsView({ boot, reloadBoot }: Props) {
+  // v1.10.0 (§2): every mutation below is permission-gated server-side too —
+  //   shifts.create/edit/delete → shift CRUD · shifts.edit → rotations & assignments
+  //   calendar.manage → تعطیلات/مناسبت‌ها. Views stay open (nav-gated).
+  const access = boot.access
   return (
     <Tabs defaultValue="shifts" dir="rtl">
       <TabsList className="mb-4">
@@ -39,21 +43,24 @@ export function ShiftsView({ user, boot, reloadBoot }: Props) {
         <TabsTrigger value="calendar">تقویم تخصیص شیفت</TabsTrigger>
         <TabsTrigger value="holidays">تعطیلات</TabsTrigger>
       </TabsList>
-      <TabsContent value="shifts"><ShiftsTab user={user} boot={boot} reloadBoot={reloadBoot} /></TabsContent>
-      <TabsContent value="rotations"><RotationsTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
-      <TabsContent value="calendar"><CalendarTab boot={boot} /></TabsContent>
-      <TabsContent value="holidays"><HolidaysTab boot={boot} reloadBoot={reloadBoot} /></TabsContent>
+      <TabsContent value="shifts"><ShiftsTab access={access} boot={boot} reloadBoot={reloadBoot} /></TabsContent>
+      <TabsContent value="rotations"><RotationsTab access={access} boot={boot} reloadBoot={reloadBoot} /></TabsContent>
+      <TabsContent value="calendar"><CalendarTab access={access} boot={boot} /></TabsContent>
+      <TabsContent value="holidays"><HolidaysTab access={access} boot={boot} reloadBoot={reloadBoot} /></TabsContent>
     </Tabs>
   )
 }
 
 /* ---------------- Shifts CRUD ---------------- */
-function ShiftsTab({ user, boot, reloadBoot }: Props) {
+function ShiftsTab({ access, boot, reloadBoot }: { access: AccessT; boot: Bootstrap; reloadBoot: () => void }) {
   const [open, setOpen] = useState(false)
   const [editing, setEditing] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const { toast } = useToast()
-  const isAdmin = user.role === 'ADMIN' || user.role === 'SUPER_ADMIN'
+  // v1.10.0 (§2): granular shift perms (legacy isAdmin role-string check removed)
+  const canCreate = hasPerm(access, 'shifts.create')
+  const canEdit = hasPerm(access, 'shifts.edit')
+  const canDelete = hasPerm(access, 'shifts.delete')
 
   // Stage 7 review fix — stable per-segment identity: rows are keyed by _id so
   // removing one row unmounts EXACTLY that row's pickers (an invalid draft can
@@ -145,7 +152,7 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
 
   return (
     <div className="space-y-4">
-      {isAdmin && <Button onClick={openNew} className="gap-1.5"><Plus className="h-4 w-4" /> شیفت جدید</Button>}
+      {canCreate && <Button onClick={openNew} className="gap-1.5"><Plus className="h-4 w-4" /> شیفت جدید</Button>}
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         {boot.shifts.map((s) => {
@@ -176,10 +183,10 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
                   {s.overtimeThresholdMin != null && <Badge variant="outline" className="text-[10px]">آستانهٔ اضافه‌کاری: {faDigits(s.overtimeThresholdMin)}د</Badge>}
                   {s.overtimeEligible && <Badge variant="outline" className="text-[10px]">دارای اضافه‌کاری</Badge>}
                 </div>
-                {isAdmin && (
+                {(canEdit || canDelete) && (
                   <div className="flex gap-1 pt-2 border-t">
-                    <Button variant="ghost" size="sm" onClick={() => openEdit(s)} className="gap-1 h-7"><Pencil className="h-3.5 w-3.5" /> ویرایش</Button>
-                    <Button variant="ghost" size="sm" onClick={() => remove(s.id)} className="gap-1 h-7 text-destructive"><Trash2 className="h-3.5 w-3.5" /> حذف</Button>
+                    {canEdit && <Button variant="ghost" size="sm" onClick={() => openEdit(s)} className="gap-1 h-7"><Pencil className="h-3.5 w-3.5" /> ویرایش</Button>}
+                    {canDelete && <Button variant="ghost" size="sm" onClick={() => remove(s.id)} className="gap-1 h-7 text-destructive"><Trash2 className="h-3.5 w-3.5" /> حذف</Button>}
                   </div>
                 )}
               </CardContent>
@@ -315,8 +322,10 @@ function ShiftsTab({ user, boot, reloadBoot }: Props) {
 /* ---------------- Rotations ---------------- */
 interface RotationApply { rotationId: string; personIds: string[]; from: string; to: string }
 
-function RotationsTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => void }) {
+function RotationsTab({ access, boot, reloadBoot }: { access: AccessT; boot: Bootstrap; reloadBoot: () => void }) {
   const { toast } = useToast()
+  // v1.10.0 (§2): rotations & assignments are shift-edit operations (/api/rotations, /api/assignments)
+  const canManage = hasPerm(access, 'shifts.edit')
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [applyOpen, setApplyOpen] = useState(false)
@@ -363,8 +372,8 @@ function RotationsTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () =>
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-2">
-        <Button onClick={() => setOpen(true)} className="gap-1.5"><Plus className="h-4 w-4" /> چرخش جدید</Button>
-        <Button variant="outline" onClick={() => setApplyOpen(true)} className="gap-1.5"><Repeat className="h-4 w-4" /> اعمال چرخش به پرسنل</Button>
+        {canManage && <Button onClick={() => setOpen(true)} className="gap-1.5"><Plus className="h-4 w-4" /> چرخش جدید</Button>}
+        {canManage && <Button variant="outline" onClick={() => setApplyOpen(true)} className="gap-1.5"><Repeat className="h-4 w-4" /> اعمال چرخش به پرسنل</Button>}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -380,9 +389,11 @@ function RotationsTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () =>
                   </Badge>
                 ))}
               </div>
-              <Button variant="ghost" size="sm" className="h-7 text-destructive gap-1" onClick={async () => { if (confirm('حذف؟')) { await api(`/api/rotations?id=${r.id}`, { method: 'DELETE' }); reloadBoot() } }}>
-                <Trash2 className="h-3.5 w-3.5" /> حذف
-              </Button>
+              {canManage && (
+                <Button variant="ghost" size="sm" className="h-7 text-destructive gap-1" onClick={async () => { if (confirm('حذف؟')) { await api(`/api/rotations?id=${r.id}`, { method: 'DELETE' }); reloadBoot() } }}>
+                  <Trash2 className="h-3.5 w-3.5" /> حذف
+                </Button>
+              )}
             </CardContent>
           </Card>
         ))}
@@ -463,7 +474,9 @@ function RotationsTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () =>
 }
 
 /* ---------------- Assignment calendar ---------------- */
-function CalendarTab({ boot }: { boot: Bootstrap }) {
+function CalendarTab({ access, boot }: { access: AccessT; boot: Bootstrap }) {
+  // v1.10.0 (§2): assignment edits (cell click / bulk clear) are shifts.edit ops
+  const canAssign = hasPerm(access, 'shifts.edit')
   const today = boot.today
   const [jy, setJy] = useState(today.jy)
   const [jm, setJm] = useState(today.jm)
@@ -565,9 +578,9 @@ function CalendarTab({ boot }: { boot: Bootstrap }) {
                   return (
                     <button
                       key={i}
-                      title={`${full_name(p)} — ${c.jd} ${monthLabel(jy, jm)}${shift ? ` — ${shift.name}` : val === 'off' ? ' — تعطیلی' : ''}`}
-                      onClick={() => setSelected({ personIds: [p.id], date: dateStr })}
-                      className={`h-7 rounded text-[9px] text-white hover:scale-110 hover:z-10 hover:shadow-md transition-transform relative ${isToday ? 'ring-2 ring-foreground ' : ''}`}
+                      title={`${full_name(p)} — ${c.jd} ${monthLabel(jy, jm)}${shift ? ` — ${shift.name}` : val === 'off' ? ' — تعطیلی' : ''}${canAssign ? '' : ' — برای تغییر تخصیص، مجوز ویرایش شیفت لازم است'}`}
+                      onClick={canAssign ? () => setSelected({ personIds: [p.id], date: dateStr }) : undefined}
+                      className={`h-7 rounded text-[9px] text-white hover:scale-110 hover:z-10 hover:shadow-md transition-transform relative ${isToday ? 'ring-2 ring-foreground ' : ''} ${canAssign ? 'cursor-pointer' : 'cursor-default'}`}
                       style={{ background: shift?.color ?? (val === 'off' ? '#9ca3af' : isHoliday ? '#a78bfa' : isFriday ? '#d8b4fe' : '#e5e7eb') }}
                     >
                       {shift ? '' : ''}
@@ -585,10 +598,15 @@ function CalendarTab({ boot }: { boot: Bootstrap }) {
             <span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded bg-purple-400" /> تعطیل رسمی / جمعه</span>
             <span className="inline-flex items-center gap-1"><span className="h-3 w-3 rounded bg-gray-200" /> شیفت پیش‌فرض</span>
           </div>
-          <p className="text-xs text-muted-foreground mt-2">روی هر خانه کلیک کنید تا شیفت آن روز تغییر کند. برای اعمال چرخش‌های چندروزه از تب «چرخش‌های شناوری» استفاده کنید.</p>
+          <p className="text-xs text-muted-foreground mt-2">
+            {canAssign
+              ? 'روی هر خانه کلیک کنید تا شیفت آن روز تغییر کند. برای اعمال چرخش‌های چندروزه از تب «چرخش‌های شناوری» استفاده کنید.'
+              : 'برای تغییر تخصیص شیفت‌ها مجوز «ویرایش شیفت» لازم است — این تقویم فقط برای مشاهده است.'}
+          </p>
         </CardContent>
       </Card>
 
+      {canAssign && (
       <Card>
         <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Sparkles className="h-4 w-4 text-primary" /> پاک‌سازی بازه (بازگشت به شیفت پیش‌فرض)</CardTitle></CardHeader>
         <CardContent className="flex flex-wrap items-end gap-3">
@@ -606,6 +624,7 @@ function CalendarTab({ boot }: { boot: Bootstrap }) {
           <Button onClick={applyDefaultShifts} disabled={saving} variant="outline">{saving && <Loader2 className="h-4 w-4 animate-spin" />} اعمال</Button>
         </CardContent>
       </Card>
+      )}
 
       {/* assign dialog */}
       <Dialog open={!!selected} onOpenChange={(o) => !o && setSelected(null)}>
@@ -635,11 +654,13 @@ function CalendarTab({ boot }: { boot: Bootstrap }) {
 }
 
 /* ---------------- Holidays ---------------- */
-function HolidaysTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => void }) {
+function HolidaysTab({ access, boot, reloadBoot }: { access: AccessT; boot: Bootstrap; reloadBoot: () => void }) {
   const { toast } = useToast()
   const [date, setDate] = useState('')
   const [title, setTitle] = useState('')
   const [saving, setSaving] = useState(false)
+  // v1.10.0 (§2): تعطیلات/مناسبت‌ها editing is calendar.manage — the list stays viewable
+  const canManage = hasPerm(access, 'calendar.manage')
   // v1.9.3 (§2): client-side smart sorting (date desc default)
   const { sorted, sortState, onHeaderClick } = useTableSort(boot.holidays, {
     date: (h) => new Date(h.date).getTime(),
@@ -664,11 +685,16 @@ function HolidaysTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => 
     <Card>
       <CardHeader className="pb-3"><CardTitle className="text-base">تعطیلات رسمی و سازمانی</CardTitle></CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="space-y-1.5"><Label className="text-xs">تاریخ (شمسی)</Label><JalaliDateInput value={date} onChange={setDate} /></div>
-          <div className="space-y-1.5 flex-1 min-w-40"><Label className="text-xs">عنوان</Label><Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="مثلاً عید نوروز" /></div>
-          <Button onClick={add} disabled={saving} className="gap-1.5"><Plus className="h-4 w-4" /> افزودن</Button>
-        </div>
+        {canManage && (
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="space-y-1.5"><Label className="text-xs">تاریخ (شمسی)</Label><JalaliDateInput value={date} onChange={setDate} /></div>
+            <div className="space-y-1.5 flex-1 min-w-40"><Label className="text-xs">عنوان</Label><Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="مثلاً عید نوروز" /></div>
+            <Button onClick={add} disabled={saving} className="gap-1.5"><Plus className="h-4 w-4" /> افزودن</Button>
+          </div>
+        )}
+        {!canManage && (
+          <p className="text-xs text-muted-foreground">برای ثبت یا حذف تعطیلات، مجوز «مدیریت تعطیلات و مناسبت‌ها» لازم است — فهرست فقط برای مشاهده است.</p>
+        )}
         <div className="max-h-96 overflow-y-auto">
           <Table>
             <TableHeader className="sticky top-0 bg-background z-10"><TableRow>
@@ -683,9 +709,11 @@ function HolidaysTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => 
                   <TableCell>{h.title}</TableCell>
                   <TableCell><Badge variant="outline">{h.type === 'OFFICIAL' ? 'رسمی' : 'سازمانی'}</Badge></TableCell>
                   <TableCell>
-                    <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={async () => { if (confirm('حذف؟')) { await api(`/api/holidays?id=${h.id}`, { method: 'DELETE' }); reloadBoot() } }}>
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    {canManage && (
+                      <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive" onClick={async () => { if (confirm('حذف؟')) { await api(`/api/holidays?id=${h.id}`, { method: 'DELETE' }); reloadBoot() } }}>
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
