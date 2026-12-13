@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { createSession, destroySession, getSessionUser, verifyPassword, SESSION_COOKIE } from '@/lib/auth'
 import { fail } from '@/lib/api'
+import { getAccess } from '@/lib/rbac'
 
 export async function POST(req: NextRequest) {
   try {
@@ -43,7 +44,22 @@ export async function GET() {
     const person = user.personId
       ? await db.personnel.findUnique({ where: { id: user.personId }, select: { id: true, firstName: true, lastName: true, personnelCode: true, qrToken: true } })
       : null
-    return NextResponse.json({ user, person })
+    // v1.10.0 (§2): the UI gates views SERVER-DRIVEN — role name + the exact
+    // permission list travel with the session (re-read on every call, so a
+    // role change applies on the next page load without re-login).
+    const access = await getAccess(user).catch(() => null)
+    return NextResponse.json({
+      user,
+      person,
+      access: access
+        ? {
+            roleSlug: access.roleSlug,
+            roleName: access.roleName,
+            scopeType: access.scopeType,
+            permissions: access.allPermissions ? ['*'] : [...access.permissions],
+          }
+        : null,
+    })
   } catch (err) {
     return fail(err)
   }

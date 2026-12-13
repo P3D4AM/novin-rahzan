@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { addDaysMarker, jalaliOfMarker, parseDayParam, parseJalaliStringToMarker } from '@/lib/time'
 import { recalcRange } from '@/lib/attendance'
@@ -26,7 +27,7 @@ async function recalcDay(date: Date) {
 
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('calendar.view'))
     const sp = req.nextUrl.searchParams
     // v1.6.0 (phase 1 stage 3): explicit date-only day params — UTC-midnight markers, never tz-shifted
     const from = parseDayParam(sp.get('from'))
@@ -44,7 +45,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('calendar.manage')).user
     const b = (await req.json()) as { dateJalali?: unknown; date?: unknown; title?: unknown; type?: unknown }
     // v1.6.0 (phase 1 stage 3): Jalali string → marker via the central module;
     // date-only values → UTC-midnight marker (no tz shift). Identical results to
@@ -118,7 +119,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('calendar.manage')).user
     const b = (await req.json()) as { id?: unknown; title?: unknown }
     const id = typeof b.id === 'string' ? b.id : ''
     const title = typeof b.title === 'string' ? b.title.trim() : ''
@@ -157,7 +158,7 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('calendar.manage')).user
     const id = req.nextUrl.searchParams.get('id') || ''
     const h = await db.holiday.findUnique({ where: { id } })
     if (!h) throw new ApiError(404, 'یافت نشد')

@@ -8,11 +8,21 @@ datasource db {
 }
 
 // ===================== Users & Sessions =====================
+// v1.10.0 (§2 RBAC): `role` stores the SLUG of a Role row. The four legacy
+// slugs (SUPER_ADMIN | ADMIN | APPROVER | EMPLOYEE) are created as SYSTEM
+// roles by migrate-v1.10.0.mjs with permission sets EXACTLY matching the
+// legacy rank behavior — existing users keep working with zero data change.
+// Custom roles simply introduce NEW slug values. The role is re-read from the
+// DB on every request (session lookup), so permission changes apply
+// immediately. NOTE: role→Role.slug is a SOFT link (no hard FK on purpose):
+// prisma db push on an existing user database would have to REBUILD the User
+// table to add the FK — a risky operation this project must not perform on
+// real data; app code + migrate-v1.10.0.mjs guarantee the slug rows exist.
 model User {
   id           String    @id @default(cuid())
   username     String    @unique
   passwordHash String
-  role         String    @default("EMPLOYEE") // SUPER_ADMIN | ADMIN | APPROVER | EMPLOYEE
+  role         String    @default("EMPLOYEE") // Role.slug (legacy or custom)
   fullName     String
   phone        String?
   email        String?
@@ -22,6 +32,34 @@ model User {
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
   sessions     Session[]
+  smsRecipients SmsRecipient[]
+}
+
+// v1.10.0 (§2) — CUSTOM ROLES + PERMISSION MATRIX + ORG SCOPE.
+// permissionsJson: string[] of "<module>.<action>" keys from the registry in
+//   src/lib/rbac.ts (PERMISSIONS). "*" grants everything (SUPER_ADMIN only).
+// scopeType — the ORGANIZATIONAL reach of the role, deliberately SEPARATE from
+//   its powers (the task's "مدیر فروش فقط بخش فروش"):
+//   ALL  — whole organization (legacy behavior)
+//   SELF — only the user's own linked personnel data
+//   DEPARTMENTS — only scopeDepartmentIds (list of department ids)
+//   MANAGED — direct subordinates: personnel with directManagerId = the
+//             acting user's personnel, plus members of departments the acting
+//             user manages (Department.managerPersonnelId). One bounded level,
+//             never recursive (cycle-safe by construction).
+// SUPER_ADMIN is implicitly ALL.
+model Role {
+  id                  String   @id @default(cuid())
+  slug                String   @unique
+  name                String // Persian display name
+  description         String?
+  permissionsJson     String   @default("[]") // JSON string[] of permission keys
+  isSystem            Boolean  @default(false) // the 4 migrated legacy roles
+  scopeType           String   @default("ALL") // ALL | SELF | DEPARTMENTS | MANAGED
+  scopeDepartmentIds  String   @default("[]") // JSON string[] (scopeType=DEPARTMENTS)
+  active              Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 }
 
 model Session {
@@ -38,6 +76,10 @@ model Department {
   id          String       @id @default(cuid())
   name        String       @unique
   description String?
+  // v1.10.0 (§2): the department's manager (persistent manager structure —
+  // users with a MANAGED-scope role see this department's members). Nullable;
+  // SetNull keeps departments alive when the manager personnel row goes.
+  managerPersonnelId String? // Personnel.id (read by scope resolution; no FK cycle)
   createdAt   DateTime     @default(now())
   personnel   Personnel[]
 }
@@ -79,6 +121,13 @@ model Personnel {
   annualLeaveDays  Float          @default(26)
   defaultShiftId   String?
   notes            String?
+  // ---- v1.10.0 (§2): DIRECT SUPERVISOR (persistent manager structure).
+  // The acting user's linked personnel row; MANAGED-scope roles see people
+  // whose directManagerId points at them. Nullable self-relation, cycle-safe:
+  // the API rejects chains that loop back (A→B→A).
+  directManagerId  String?
+  directManager    Personnel?     @relation("DirectManager", fields: [directManagerId], references: [id], onDelete: SetNull)
+  directReports    Personnel[]    @relation("DirectManager")
   department       Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
   jobTitle         JobTitle?      @relation(fields: [jobTitleId], references: [id], onDelete: SetNull)
   employmentType   EmploymentType? @relation(fields: [employmentTypeId], references: [id], onDelete: SetNull)
@@ -96,6 +145,11 @@ model Personnel {
   payrollLines     PayrollLine[]
   smsSubscriptions SmsSubscription[]
   smsOutbox        SmsOutbox[]
+  // v1.10.0 (§3): frozen-line corrections live here, never on the line itself
+  payrollAmendments PayrollAmendment[]
+  // v1.10.0 (§9): Ideal identity mapping + override audit
+  idealMaps        IdealPersonMap[]
+  idealOverrides   IdealOverrideLog[]
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
 }
@@ -709,14 +763,27 @@ model NotificationRule {
 
 model Notification {
   id        String   @id @default(cuid())
-  userId    String?
-  role      String? // broadcast target role
+  userId    String? // per-user rows (v1.10.0: the ONLY rows still created)
+  role      String? // LEGACY role-broadcast rows (kept readable; none created since v1.10.0)
   title     String
   body      String
   type      String   @default("INFO")
   refId     String?
-  read      Boolean  @default(false)
+  read      Boolean  @default(false) // per-user read state (rows are per-user)
+  // v1.10.0 (§7): structural idempotency — creators pass a stable key
+  // (e.g. "LATE|<personId>|<dayMarker>"); a re-trigger of the same logical
+  // event is IGNORED instead of duplicating. NULL = exempt (unique allows it).
+  dedupeKey String?
+  // v1.10.0 (§7): event origin for the history view — RULE | SYSTEM | SMS |
+  // IDEAL | CALENDAR (null = legacy rows → shown as SYSTEM).
+  source    String?
   createdAt DateTime @default(now())
+
+  @@index([userId, read])
+  // structural idempotency per user: one logical event (dedupeKey) → at most
+  // ONE row per user. NULL dedupeKey rows are exempt (SQLite allows many NULLs).
+  @@unique([userId, dedupeKey])
+  @@index([createdAt])
 }
 
 // ===================== Settings & Audit =====================
@@ -732,7 +799,15 @@ model AuditLog {
   entity    String?
   entityId  String?
   details   String?
+  // v1.10.0 (§2/§10): the mandatory REASON of sensitive operations (manual
+  // hours, overrides, payroll amendments, permission changes, Ideal-conflicting
+  // local changes) as its own queryable column — details stays JSON metadata.
+  reason    String?
   createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([userId])
+  @@index([action])
 }
 
 // =====================================================================
@@ -836,6 +911,7 @@ model PayrollRun {
   createdAt   DateTime     @default(now())
   updatedAt   DateTime     @updatedAt
   lines       PayrollLine[]
+  amendments  PayrollAmendment[]
 
   @@unique([jYear, jMonth])
 }
@@ -876,12 +952,51 @@ model PayrollLine {
   adjustmentReason    String?
   adjustedBy          String?
   adjustedAt          DateTime?
-  amendedFromLineId   String? // اصلاحیهٔ فیش نهایی‌شدهٔ قبلی
+  // LEGACY v1.9.3 amendment pointer — the broken in-place amend path. Kept for
+  // reading; nothing new is written to it (PayrollAmendment replaces it).
+  amendedFromLineId   String? // اصلاحیهٔ فیش نهایی‌شدهٔ قبلی (legacy)
   createdAt           DateTime @default(now())
   run                 PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
   personnel           Personnel @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+  amendmentSources   PayrollAmendment[] @relation("AmendmentSource")
 
   @@unique([runId, personnelId])
+}
+
+// v1.10.0 (§3) — PAYROLL AMENDMENT (اصلاحیهٔ دورهٔ نهایی‌شده).
+// FINALIZED PayrollLines are FROZEN — the ONLY legal correction is one or
+// more amendments recorded here. The original line is never touched;
+// oldNetPay/newNetPay keep the exact before→after values; every amendment
+// carries a mandatory reason + creator + (on approval) approver. Multiple
+// amendments per line are allowed sequentially (each new one amends the
+// net of original+previous APPROVED amendments). Totals/exports show lines
+// + APPROVED amendments with their own visible rows — never a silent merge.
+// The old in-place `amend` action (v1.9.3) was structurally broken: it created
+// a PayrollLine with the same (runId, personnelId) → guaranteed unique-key
+// violation. It is replaced by this table; migrate-v1.10.0.mjs converts any
+// orphaned rows produced by that broken path (see migration for details).
+model PayrollAmendment {
+  id               String    @id @default(cuid())
+  runId            String
+  personnelId      String
+  sourceLineId     String // the ORIGINAL FINALIZED PayrollLine (frozen reference)
+  // JSON [{key,label,kind:'earning'|'deduction',amount,insuranceSubject,taxSubject}]
+  adjustmentsJson  String
+  oldNetPay        Int // net of original line + prior APPROVED amendments
+  newNetPay        Int // oldNetPay + (earnings − deductions) of this amendment
+  reason           String // مandatory — why the amendment exists
+  status           String    @default("DRAFT") // DRAFT | APPROVED
+  createdBy        String
+  createdAt        DateTime  @default(now())
+  approvedBy       String?
+  approvedAt       DateTime?
+  run              PayrollRun       @relation(fields: [runId], references: [id], onDelete: Cascade)
+  personnel        Personnel       @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+  sourceLine       PayrollLine     @relation("AmendmentSource", fields: [sourceLineId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
+  @@index([personnelId])
+  @@index([status])
 }
 
 // v1.9.3 (§8) — saved report presets per user (frequently-used filter sets).
@@ -921,6 +1036,46 @@ model SmsSubscription {
   @@index([targetPhone])
 }
 
+// v1.10.0 (§6) — SMS RECIPIENTS ARE SYSTEM USERS. The v1.9.3 subscription
+// (personnel+phone) is superseded by this user-centred model:
+//   * userId — the system user receiving the SMS (nullable ONLY for legacy
+//     rows imported by the migration from SmsSubscription when no user had
+//     that phone — the row keeps working phone-wise and the admin can link
+//     a user to it later; nothing is dropped, nobody stops receiving);
+//   * phonesJson — the user's mobiles (MULTI-number, dedup'd); the structural
+//     anti-resend stays unique(punchId, phone) on SmsOutbox — every phone gets
+//     at most ONE message per punch, ever;
+//   * onIn/onOut — receive on entry, exit, or both;
+//   * watchMode — WHOSE punches notify this user:
+//       SELF        — own linked personnel (default for plain users)
+//       ALL         — everyone (admin-style monitors)
+//       DEPARTMENTS — departments in watchJson (a manager limited to their
+//                     subset — the task's "manager only receives subset")
+//       PERSONS     — explicit personnel ids in watchJson
+//   A user with a MANAGED/DEPARTMENTS-scope role and watchMode=ALL still only
+//   receives their own scope's people (server-side intersection with the
+//   user's RBAC visibility) — a manager can never subscribe outside their
+//   org scope (validated at write time).
+model SmsRecipient {
+  id          String    @id @default(cuid())
+  userId      String? // User.id — null ONLY for migrated legacy rows
+  user        User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  phonesJson  String // JSON string[] of Iranian mobiles (09xxxxxxxxx), ≥1
+  onIn        Boolean   @default(true)
+  onOut       Boolean   @default(true)
+  enabled     Boolean   @default(true)
+  watchMode   String    @default("SELF") // SELF | ALL | DEPARTMENTS | PERSONS
+  watchJson   String    @default("[]") // JSON string[] — dept ids or person ids
+  note        String?
+  legacy      Boolean   @default(false) // imported from SmsSubscription by migration
+  createdBy   String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([userId])
+  @@index([enabled])
+}
+
 // Reliable OUTBOX: punch recording only ENQUEUES (never sends inline — a
 // failing SMS service can never block/fail the punch pipeline). A background
 // dispatch tick (src/lib/scheduler.ts) sends due messages with exponential
@@ -949,4 +1104,89 @@ model SmsOutbox {
   @@index([status, nextAttemptAt])
   @@index([createdAt])
   @@index([personId])
+}
+
+// =====================================================================
+// v1.10.0 (§9) — IDEAL INTEGRATION INFRASTRUCTURE (صادقانه — بدون حدس API)
+// =====================================================================
+// Ideal is the authoritative source for personnel / leave / mission master
+// data; HozorPlus owns the attendance computation. NO endpoint/field of a
+// real Ideal API is invented here: the adapter (src/lib/ideal-adapter.ts)
+// declares the CONTRACT only; with no verified documentation the integration
+// stays DISABLED by default and every method reports NOT_CONFIGURED. The
+// models below are the persistent backbone required by the task: settings,
+// durable ID mapping (never name-matching), sync history, and override audit.
+
+// Singleton settings row (id='ideal'): connection + behavior. apiKeyEnc uses
+// the same AES-256-GCM at-rest protection as the SMS key (prefixed enc:v1:).
+model IdealSetting {
+  id            String    @id // always "ideal"
+  enabled       Boolean   @default(false) // master switch — OFF until configured
+  baseUrl       String? // tenant base URL (as provided by the customer's doc)
+  apiKeyEnc     String? // encrypted API key (enc:v1:… format — never plaintext)
+  personnelSync Boolean   @default(true) // sync personnel master data
+  leaveSync     Boolean   @default(true) // sync leave requests
+  missionSync   Boolean   @default(true) // sync missions (مأموریت)
+  conflictPolicy String   @default("MANUAL") // MANUAL — conflicts ALWAYS go to an admin decision
+  pollMinutes   Int       @default(0) // 0 = polling off (webhook/scheduled sync per real docs)
+  lastSyncAt    DateTime?
+  updatedAt     DateTime  @updatedAt
+}
+
+// DURABLE person identity mapping (the task's "نگاشت ID ماندگار").
+// Never matches by name: the mapping is created once (manually or by a sync
+// run with admin confirmation) and survives renames on both sides.
+model IdealPersonMap {
+  id             String    @id @default(cuid())
+  personnelId   String    @unique
+  personnel     Personnel @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+  idealGuid     String? // Ideal's stable person GUID (when the real API provides one)
+  idealCode     String? // Ideal's personnel code
+  idealName     String? // last seen display name (audit/diff only — never the join key)
+  status        String    @default("ACTIVE") // ACTIVE | CONFLICT | UNLINKED
+  mappedBy      String? // acting admin username (audit)
+  mappedAt      DateTime  @default(now())
+  lastSeenAt    DateTime?
+
+  @@index([status])
+}
+
+// One row per synchronization attempt (manual or scheduled). Sanitized
+// errors only — never secrets. Same resilience pattern as CalendarSyncLog:
+// a failed run leaves the previous data untouched.
+model IdealSyncRun {
+  id             String   @id @default(cuid())
+  mode           String   @default("MANUAL") // MANUAL | SCHEDULED | WEBHOOK
+  status         String   @default("RUNNING") // RUNNING | SUCCESS | PARTIAL | FAILED
+  startedAt      DateTime @default(now())
+  finishedAt     DateTime?
+  personsSeen    Int      @default(0)
+  personsApplied Int      @default(0)
+  leavesSeen     Int      @default(0)
+  leavesApplied  Int      @default(0)
+  missionsSeen   Int      @default(0)
+  missionsApplied Int     @default(0)
+  conflicts      Int      @default(0)
+  error          String? // sanitized — no secrets, no raw payloads
+
+  @@index([startedAt])
+}
+
+// A LOCAL change that contradicts the Ideal-side value (the task's override
+// rule): keeps BOTH values, the mandatory reason, and the acting user. The
+// local value is never silently deleted; conflicts surface for an admin.
+model IdealOverrideLog {
+  id             String   @id @default(cuid())
+  personnelId   String
+  personnel     Personnel @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+  entity        String // PERSONNEL | LEAVE | MISSION
+  localId       String? // local row id when applicable
+  idealValue    String // JSON — what Ideal holds
+  localValue    String // JSON — what HozorPlus holds (the override)
+  reason        String // MANDATORY — why the local change stands
+  changedBy     String // acting user
+  createdAt     DateTime @default(now())
+
+  @@index([personnelId])
+  @@index([createdAt])
 }

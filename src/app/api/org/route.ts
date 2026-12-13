@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 
 /** Shared minimal shape of the three org tables (the union of the concrete
@@ -19,7 +20,7 @@ const TABLES: Record<string, { model: OrgModel; label: string }> = {
 
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('org.view'))
     const type = req.nextUrl.searchParams.get('type') || 'dept'
     const t = TABLES[type]
     if (!t) throw new ApiError(400, 'نوع نامعتبر')
@@ -32,7 +33,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('org.manage'))
     const { type, name, description } = await req.json()
     const t = TABLES[type]
     if (!t || !name) throw new ApiError(400, 'نام الزامی است')
@@ -45,7 +46,7 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('org.manage'))
     const sp = req.nextUrl.searchParams
     const type = sp.get('type') || ''
     const id = sp.get('id') || ''

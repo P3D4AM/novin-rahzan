@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { datesBetween } from '@/lib/jalali'
 import { parseDayParam } from '@/lib/time'
@@ -8,7 +9,7 @@ import { recalcRange } from '@/lib/attendance'
 
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('shifts.view'))
     const sp = req.nextUrl.searchParams
     // v1.6.0 (phase 1 stage 3): explicit date-only day params (UTC-midnight markers, no tz shift)
     const from = parseDayParam(sp.get('from'))
@@ -27,7 +28,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const b = await req.json()
     // b: { personIds: string[], from: date, to: date, shiftId?: string|null (null=تعطیلی), weekdays?: number[] }
     const personIds: string[] = b.personIds || []
@@ -64,7 +65,7 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const sp = req.nextUrl.searchParams
     const personId = sp.get('personId') || ''
     const date = parseDayParam(sp.get('date'))

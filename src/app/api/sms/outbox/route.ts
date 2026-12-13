@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { dispatchSmsOutbox } from '@/lib/sms'
 
@@ -14,7 +15,7 @@ import { dispatchSmsOutbox } from '@/lib/sms'
  */
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('sms.view'))
     const sp = req.nextUrl.searchParams
     const status = sp.get('status') || ''
     const page = Math.max(1, Number(sp.get('page') || 1))
@@ -41,7 +42,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('sms.view')).user
     const b = await req.json()
 
     if (b.action === 'retry') {

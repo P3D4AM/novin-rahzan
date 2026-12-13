@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail, badRequest } from '@/lib/api'
 // Phase 3, item 9 + Stage 7 review fix: the SAME pure validator gates the
 // form and the API — an invalid segment can no longer be stored even by a
@@ -11,7 +12,7 @@ import { createShift, updateShift, deleteShift, ShiftValidationError } from '@/l
 
 export async function GET() {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('shifts.view'))
     const shifts = await db.shift.findMany({ include: { segments: { orderBy: { order: 'asc' } } }, orderBy: { name: 'asc' } })
     return NextResponse.json({ shifts })
   } catch (err) {
@@ -21,7 +22,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const b = await req.json()
     const shift = await createShift(db, {
       name: b.name,
@@ -46,7 +47,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const b = await req.json()
     if (!b.id) throw new ApiError(400, 'شناسه لازم است')
     // Stage 7 review fix: `segments` ABSENT (undefined) in the body ⇒ the
@@ -82,7 +83,7 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const id = req.nextUrl.searchParams.get('id') || ''
     await deleteShift(db, id)
     return NextResponse.json({ ok: true })

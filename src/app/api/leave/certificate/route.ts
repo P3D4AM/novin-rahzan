@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError, hasRole } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm, can, resolveScope, auditSensitive } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 
 /**
@@ -21,7 +22,7 @@ const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024 // 5 MB
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('EMPLOYEE')
+    const ctx = await requirePerm('leave.view_own')
     const form = await req.formData()
     const leaveRequestId = String(form.get('leaveRequestId') || '')
     const file = form.get('file')
@@ -32,8 +33,13 @@ export async function POST(req: NextRequest) {
     const row = await db.leaveRequest.findUnique({ where: { id: leaveRequestId }, include: { leaveType: true } })
     if (!row) throw new ApiError(404, 'درخواست مرخصی یافت نشد')
     if (!row.leaveType.isSick) throw new ApiError(400, 'بارگذاری گواهی فقط برای مرخصی استعلاجی مجاز است')
-    const own = user.personId === row.personId
-    if (!own && !hasRole(user, 'APPROVER')) throw new ApiError(403, 'اجازه بارگذاری گواهی برای این درخواست را ندارید')
+    const own = ctx.user.personId === row.personId
+    const canSeeAll = can(ctx, 'leave.view_all')
+    if (!own && !canSeeAll) throw new ApiError(403, 'اجازه بارگذاری گواهی برای این درخواست را ندارید')
+    if (!own && canSeeAll) {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(row.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
 
     const buf = Buffer.from(await file.arrayBuffer())
     const cert = await db.leaveCertificateFile.create({
@@ -43,7 +49,7 @@ export async function POST(req: NextRequest) {
         mimeType: file.type || 'application/octet-stream',
         sizeBytes: buf.byteLength,
         dataBase64: buf.toString('base64'),
-        uploadedBy: user.username,
+        uploadedBy: ctx.user.username,
       },
     })
     // a certificate file marks the request's certificate as SUBMITTED
@@ -52,7 +58,7 @@ export async function POST(req: NextRequest) {
     }
     await db.auditLog.create({
       data: {
-        userId: user.id,
+        userId: ctx.user.id,
         action: 'LEAVE_CERTIFICATE_UPLOAD',
         entity: 'LeaveCertificateFile',
         entityId: cert.id,
@@ -67,15 +73,20 @@ export async function POST(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
-    const user = await requireRole('EMPLOYEE')
+    const ctx = await requirePerm('leave.view_own')
     const id = req.nextUrl.searchParams.get('id') || ''
     const cert = await db.leaveCertificateFile.findUnique({
       where: { id },
       include: { leaveRequest: { select: { personId: true } } },
     })
     if (!cert) throw new ApiError(404, 'گواهی یافت نشد')
-    const own = user.personId === cert.leaveRequest.personId
-    if (!own && !hasRole(user, 'APPROVER')) throw new ApiError(403, 'دسترسی به این گواهی ندارید')
+    const own = ctx.user.personId === cert.leaveRequest.personId
+    const canSeeAll = can(ctx, 'leave.view_all')
+    if (!own && !canSeeAll) throw new ApiError(403, 'دسترسی به این گواهی ندارید')
+    if (!own && canSeeAll) {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(cert.leaveRequest.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
 
     const buf = Buffer.from(cert.dataBase64, 'base64')
     return new NextResponse(new Uint8Array(buf), {
@@ -92,13 +103,13 @@ export async function GET(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const ctx = await requirePerm('leave.delete')
     const id = req.nextUrl.searchParams.get('id') || ''
     const cert = await db.leaveCertificateFile.findUnique({ where: { id } })
     if (!cert) throw new ApiError(404, 'گواهی یافت نشد')
     await db.leaveCertificateFile.delete({ where: { id } })
     await db.auditLog.create({
-      data: { userId: user.id, action: 'LEAVE_CERTIFICATE_DELETE', entity: 'LeaveCertificateFile', entityId: id },
+      data: { userId: ctx.user.id, action: 'LEAVE_CERTIFICATE_DELETE', entity: 'LeaveCertificateFile', entityId: id, reason: 'حذف فایل گواهی' },
     })
     return NextResponse.json({ ok: true })
   } catch (err) {

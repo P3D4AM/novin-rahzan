@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { durationText, faDigits } from '@/lib/jalali'
 import { tehranTodayMarker, addDaysMarker, formatJalaliMarker, parseDayParam } from '@/lib/time'
@@ -197,7 +197,7 @@ const SYSTEM_PROMPT = `شما «دستیار حضور+» هستید؛ دستیا
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('APPROVER')
+    const user = (await requirePerm('ai.use')).user
     const { message } = await req.json()
     if (!message?.trim()) return NextResponse.json({ error: 'پیام خالی است' }, { status: 400 })
 

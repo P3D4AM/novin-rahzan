@@ -4,11 +4,20 @@ import { getSessionUser } from '@/lib/auth'
 import { fail } from '@/lib/api'
 import { jalaliOfInstant, jalaliMonthRange } from '@/lib/time'
 import { sanitizeDeviceForApi } from '@/lib/device-secrets'
+import { getAccess, can, PUBLIC_SETTING_KEYS } from '@/lib/rbac'
+import { isEncryptedSecret } from '@/lib/secret-box'
 
 export async function GET() {
   try {
     const user = await getSessionUser()
     if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
+    // v1.10.0 (§2): the bootstrap payload is permission-filtered server-side —
+    // the v1.9.3 route returned the WHOLE settings table (including the SMS
+    // API key, unmasked!), the device list and the user list to every user.
+    const access = await getAccess(user).catch(() => null)
+    const perms = access?.allPermissions ? ['*'] : [...(access?.permissions ?? [])]
+    const has = (p: string) => !!access && (access.allPermissions || access.permissions.has(p))
+
     // v1.6.0 (phase 1 stage 3): Tehran "today" via the central tz-aware module —
     // independent of the server machine timezone (was legacy toJalali → server-local getters)
     const now = new Date()
@@ -28,13 +37,24 @@ export async function GET() {
       db.notificationRule.findMany(),
     ])
     const settingsMap: Record<string, string> = {}
-    for (const s of settings) settingsMap[s.id] = s.value
+    const canEditSettings = has('settings.edit')
+    for (const s of settings) {
+      // the SMS API key NEVER leaves the process in any form
+      if (s.id === 'sms_api_key') continue
+      if (!canEditSettings && !PUBLIC_SETTING_KEYS.includes(s.id)) continue
+      settingsMap[s.id] = s.value
+    }
     return NextResponse.json({
       departments, jobTitles, employmentTypes, shifts, rotations, leaveTypes,
-      // v1.3.0: device rows are sanitized — the network password never leaves the process
-      devices: devices.map(sanitizeDeviceForApi), users, rules,
+      // v1.3.0: device rows are sanitized — the network password never leaves the process;
+      // v1.10.0: the device list itself needs devices.view
+      devices: has('devices.view') ? devices.map(sanitizeDeviceForApi) : [],
+      users: has('users.view') ? users : [],
+      rules: has('notifications.manage_rules') ? rules : [],
       holidays, settings: settingsMap,
       today: { jy, jm, jd },
+      // v1.10.0: server-driven UI gating
+      access: { roleSlug: access?.roleSlug ?? user.role, roleName: access?.roleName ?? user.role, scopeType: access?.scopeType ?? 'SELF', permissions: perms },
     })
   } catch (err) {
     return fail(err)

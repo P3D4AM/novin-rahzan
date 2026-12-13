@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { parseDayParam, tehranDayRangeInstantWindow } from '@/lib/time'
 
@@ -33,7 +33,7 @@ import { parseDayParam, tehranDayRangeInstantWindow } from '@/lib/time'
  */
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('devices.logs'))
     const sp = req.nextUrl.searchParams
     const take = Math.min(Math.max(Number(sp.get('take') ?? 100) || 100, 1), 500)
     const skip = Math.max(Number(sp.get('skip') ?? 0) || 0, 0)

@@ -260,6 +260,15 @@ if errorlevel 1 (
     echo           and run INSTALL.bat again.
     goto :fail
 )
+node scripts\migrate-v1.10.0.mjs up
+if errorlevel 1 (
+    echo.
+    echo   [ERROR] Data migration v1.10.0 failed ^(stage 5b/8^).
+    echo           The migration output above names the exact cause. The
+    echo           database backup from stage 4b is untouched - fix the cause
+    echo           and run INSTALL.bat again.
+    goto :fail
+)
 
 REM ================== 6) .env (PRESERVE existing variables) ==================
 echo.

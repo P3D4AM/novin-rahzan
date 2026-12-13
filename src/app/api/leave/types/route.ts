@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 
 export async function GET() {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('leave.view_own'))
     const items = await db.leaveType.findMany({ orderBy: { name: 'asc' } })
     return NextResponse.json({ items })
   } catch (err) {
@@ -15,7 +16,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('leave.manage_types'))
     const b = await req.json()
     if (!b.name) throw new ApiError(400, 'نام الزامی است')
     // Phase 2 S3 (approved_credit): mission is an EXPLICIT flag on the type —
@@ -29,7 +30,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('leave.manage_types'))
     const b = await req.json()
     if (!b.id) throw new ApiError(400, 'شناسه لازم است')
     // Phase 2 S3: isMission is optional on edit — omitted keeps the current
@@ -47,7 +48,7 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('leave.manage_types'))
     const id = req.nextUrl.searchParams.get('id') || ''
     const inUse = await db.leaveRequest.count({ where: { leaveTypeId: id } })
     if (inUse) throw new ApiError(400, 'این نوع مرخصی درخواست ثبت‌شده دارد')

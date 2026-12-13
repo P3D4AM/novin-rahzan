@@ -21,19 +21,66 @@ export async function emitRealtime(event: string, payload: unknown) {
   }
 }
 
-async function notifyRoles(roles: string[], title: string, body: string, type: string, refId?: string) {
-  for (const role of roles) {
-    await db.notification.create({ data: { role, title, body, type, refId } })
+/**
+ * v1.10.0 (§7) — idempotent per-user notification.
+ * =====================================================================
+ * Fixes over v1.9.3 (docs/AUDIT-v1.10.0.md F1/F2/F4):
+ *   * NO role-broadcast rows are created anymore — the roles→users resolution
+ *     happens HERE, so every row belongs to exactly ONE user (independent
+ *     `read` state, no double rows in the bell);
+ *   * `dedupeKey` gives STRUCTURAL idempotency: re-triggering the same logical
+ *     event (e.g. LATE|personId|day) is a no-op — the late-notification storm
+ *     on every subsequent punch is gone;
+ *   * `source` records the event origin for the history view.
+ */
+export async function notifyUser(input: {
+  userId: string
+  title: string
+  body: string
+  type?: string
+  refId?: string
+  dedupeKey?: string
+  source?: string
+}): Promise<boolean> {
+  const { userId, title, body, type = 'INFO', refId, dedupeKey, source = 'SYSTEM' } = input
+  try {
+    await db.notification.create({ data: { userId, title, body, type, refId, dedupeKey: dedupeKey ?? null, source } })
+  } catch {
+    // unique(userId, dedupeKey) violation → this logical event was already
+    // delivered to this user: the desired no-op (structural idempotency).
+    return false
   }
-  const users = await db.user.findMany({ where: { role: { in: roles }, active: true } })
-  for (const u of users) {
-    await db.notification.create({ data: { userId: u.id, title, body, type, refId } })
-  }
+  await emitRealtime('notification', { userId, title, body, type })
+  return true
 }
 
-export async function notifyUser(userId: string, title: string, body: string, type = 'INFO', refId?: string) {
-  await db.notification.create({ data: { userId, title, body, type, refId } })
-  await emitRealtime('notification', { userId, title, body, type })
+/** Resolve the target roles to their ACTIVE users and notify each of them
+ *  (per-user rows only). Returns the number of users actually notified. */
+export async function notifyRoles(input: {
+  roles: string[]
+  title: string
+  body: string
+  type?: string
+  refId?: string
+  dedupeKeyPrefix?: string
+  source?: string
+}): Promise<number> {
+  const users = await db.user.findMany({ where: { role: { in: input.roles }, active: true }, select: { id: true } })
+  let delivered = 0
+  for (const u of users) {
+    const ok = await notifyUser({
+      userId: u.id,
+      title: input.title,
+      body: input.body,
+      type: input.type,
+      refId: input.refId,
+      // same logical event per (prefix + user): repeated triggers are no-ops
+      dedupeKey: input.dedupeKeyPrefix ? `${input.dedupeKeyPrefix}|${u.id}` : undefined,
+      source: input.source,
+    })
+    if (ok) delivered++
+  }
+  return delivered
 }
 
 /** Fire after a new punch is recorded: evaluate rules + emit live feed */
@@ -65,12 +112,17 @@ export async function onPunchRecorded(input: {
     })
     if (daily && daily.lateMinutes > (inRule.thresholdMin || 0) && (inRule.thresholdMin || 0) >= 0) {
       const mins = daily.lateMinutes
-      await notifyRoles(
-        [inRule.notifyRole],
-        `تأخیر ${personName}`,
-        `${personName} امروز با ${mins} دقیقه تأخیر وارد شد.`,
-        'LATE'
-      )
+      // v1.10.0 (§7): dedupeKey LATE|person|day — the first late punch of the
+      // day notifies; further punches CANNOT re-notify (v1.9.3 spammed one
+      // notification per punch).
+      await notifyRoles({
+        roles: [inRule.notifyRole],
+        title: `تأخیر ${personName}`,
+        body: `${personName} امروز با ${mins} دقیقه تأخیر وارد شد.`,
+        type: 'LATE',
+        dedupeKeyPrefix: `LATE|${personId}|${today.toISOString().slice(0, 10)}`,
+        source: 'RULE',
+      })
     }
   }
 
@@ -97,12 +149,18 @@ export async function runAbsenceSweep() {
     if (!daily) continue
     if (daily.status === 'ABSENT') {
       absents++
-      await notifyRoles(
-        [absentRule.notifyRole],
-        `غیبت ${p.firstName} ${p.lastName}`,
-        `برای ${p.firstName} ${p.lastName} در تاریخ ${day.toISOString().slice(0, 10)} غیبت ثبت شد.`,
-        'ABSENT'
-      )
+      // v1.10.0 (§7): dedupeKey ABSENT|person|day + Jalali date in the text
+      // (the v1.9.3 version printed a raw Gregorian ISO date).
+      const { formatJalaliMarker } = await import('@/lib/time')
+      const jalaliDay = formatJalaliMarker(day, { fa: true })
+      await notifyRoles({
+        roles: [absentRule.notifyRole],
+        title: `غیبت ${p.firstName} ${p.lastName}`,
+        body: `برای ${p.firstName} ${p.lastName} در تاریخ ${jalaliDay} غیبت ثبت شد.`,
+        type: 'ABSENT',
+        dedupeKeyPrefix: `ABSENT|${p.id}|${day.toISOString().slice(0, 10)}`,
+        source: 'RULE',
+      })
     }
   }
   await emitRealtime('absence-sweep', { absents, date: day.toISOString() })
@@ -115,13 +173,15 @@ export async function onLeaveRequest(requestId: string) {
   const req = await db.leaveRequest.findUnique({ where: { id: requestId }, include: { person: true } })
   if (!req || !rule) return
   const fullName = `${req.person.firstName} ${req.person.lastName}`
-  await notifyRoles(
-    [rule.notifyRole],
-    'درخواست مرخصی جدید',
-    `${fullName} درخواست مرخصی ثبت کرد (${req.kind === 'DAILY' ? 'روزانه' : 'ساعتی'}).`,
-    'LEAVE_REQUEST',
-    requestId
-  )
+  await notifyRoles({
+    roles: [rule.notifyRole],
+    title: 'درخواست مرخصی جدید',
+    body: `${fullName} درخواست مرخصی ثبت کرد (${req.kind === 'DAILY' ? 'روزانه' : 'ساعتی'}).`,
+    type: 'LEAVE_REQUEST',
+    refId: requestId,
+    dedupeKeyPrefix: `LEAVE_REQ|${requestId}`,
+    source: 'RULE',
+  })
   await emitRealtime('leave-request', { requestId, fullName, kind: req.kind })
 }
 
@@ -161,23 +221,28 @@ export async function createPunchNotifications(input: {
   }
   const fmt = new Intl.DateTimeFormat('fa-IR', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Tehran' })
   for (const [uid, agg] of perUser) {
-    await notifyUser(
-      uid,
-      'تردد جدید ثبت شد',
-      `${agg.count === 1 ? 'یک تردد جدید' : `${agg.count.toLocaleString('fa-IR')} تردد جدید`} شما از دستگاه «${input.deviceName}» دریافت شد — آخرین ساعت ${fmt.format(agg.lastAt)}.`,
-      'PUNCH',
-    )
+    await notifyUser({
+      userId: uid,
+      title: 'تردد جدید ثبت شد',
+      body: `${agg.count === 1 ? 'یک تردد جدید' : `${agg.count.toLocaleString('fa-IR')} تردد جدید`} شما از دستگاه «${input.deviceName}» دریافت شد — آخرین ساعت ${fmt.format(agg.lastAt)}.`,
+      type: 'PUNCH',
+      // one notification per user per RUN (aggregated)
+      dedupeKey: `PUNCH_RUN|${input.runId}|${uid}`,
+      source: 'SYSTEM',
+    })
   }
   const unmatched = await db.rawPunch.count({ where: { syncRunId: input.runId, matchStatus: 'UNMATCHED' } })
   let adminNotifications = 0
   if (unmatched > 0) {
-    await notifyRoles(
-      ['ADMIN', 'SUPER_ADMIN'],
-      'تردد بدون تطبیق دریافت شد',
-      `${unmatched.toLocaleString('fa-IR')} تردد بدون تطبیق کارمند از دستگاه «${input.deviceName}» دریافت و نگه‌داشته شد (حذف نمی‌شود) — با تعریف پرسنل مربوط، خودکار تطبیق می‌خورد.`,
-      'UNMATCHED_PUNCH',
-    )
-    adminNotifications = 1
+    const n = await notifyRoles({
+      roles: ['ADMIN', 'SUPER_ADMIN'],
+      title: 'تردد بدون تطبیق دریافت شد',
+      body: `${unmatched.toLocaleString('fa-IR')} تردد بدون تطبیق کارمند از دستگاه «${input.deviceName}» دریافت و نگه‌داشته شد (حذف نمی‌شود) — با تعریف پرسنل مربوط، خودکار تطبیق می‌خورد.`,
+      type: 'UNMATCHED_PUNCH',
+      dedupeKeyPrefix: `UNMATCHED_RUN|${input.runId}`,
+      source: 'SYSTEM',
+    })
+    adminNotifications = n > 0 ? 1 : 0
   }
   return { userNotifications: perUser.size, adminNotifications, usersNotified: perUser.size }
 }

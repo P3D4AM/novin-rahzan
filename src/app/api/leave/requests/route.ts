@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError, hasRole } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
+import { requirePerm, can, resolveScope, auditSensitive } from '@/lib/rbac'
 import { onLeaveRequest, notifyUser } from '@/lib/notify'
 import { recalcRange } from '@/lib/attendance'
 import { dayMarkerOf, addDaysMarker, parseInstantParam } from '@/lib/time'
@@ -19,15 +20,31 @@ function affectedWorkdayRange(startDateTime: Date, endDateTime: Date): { from: D
 
 export async function GET(req: NextRequest) {
   try {
-    const user = await requireRole('EMPLOYEE')
+    // v1.10.0 (§2): leave.view_own as the entry guard; leave.view_all grants
+    // the wider list — BUT always intersected with the acting user's ORG SCOPE
+    // (a department manager sees only their people's requests).
+    const ctx = await requirePerm('leave.view_own')
+    const scope = await resolveScope(ctx)
+    const wide = can(ctx, 'leave.view_all')
     const sp = req.nextUrl.searchParams
     const status = sp.get('status') || ''
     const personId = sp.get('personId') || ''
     const mine = sp.get('mine') === '1'
     const where: Record<string, unknown> = {}
     if (status) where.status = status
-    if (personId) where.personId = personId
-    if (mine || user.role === 'EMPLOYEE') where.personId = user.personId ?? 'none'
+    if (!wide || mine) {
+      where.personId = ctx.user.personId ?? 'none'
+    } else if (personId) {
+      where.personId = personId
+    }
+    // scope push-down (managers/subset)
+    if (!scope.all) {
+      const ids = [...scope.ids]
+      const cur = where.personId
+      where.personId = typeof cur === 'string'
+        ? (ids.includes(cur) ? cur : '___NONE___')
+        : { in: ids.length ? ids : ['___NONE___'] }
+    }
     const items = await db.leaveRequest.findMany({
       where,
       include: {
@@ -48,10 +65,17 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('EMPLOYEE')
+    const ctx = await requirePerm('leave.create_own')
     const b = await req.json()
-    const personId = hasRole(user, 'ADMIN') && b.personId ? b.personId : user.personId
+    const canAny = can(ctx, 'leave.create_any')
+    const personId = canAny && b.personId ? b.personId : ctx.user.personId
     if (!personId) throw new ApiError(400, 'کاربر به پرسنلی متصل نیست')
+    // v1.10.0 (§2): creating a leave for SOMEONE ELSE requires the target to
+    // be INSIDE the acting user's org scope (404 — never reveal existence).
+    if (canAny && b.personId && personId !== ctx.user.personId) {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
     if (!b.leaveTypeId || !b.startDateTime || !b.endDateTime) throw new ApiError(400, 'نوع مرخصی و بازه زمانی الزامی است')
     // Phase 2 S5 (host-tz independence): leave spans are INSTANTS and must carry
     // an explicit timezone (full ISO with Z/±HH:MM). Timezone-less datetimes
@@ -77,8 +101,8 @@ export async function POST(req: NextRequest) {
         personId, leaveTypeId: b.leaveTypeId, kind: b.kind || (durationMinutes < 1440 ? 'HOURLY' : 'DAILY'),
         startDateTime: start, endDateTime: end, durationMinutes,
         reason: b.reason || null,
-        status: type.requiresApproval && !hasRole(user, 'ADMIN') ? 'PENDING' : hasRole(user, 'ADMIN') ? 'APPROVED' : 'PENDING',
-        ...(hasRole(user, 'ADMIN') ? { approverId: user.id, decidedAt: new Date() } : {}),
+        status: type.requiresApproval && !canAny ? 'PENDING' : canAny ? 'APPROVED' : 'PENDING',
+        ...(canAny ? { approverId: ctx.user.id, decidedAt: new Date() } : {}),
         // v1.9.3 (10): sick-leave certificate metadata. The certificate STATUS
         // starts SUBMITTED when a number/file is provided (the manager verifies
         // separately); compensation status is deliberately UNKNOWN — the
@@ -106,7 +130,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    const user = await requireRole('APPROVER')
+    const ctx = await requirePerm('leave.approve')
     const b = await req.json()
 
     // v1.9.3 (10): certificate verification / compensation bookkeeping —
@@ -115,6 +139,9 @@ export async function PUT(req: NextRequest) {
       if (!b.id) throw new ApiError(400, 'شناسه الزامی است')
       const row = await db.leaveRequest.findUnique({ where: { id: b.id }, include: { leaveType: true } })
       if (!row) throw new ApiError(404, 'درخواست یافت نشد')
+      // v1.10.0 (§2): scoped approvers verify only their own people
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(row.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
       if (!row.leaveType.isSick) throw new ApiError(400, 'این درخواست از نوع استعلاجی نیست')
       const certStatus = ['NONE', 'SUBMITTED', 'VERIFIED', 'REJECTED'].includes(b.certificateStatus) ? b.certificateStatus : null
       const compStatus = ['UNKNOWN', 'PENDING_SOCIAL_SECURITY', 'APPROVED_SOCIAL_SECURITY', 'REJECTED_SOCIAL_SECURITY', 'PAID_BY_EMPLOYER'].includes(b.sickCompensationStatus) ? b.sickCompensationStatus : null
@@ -129,7 +156,7 @@ export async function PUT(req: NextRequest) {
         },
       })
       await db.auditLog.create({
-        data: { userId: user.id, action: 'LEAVE_CERTIFICATE_UPDATE', entity: 'LeaveRequest', entityId: b.id, details: JSON.stringify({ certificateStatus: certStatus, sickCompensationStatus: compStatus }) },
+        data: { userId: ctx.user.id, action: 'LEAVE_CERTIFICATE_UPDATE', entity: 'LeaveRequest', entityId: b.id, details: JSON.stringify({ certificateStatus: certStatus, sickCompensationStatus: compStatus }), reason: 'وضعیت گواهی استعلاجی' },
       })
       return NextResponse.json({ item })
     }
@@ -137,16 +164,26 @@ export async function PUT(req: NextRequest) {
     if (!b.id || !b.status) throw new ApiError(400, 'شناسه و وضعیت الزامی است')
     const req0 = await db.leaveRequest.findUnique({ where: { id: b.id } })
     if (!req0) throw new ApiError(404, 'درخواست یافت نشد')
+    // v1.10.0 (§2): scoped approvers decide only their own people
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(req0.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
     if (req0.status !== 'PENDING' && b.status !== 'CANCELLED') throw new ApiError(400, 'این درخواست قبلاً بررسی شده است')
     const item = await db.leaveRequest.update({
       where: { id: b.id },
-      data: { status: b.status, approverId: user.id, decidedAt: new Date(), decisionNote: b.note || null },
+      data: { status: b.status, approverId: ctx.user.id, decidedAt: new Date(), decisionNote: b.note || null },
+    })
+    // v1.10.0 (§10): decisions are sensitive — audited with old→new
+    await auditSensitive({
+      userId: ctx.user.id, action: 'LEAVE_DECISION', entity: 'LeaveRequest', entityId: b.id,
+      old: { status: req0.status }, new: { status: item.status, note: b.note || null }, reason: 'تعیین تکلیف درخواست مرخصی',
     })
     // notify requester
     const req2 = await db.user.findFirst({ where: { personnelId: req0.personId } })
     if (req2) {
       const msg = b.status === 'APPROVED' ? 'درخواست مرخصی شما تأیید شد' : b.status === 'REJECTED' ? 'درخواست مرخصی شما رد شد' : 'درخواست مرخصی شما لغو شد'
-      await notifyUser(req2.id, 'نتیجه درخواست مرخصی', msg, b.status)
+      await notifyUser({ userId: req2.id, title: 'نتیجه درخواست مرخصی', body: msg, type: b.status, dedupeKey: `LEAVE_DECISION|${b.id}|${req2.id}`, source: 'RULE' })
     }
     const span = affectedWorkdayRange(req0.startDateTime, req0.endDateTime)
     await recalcRange([req0.personId], span.from, span.to)
@@ -158,13 +195,23 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('EMPLOYEE')
+    const ctx = await requirePerm('leave.view_own')
     const id = req.nextUrl.searchParams.get('id') || ''
     const item = await db.leaveRequest.findUnique({ where: { id } })
     if (!item) throw new ApiError(404, 'یافت نشد')
-    const canDelete = hasRole(user, 'ADMIN') || (user.personId === item.personId && item.status === 'PENDING')
+    const isAdminDelete = can(ctx, 'leave.delete')
+    const canDelete = isAdminDelete || (ctx.user.personId === item.personId && item.status === 'PENDING')
     if (!canDelete) throw new ApiError(403, 'اجازه حذف ندارید')
+    // v1.10.0 (§2): a scoped admin deletes only inside their scope
+    if (isAdminDelete && ctx.user.personId !== item.personId) {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(item.personId)) throw new ApiError(404, 'یافت نشد')
+    }
     await db.leaveRequest.delete({ where: { id } })
+    await auditSensitive({
+      userId: ctx.user.id, action: 'LEAVE_DELETE', entity: 'LeaveRequest', entityId: id,
+      old: { status: item.status, personId: item.personId }, reason: 'حذف درخواست مرخصی',
+    })
     const span = affectedWorkdayRange(item.startDateTime, item.endDateTime)
     await recalcRange([item.personId], span.from, span.to)
     return NextResponse.json({ ok: true })

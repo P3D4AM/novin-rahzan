@@ -1,13 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
+import { requirePerm, resolveScope, can } from '@/lib/rbac'
 import { parseDayParam, parseInstantParam, tehranDayRangeInstantWindow } from '@/lib/time'
 import { recalcDayForPerson } from '@/lib/attendance'
 
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    // v1.10.0 (§2 security fix): the v1.9.3 guard was requireRole('EMPLOYEE') —
+    // the LOWEST rank — and then returned ANY person's punches to ANY logged-in
+    // user. Now: permission + the acting user's ORG SCOPE are enforced
+    // server-side; a manager sees only their subset, an employee only themself.
+    const ctx = await requirePerm('attendance.view')
+    const scope = await resolveScope(ctx)
     const sp = req.nextUrl.searchParams
     // v1.6.0 (phase 1 stage 3): from/to are DATE-ONLY business days ('YYYY-MM-DD'
     // or marker ISO) → markers.
@@ -26,6 +32,16 @@ export async function GET(req: NextRequest) {
     const page = Math.max(1, Number(sp.get('page') || 1))
     const pageSize = Math.min(200, Number(sp.get('pageSize') || 50))
 
+    // ---- scope enforcement (v1.10.0 §2): ids the user may see, from the DB ----
+    const visibleIds = scope.all ? null : [...scope.ids]
+    if (!scope.all && !can(ctx, 'attendance.view_others') && (!ctx.user.personId)) {
+      return NextResponse.json({ punches: [], total: 0, scopeLimited: true })
+    }
+    if (personId && visibleIds && !visibleIds.includes(personId)) {
+      // Outside the acting user's scope → 404 (never reveal existence).
+      throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
+
     let personIds: string[] | undefined
     if (q) {
       const matched = await db.personnel.findMany({
@@ -34,6 +50,10 @@ export async function GET(req: NextRequest) {
       })
       personIds = matched.map((m) => m.id)
       if (!personIds.length) return NextResponse.json({ punches: [], total: 0 })
+      if (visibleIds) personIds = personIds.filter((id) => visibleIds.includes(id))
+      if (!personIds.length) return NextResponse.json({ punches: [], total: 0 })
+    } else if (visibleIds) {
+      personIds = visibleIds
     }
 
     const where: Record<string, unknown> = {
@@ -76,7 +96,7 @@ export async function GET(req: NextRequest) {
 /** manual punch (admin) or edit existing */
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const ctx = await requirePerm('attendance.create')
     const b = await req.json()
     if (!b.personId || !b.timestamp) throw new ApiError(400, 'پرسنل و زمان الزامی است')
     // Phase 2 S5 (host-tz independence): timestamps are INSTANTS and must carry
@@ -96,7 +116,7 @@ export async function POST(req: NextRequest) {
         longitude: b.longitude || null,
       },
     })
-    await db.auditLog.create({ data: { userId: user.id, action: 'PUNCH_CREATE', entity: 'PunchRecord', entityId: punch.id, details: b.reason || '' } })
+    await db.auditLog.create({ data: { userId: ctx.user.id, action: 'PUNCH_CREATE', entity: 'PunchRecord', entityId: punch.id, details: b.reason || '', reason: b.reason || null } })
     await recalcDayForPerson(b.personId, ts, punch.direction)
     return NextResponse.json({ punch })
   } catch (err) {
@@ -106,7 +126,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const ctx = await requirePerm('attendance.edit')
     const b = await req.json()
     if (!b.id || !b.timestamp) throw new ApiError(400, 'شناسه و زمان الزامی است')
     const old = await db.punchRecord.findUnique({ where: { id: b.id } })
@@ -119,7 +139,7 @@ export async function PUT(req: NextRequest) {
       where: { id: b.id },
       data: { timestamp: ts, direction: b.direction || old.direction, edited: true, editReason: b.reason || 'ویرایش دستی' },
     })
-    await db.auditLog.create({ data: { userId: user.id, action: 'PUNCH_EDIT', entity: 'PunchRecord', entityId: b.id, details: `${old.timestamp.toISOString()} -> ${ts.toISOString()}` } })
+    await db.auditLog.create({ data: { userId: ctx.user.id, action: 'PUNCH_EDIT', entity: 'PunchRecord', entityId: b.id, details: `${old.timestamp.toISOString()} -> ${ts.toISOString()}`, reason: b.reason || null } })
     await recalcDayForPerson(old.personId, old.timestamp, old.direction)
     await recalcDayForPerson(punch.personId, punch.timestamp, punch.direction)
     return NextResponse.json({ punch })
@@ -130,17 +150,15 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const ctx = await requirePerm('attendance.delete')
     const id = req.nextUrl.searchParams.get('id') || ''
     const punch = await db.punchRecord.findUnique({ where: { id } })
     if (!punch) throw new ApiError(404, 'تردد یافت نشد')
     await db.punchRecord.delete({ where: { id } })
-    await db.auditLog.create({ data: { userId: user.id, action: 'PUNCH_DELETE', entity: 'PunchRecord', entityId: id } })
+    await db.auditLog.create({ data: { userId: ctx.user.id, action: 'PUNCH_DELETE', entity: 'PunchRecord', entityId: id } })
     await recalcDayForPerson(punch.personId, punch.timestamp, punch.direction)
     return NextResponse.json({ ok: true })
   } catch (err) {
     return fail(err)
   }
 }
-
-

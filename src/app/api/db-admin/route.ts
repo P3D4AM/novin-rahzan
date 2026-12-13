@@ -16,6 +16,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { requireRole, ApiError } from '@/lib/auth'
+// NOTE (v1.10.0 §2): db-admin stays a HARD rank guard — requireRole('SUPER_ADMIN')
+// deliberately — no custom role (not even one with '*') may reach raw database
+// tooling. This is the one place the legacy rank check is intentionally kept.
 import { fail } from '@/lib/api'
 import { dbStatus, dbBackup, dbWipeToEmpty, dbDemoSeed, DbAdminBusyError, DbAdminError } from '@/lib/db-admin'
 

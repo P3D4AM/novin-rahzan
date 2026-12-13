@@ -38,6 +38,7 @@
 
 import { db } from '@/lib/db'
 import { formatJalaliMarker, formatTehranTime, dayMarkerOf } from '@/lib/time'
+import { decryptSecret, isEncryptedSecret } from '@/lib/secret-box'
 
 export const PARSGREEN_SEND_URL = 'https://sms.parsgreen.ir/Apiv2/Message/SendSms'
 
@@ -173,7 +174,11 @@ async function readSettings(keys: string[]): Promise<Record<string, string>> {
   const rows = await db.setting.findMany({ where: { id: { in: keys } } })
   const out: Record<string, string> = {}
   for (const k of keys) out[k] = SMS_SETTING_DEFAULTS[k] ?? ''
-  for (const r of rows) if (r.value != null) out[r.id] = r.value
+  for (const r of rows) {
+    // v1.10.0 (§6): the API key is encrypted at rest — decrypt on read; every
+    // other setting stays a plain string exactly as before.
+    out[r.id] = r.id === 'sms_api_key' ? readSmsApiKey(r.value) : r.value
+  }
   return out
 }
 
@@ -182,6 +187,20 @@ export function parseSmsMaxAttempts(v: string | undefined): number {
   const n = Number(v)
   if (!Number.isFinite(n) || !Number.isInteger(n)) return 5
   return Math.min(10, Math.max(1, n))
+}
+
+/** v1.10.0 (§6): read the API key AT-REST-SAFE — the Setting value is
+ *  AES-256-GCM encrypted (enc:v1:) since v1.10.0; legacy plaintext passes
+ *  through unchanged (read-compat). Returns '' when the key is missing or
+ *  unreadable (lost key file) — the caller reports honestly, never guesses. */
+export function readSmsApiKey(stored: string | undefined | null): string {
+  if (!stored) return ''
+  if (isEncryptedSecret(stored)) {
+    // decryptSecret returns null on a lost/corrupt key file — say "not set"
+    // so the admin is asked to re-enter it (the stored ciphertext is kept).
+    return decryptSecret(stored) ?? ''
+  }
+  return stored
 }
 
 /** Exponential backoff schedule (seconds) for attempt n (1-based). */
@@ -198,10 +217,13 @@ export function smsBackoffSeconds(attempt: number): number {
 /**
  * Catch-up enqueue for a person's recent punches: every punch with a KNOWN
  * effective direction (IN/OUT) that has no outbox row yet gets one per
- * subscribed phone. Idempotent by construction (unique punchId+phone), so
- * re-running a device sync, the scheduler, or this function itself can never
- * duplicate messages. NEVER throws — SMS problems must not disturb the
- * punch/recalc pipeline (errors are logged and swallowed).
+ * subscribed phone. v1.10.0 (§6): recipients are SYSTEM USERS (SmsRecipient —
+ * watchMode SELF|ALL|DEPARTMENTS|PERSONS, multi-phone); legacy v1.9.3
+ * subscriptions were imported by migrate-v1.10.0.mjs as legacy recipient rows,
+ * so nobody silently stops receiving. Idempotent by construction
+ * (unique punchId+phone), so re-running a device sync, the scheduler, or this
+ * function itself can never duplicate messages. NEVER throws — SMS problems
+ * must not disturb the punch/recalc pipeline (errors are logged and swallowed).
  */
 export async function enqueuePunchSmsCatchUp(input: {
   personId: string
@@ -211,10 +233,36 @@ export async function enqueuePunchSmsCatchUp(input: {
   try {
     const settings = await readSettings(Object.keys(SMS_SETTING_DEFAULTS).concat(['sms_api_key']))
     if (settings.sms_enabled !== 'true') return out
-    const subs = await db.smsSubscription.findMany({
-      where: { personnelId: input.personId, enabled: true },
+
+    const [person, recipients] = await Promise.all([
+      db.personnel.findUnique({
+        where: { id: input.personId },
+        select: { id: true, departmentId: true, firstName: true, lastName: true },
+      }),
+      db.smsRecipient.findMany({
+        where: { enabled: true },
+        include: { user: { select: { id: true, personnelId: true } } },
+      }),
+    ])
+    if (!person) return out
+    // recipients whose WATCH set covers this person (interlocked with their
+    // RBAC scope at write time; ALL was collapsed to PERSONS for scoped users)
+    const watching = recipients.filter((r) => {
+      const watch = JSON.parse(r.watchJson || '[]') as string[]
+      switch (r.watchMode) {
+        case 'SELF':
+          return !!r.user?.personnelId && r.user.personnelId === person.id
+        case 'ALL':
+          return true
+        case 'DEPARTMENTS':
+          return !!person.departmentId && watch.includes(person.departmentId)
+        case 'PERSONS':
+          return watch.includes(person.id)
+        default:
+          return false
+      }
     })
-    if (!subs.length) return out
+    if (!watching.length) return out
 
     const punches = await db.punchRecord.findMany({
       where: { personId: input.personId, timestamp: { gte: input.since } },
@@ -240,7 +288,7 @@ export async function enqueuePunchSmsCatchUp(input: {
         out.skippedUnknown++ // never guess a direction in an SMS (§1.3/§9)
         continue
       }
-      const targets = subs.filter((s) => (dir === 'IN' ? s.onIn : s.onOut))
+      const targets = watching.filter((s) => (dir === 'IN' ? s.onIn : s.onOut))
       if (!targets.length) continue
       const template = dir === 'IN' ? settings.sms_template_in : settings.sms_template_out
       const body = renderSmsTemplate(template, {
@@ -252,10 +300,18 @@ export async function enqueuePunchSmsCatchUp(input: {
         device: (pu.deviceId ? deviceNames.get(pu.deviceId) : undefined) ?? '—',
         department: pu.person?.department?.name ?? '—',
       })
+      // v1.10.0 (§6): MULTI-PHONE recipients — every phone of every watching
+      // recipient gets at most ONE message per punch (unique(punchId, phone)).
+      const phones: string[] = []
       for (const sub of targets) {
+        for (const ph of JSON.parse(sub.phonesJson || '[]') as string[]) {
+          if (!phones.includes(ph)) phones.push(ph)
+        }
+      }
+      for (const phone of phones) {
         // pre-check avoids the noisy P2002 error log in the common (re-run)
         // path; the DB unique(punchId, phone) stays as the final safeguard.
-        const already = await db.smsOutbox.findFirst({ where: { punchId: pu.id, phone: sub.targetPhone }, select: { id: true } })
+        const already = await db.smsOutbox.findFirst({ where: { punchId: pu.id, phone }, select: { id: true } })
         if (already) continue
         try {
           await db.smsOutbox.create({
@@ -263,7 +319,7 @@ export async function enqueuePunchSmsCatchUp(input: {
               punchId: pu.id,
               personId: input.personId,
               direction: dir,
-              phone: sub.targetPhone,
+              phone,
               body,
               maxAttempts: parseSmsMaxAttempts(settings.sms_max_attempts),
             },

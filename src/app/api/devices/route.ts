@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail, errorMessage } from '@/lib/api'
 import { zkTest, zkGetUsers, importDeviceLogs } from '@/lib/zk'
 import { getEbioStatus } from '@/lib/ebio'
@@ -15,7 +16,7 @@ import { fkTestConnection, importFkAttendLogs, SyncBusyError } from '@/lib/fkatt
 
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('devices.view'))
     const sp = req.nextUrl.searchParams
     const withLogs = sp.get('logs') === '1'
     const withSyncs = sp.get('syncs') === '1'
@@ -55,7 +56,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('devices.manage'))
     const b = await req.json()
     // v1.4.0 (addendum P1): ALL connection settings go through the shared backend
     // validator — port defaults per protocol family (FKATTEND → 4238), explicit
@@ -99,7 +100,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('devices.manage'))
     const b = await req.json()
     if (!b.id) throw new ApiError(400, 'شناسه لازم است')
     const existing = await db.device.findUnique({ where: { id: b.id } })
@@ -154,7 +155,7 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('devices.manage'))
     const id = req.nextUrl.searchParams.get('id') || ''
     await db.device.delete({ where: { id } })
     return NextResponse.json({ ok: true })
@@ -166,7 +167,7 @@ export async function DELETE(req: NextRequest) {
 /** device actions: test | sync | users | gateway */
 export async function PATCH(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('devices.manage'))
     const b = await req.json()
     if (!b.action) throw new ApiError(400, 'عملیات الزامی است')
 

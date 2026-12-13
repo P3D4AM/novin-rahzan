@@ -17,7 +17,8 @@
  * validates ids/fields and reports per-item not-found lists.
  */
 import { NextRequest, NextResponse } from 'next/server'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import {
   bulkEditPunches, bulkDeletePunches, bulkDeleteRawPunches, bulkOverrideDaily, bulkDeleteDaily,
@@ -26,10 +27,19 @@ import {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
     const b = await req.json()
     const entity = String(b?.entity ?? '')
     const action = String(b?.action ?? '')
+    // v1.10.0 (§2): fine-grained permissions per operation (was blanket ADMIN).
+    const perm =
+      entity === 'punch' && action === 'edit' ? 'attendance.edit'
+      : entity === 'punch' && action === 'delete' ? 'attendance.delete'
+      : entity === 'raw' ? 'devices.logs'
+      : entity === 'daily' && action === 'edit' ? 'attendance.override'
+      : entity === 'daily' && action === 'delete' ? 'attendance.delete'
+      : null
+    if (!perm) throw new ApiError(400, 'عملیات گروهی نامعتبر')
+    const user = (await requirePerm(perm)).user
 
     if (entity === 'punch' && action === 'edit') {
       if (!b.direction && !b.editReason) throw new ApiError(400, 'یکی از فیلدهای جهت یا یادداشت الزامی است')

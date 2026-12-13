@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { syncCalendar, isCalendarSyncRunning, defaultSyncYears } from '@/lib/calendar/sync'
 
@@ -11,7 +12,7 @@ import { syncCalendar, isCalendarSyncRunning, defaultSyncYears } from '@/lib/cal
  */
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('calendar.manage')).user
     if (isCalendarSyncRunning()) {
       throw new ApiError(409, 'یک همگام‌سازی تقویم همین الان در حال اجراست — چند لحظه بعد دوباره تلاش کنید')
     }

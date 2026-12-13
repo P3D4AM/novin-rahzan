@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { requireRole } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { calendarStatus } from '@/lib/calendar/queries'
 import { isCalendarSyncRunning } from '@/lib/calendar/sync'
@@ -11,7 +11,7 @@ import { isCalendarSyncRunning } from '@/lib/calendar/sync'
  */
 export async function GET() {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('calendar.manage'))
     const status = await calendarStatus()
     return NextResponse.json({ ...status, running: isCalendarSyncRunning() })
   } catch (err) {

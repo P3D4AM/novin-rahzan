@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 
 /**
@@ -13,7 +14,7 @@ import { fail } from '@/lib/api'
  */
 export async function GET() {
   try {
-    const user = await requireRole('EMPLOYEE')
+    const user = (await requirePerm('reports.manage_presets')).user
     const items = await db.reportPreset.findMany({
       where: { userId: user.id },
       orderBy: { createdAt: 'desc' },
@@ -26,7 +27,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('EMPLOYEE')
+    const user = (await requirePerm('reports.manage_presets')).user
     const b = await req.json()
     if (!b.name || !String(b.name).trim()) throw new ApiError(400, 'نام پیش‌تنظیم الزامی است')
     const type = ['attendance', 'workday', 'payroll'].includes(b.type) ? b.type : 'attendance'
@@ -42,7 +43,7 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('EMPLOYEE')
+    const user = (await requirePerm('reports.manage_presets')).user
     const id = req.nextUrl.searchParams.get('id') || ''
     const item = await db.reportPreset.findUnique({ where: { id } })
     if (!item) throw new ApiError(404, 'پیش‌تنظیم یافت نشد')

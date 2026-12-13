@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { recalcRange } from '@/lib/attendance'
 import { startOfUTCDay, addDays } from '@/lib/jalali'
@@ -9,7 +10,7 @@ import { tehranWallClockStringToInstant, parseInstantParam } from '@/lib/time'
 /** POST multipart: file + mode=punches|personnel + mapping JSON */
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('import.run'))
     const form = await req.formData()
     const file = form.get('file') as File | null
     const mode = String(form.get('mode') || 'punches')

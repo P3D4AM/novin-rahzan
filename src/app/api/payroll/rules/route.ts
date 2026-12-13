@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { PAYROLL_RULE_KEYS } from '@/lib/payroll'
 import { seedPayrollYearRules } from '@/lib/payroll-seed'
@@ -19,7 +20,7 @@ import { seedPayrollYearRules } from '@/lib/payroll-seed'
  */
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('payroll.manage_rules'))
     const jYear = Number(req.nextUrl.searchParams.get('jYear') || 0)
     const rows = await db.payrollYearRule.findMany({
       where: jYear ? { jYear } : undefined,
@@ -33,7 +34,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('payroll.manage_rules')).user
     const b = await req.json()
 
     // seed DRAFT proposals for a year (only missing keys; never overwrites)
@@ -106,7 +107,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('payroll.manage_rules')).user
     const b = await req.json()
     if (!b.id) throw new ApiError(400, 'شناسه الزامی است')
     const row = await db.payrollYearRule.findUnique({ where: { id: b.id } })
@@ -132,7 +133,7 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('payroll.manage_rules')).user
     const id = req.nextUrl.searchParams.get('id') || ''
     const row = await db.payrollYearRule.findUnique({ where: { id } })
     if (!row) throw new ApiError(404, 'قانون یافت نشد')

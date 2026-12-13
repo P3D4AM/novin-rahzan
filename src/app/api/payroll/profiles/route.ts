@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { parseInstantParam, parseDayParam } from '@/lib/time'
 
@@ -17,7 +18,7 @@ import { parseInstantParam, parseDayParam } from '@/lib/time'
  */
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('payroll.manage_profiles'))
     const personnelId = req.nextUrl.searchParams.get('personnelId') || ''
     const where = personnelId ? { personnelId } : undefined
     const profiles = await db.salaryProfile.findMany({
@@ -102,7 +103,7 @@ function validateBody(b: Record<string, unknown>) {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('payroll.manage_profiles')).user
     const b = await req.json()
     if (!b.personnelId) throw new ApiError(400, 'شناسه پرسنل الزامی است')
     const person = await db.personnel.findUnique({ where: { id: b.personnelId } })
@@ -146,7 +147,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('payroll.manage_profiles')).user
     const b = await req.json()
     if (!b.id) throw new ApiError(400, 'شناسه الزامی است')
     const existing = await db.salaryProfile.findUnique({ where: { id: b.id } })
@@ -173,7 +174,7 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('payroll.manage_profiles')).user
     const id = req.nextUrl.searchParams.get('id') || ''
     const existing = await db.salaryProfile.findUnique({ where: { id } })
     if (!existing) throw new ApiError(404, 'پروفایل یافت نشد')

@@ -1,14 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
+import { requirePerm, resolveScope } from '@/lib/rbac'
 import { addDays } from '@/lib/jalali'
 import { parseDayParam } from '@/lib/time'
 import { recalcRange } from '@/lib/attendance'
 
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    // v1.10.0 (§2 security fix): attendance.view (was requireRole('EMPLOYEE') —
+    // the lowest rank) + ORG SCOPE. A manager sees only their subset; an
+    // employee only their own days. departmentId filtering applies INSIDE the
+    // scope, never around it.
+    const ctx = await requirePerm('attendance.view')
+    const scope = await resolveScope(ctx)
     const sp = req.nextUrl.searchParams
     // v1.6.0 (phase 1 stage 3): from/to are DATE-ONLY business days → UTC-midnight
     // markers (never timezone-shifted); identical values to the legacy parse for
@@ -20,12 +26,31 @@ export async function GET(req: NextRequest) {
     const status = sp.get('status') || ''
     if (!from || !to) throw new ApiError(400, 'بازه تاریخ نامعتبر')
 
+    // ---- v1.10.0 (§5): server-side late/early-leave filters (full data, not page) ----
+    const late = sp.get('late') // '1' = only days with late; '0' = only days without
+    const early = sp.get('early') // '1' = only days with تعجیل; '0' = only days without
     const where: Record<string, unknown> = {
       date: { gte: from, lte: to },
+      ...(late === '1' ? { lateMinutes: { gt: 0 } } : late === '0' ? { lateMinutes: 0 } : {}),
+      ...(early === '1' ? { earlyLeaveMinutes: { gt: 0 } } : early === '0' ? { earlyLeaveMinutes: 0 } : {}),
     }
-    if (personId) where.personId = personId
     if (status) where.status = status
-    if (departmentId) where.person = { departmentId }
+
+    // ---- scope enforcement (v1.10.0 §2) ----
+    if (scope.all) {
+      if (departmentId) where.person = { departmentId }
+      if (personId) where.personId = personId
+    } else {
+      const visibleIds = [...scope.ids]
+      if (!visibleIds.length) return NextResponse.json({ records: [], scopeLimited: true })
+      if (personId) {
+        if (!visibleIds.includes(personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+        where.personId = personId
+      } else {
+        where.personId = { in: visibleIds }
+      }
+      if (departmentId) where.person = { departmentId }
+    }
 
     const records = await db.dailyAttendance.findMany({
       where,
@@ -51,7 +76,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    const ctx = await requirePerm('attendance.edit')
     const b = await req.json()
     const from = parseDayParam(String(b.from))
     const to = parseDayParam(String(b.to))
@@ -60,6 +85,9 @@ export async function POST(req: NextRequest) {
       ? b.personIds
       : (await db.personnel.findMany({ where: { status: 'ACTIVE' }, select: { id: true } })).map((p) => p.id)
     const count = await recalcRange(personIds, from, addDays(to, 1))
+    await db.auditLog.create({
+      data: { userId: ctx.user.id, action: 'ATTENDANCE_RECALC', entity: 'DailyAttendance', details: JSON.stringify({ from: from.toISOString(), to: to.toISOString(), count }) },
+    })
     return NextResponse.json({ ok: true, count })
   } catch (err) {
     return fail(err)
@@ -75,11 +103,14 @@ export async function POST(req: NextRequest) {
  */
 export async function PUT(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const ctx = await requirePerm('attendance.review')
     const b = await req.json()
     if (!b.id) throw new ApiError(400, 'شناسه ردیف لازم است')
     const row = await db.dailyAttendance.findUnique({ where: { id: b.id } })
     if (!row) throw new ApiError(404, 'ردیف کارکرد یافت نشد')
+    // v1.10.0 (§2): a scoped reviewer may only review people inside their scope.
+    const scope = await resolveScope(ctx)
+    if (!scope.all && !scope.ids.has(row.personId)) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
 
     if (b.action === 'review') {
       const outcome = b.outcome ?? null
@@ -92,17 +123,18 @@ export async function PUT(req: NextRequest) {
           reviewStatus: 'RESOLVED',
           reviewNote: b.note ?? null,
           reviewOutcome: outcome,
-          reviewedBy: user.username,
+          reviewedBy: ctx.user.username,
           reviewedAt: new Date(),
         },
       })
       await db.auditLog.create({
         data: {
-          userId: user.id,
+          userId: ctx.user.id,
           action: 'DAILY_REVIEW_RESOLVE',
           entity: 'DailyAttendance',
           entityId: b.id,
           details: JSON.stringify({ outcome, note: b.note ?? null }),
+          reason: b.note ?? null,
         },
       })
       return NextResponse.json({ record: updated })
@@ -124,7 +156,7 @@ export async function PUT(req: NextRequest) {
         },
       })
       await db.auditLog.create({
-        data: { userId: user.id, action: 'DAILY_REVIEW_CLEAR', entity: 'DailyAttendance', entityId: b.id },
+        data: { userId: ctx.user.id, action: 'DAILY_REVIEW_CLEAR', entity: 'DailyAttendance', entityId: b.id },
       })
       return NextResponse.json({ record: updated })
     }

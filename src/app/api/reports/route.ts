@@ -1,34 +1,89 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
+import { requirePerm, can, resolveScope } from '@/lib/rbac'
+import { parseDayParam, tehranDayRangeInstantWindow, markerKey, formatJalaliMarker } from '@/lib/time'
+import { dayDisplayStatus, ENGINE_STATUS_FA, DIRECTION_FA, type DayDisplayStatus } from '@/lib/day-status'
+import { buildReportWorkbook, jalaliRangeLabel, xlsxResponse } from '@/lib/report-export'
 
-import { parseDayParam, tehranDayRangeInstantWindow, markerKey } from '@/lib/time'
+/**
+ * v1.10.0 (§2 + §5 + §8) — reports.
+ *   * ORG SCOPE: reports.view + the acting user's scope (a department manager
+ *     reports only their subset; an employee only their own data). The v1.9.3
+ *     route handed the WHOLE company to any logged-in user.
+ *   * تعجیل filters (late/early/review, server-side on full data).
+ *   * Fridays WITHOUT rows are SYNTHESIZED (display-only, no DB writes) so a
+ *     Friday never looks "missing".
+ *   * Exports use the UNIFIED standard (src/lib/report-export.ts): RTL,
+ *     Jalali, Persian status labels, status cell colors + legend sheet.
+ */
+
+function fridaysBetween(from: Date, to: Date): Date[] {
+  const out: Date[] = []
+  const d = new Date(from.getTime())
+  while (d <= to) {
+    // markers are UTC midnights of Tehran days; Tehran Friday = UTC weekday 5
+    if (d.getUTCDay() === 5) out.push(new Date(d.getTime()))
+    d.setUTCDate(d.getUTCDate() + 1)
+  }
+  return out
+}
 
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    const ctx = await requirePerm('reports.view')
+    const scope = await resolveScope(ctx)
     const sp = req.nextUrl.searchParams
     const type = sp.get('type') || 'daily'
     // v1.6.0 (phase 1 stage 3): from/to are DATE-ONLY business days → markers
     const from = parseDayParam(sp.get('from'))
     const to = parseDayParam(sp.get('to'))
     const departmentId = sp.get('departmentId') || ''
+    const personIdParam = sp.get('personId') || ''
     if (!from || !to) throw new ApiError(400, 'بازه تاریخ نامعتبر')
+    const canExport = can(ctx, 'reports.export')
 
-    const personWhere: Record<string, unknown> = {}
+    // ---- v1.10.0 (§5): server-side filters (full data, not the page) ----
+    const late = sp.get('late')
+    const early = sp.get('early')
+    const review = sp.get('review') // '1' = only review-needed days
+    const q = sp.get('q')?.trim() || ''
+
+    // ---- scope enforcement (§2) ----
+    const personWhere: Record<string, unknown> = { status: 'ACTIVE' }
     if (departmentId) personWhere.departmentId = departmentId
+    if (!scope.all) {
+      const ids = [...scope.ids]
+      personWhere.id = { in: ids.length ? ids : ['___NONE___'] }
+    } else if (personIdParam) {
+      personWhere.id = personIdParam
+    }
+    if (q) {
+      personWhere.AND = [
+        ...(Array.isArray(personWhere.AND) ? personWhere.AND : []),
+        { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { personnelCode: { contains: q } }] },
+      ]
+    }
     const persons = await db.personnel.findMany({
-      where: { status: 'ACTIVE', ...personWhere },
+      where: personWhere,
       include: { department: { select: { name: true } }, jobTitle: { select: { name: true } } },
       orderBy: { personnelCode: 'asc' },
     })
     const personIds = persons.map((p) => p.id)
 
+    const dayFilter: Record<string, unknown> = { date: { gte: from, lte: to } }
+    if (late === '1') dayFilter.lateMinutes = { gt: 0 }
+    if (late === '0') dayFilter.lateMinutes = 0
+    if (early === '1') dayFilter.earlyLeaveMinutes = { gt: 0 }
+    if (early === '0') dayFilter.earlyLeaveMinutes = 0
+    if (review === '1') dayFilter.reviewStatus = 'NEEDED'
+
     const records = await db.dailyAttendance.findMany({
-      where: { personId: { in: personIds }, date: { gte: from, lte: to } },
-      include: { shift: { select: { name: true } }, leaveType: { select: { name: true } } },
+      where: { personId: { in: personIds }, ...dayFilter },
+      include: { shift: { select: { name: true } }, leaveType: { select: { name: true, isSick: true } } },
       orderBy: { date: 'asc' },
+      take: 5000,
     })
     const byPerson = new Map<string, typeof records>()
     for (const r of records) {
@@ -41,10 +96,12 @@ export async function GET(req: NextRequest) {
       where: { personId: { in: personIds }, date: { gte: from, lte: to }, status: 'APPROVED' },
     })
 
+    const orgName = (await db.setting.findUnique({ where: { id: 'org_name' } }))?.value ?? 'حضور+'
+
     // v1.9.3: type=attendance exports its OWN punch-level workbook inside
     // its branch below — the early return here must not swallow it.
-    if (sp.get('export') === 'xlsx' && type !== 'attendance') {
-      return exportXlsx(type, persons, byPerson, overtimeReqs, from, to)
+    if (sp.get('export') === 'xlsx' && type !== 'attendance' && type !== 'payroll' && canExport) {
+      return exportXlsx(type, orgName, persons, byPerson, from, to, ctx.user.fullName)
     }
 
     // summary per person
@@ -55,13 +112,15 @@ export async function GET(req: NextRequest) {
       const leave = rs.filter((r) => r.status === 'LEAVE').length
       const worked = rs.reduce((a, r) => a + r.workedMinutes, 0)
       const late = rs.reduce((a, r) => a + r.lateMinutes, 0)
+      const earlyLeave = rs.reduce((a, r) => a + r.earlyLeaveMinutes, 0)
       const ot = rs.reduce((a, r) => a + r.overtimeMinutes, 0)
       const leaveMin = rs.reduce((a, r) => a + r.leaveMinutes, 0)
       const otApproved = overtimeReqs.filter((o) => o.personId === p.id).reduce((a, o) => a + o.minutes, 0)
       return {
         personId: p.id, code: p.personnelCode, name: `${p.firstName} ${p.lastName}`,
         department: p.department?.name ?? '-', jobTitle: p.jobTitle?.name ?? '-',
-        present, absent, leave, workedMinutes: worked, lateMinutes: late, overtimeMinutes: ot, leaveMinutes: leaveMin, otApproved,
+        present, absent, leave, workedMinutes: worked, lateMinutes: late, earlyLeaveMinutes: earlyLeave,
+        overtimeMinutes: ot, leaveMinutes: leaveMin, otApproved,
       }
     })
 
@@ -69,31 +128,23 @@ export async function GET(req: NextRequest) {
       const p = persons.find((x) => x.id === r.personId)!
       return {
         date: r.date, personId: r.personId, code: p.personnelCode, name: `${p.firstName} ${p.lastName}`,
-        department: p.department?.name ?? '-', shift: r.shift?.name ?? '-', status: r.status,
+        department: p.department?.name ?? '-', shift: r.shift?.name ?? '-',
+        status: r.status, statusFa: ENGINE_STATUS_FA[r.status] ?? r.status,
+        displayStatus: dayDisplayStatus({ status: r.status, lateMinutes: r.lateMinutes, earlyLeaveMinutes: r.earlyLeaveMinutes, leaveTypeSick: r.leaveType?.isSick }),
         firstIn: r.firstIn, lastOut: r.lastOut, workedMinutes: r.workedMinutes, lateMinutes: r.lateMinutes,
         earlyLeaveMinutes: r.earlyLeaveMinutes, overtimeMinutes: r.overtimeMinutes, leaveMinutes: r.leaveMinutes,
         leaveType: r.leaveType?.name ?? null,
+        reviewStatus: r.reviewStatus,
       }
     })
 
     // v1.9.3 (8): PUNCH-LEVEL report — every punch with its effective
     // direction + source, grouped per person-day, plus review flags.
     if (type === 'attendance') {
-      const q = sp.get('q')?.trim() || ''
-      let scope = persons
-      if (q) {
-        const needle = q.toLowerCase()
-        scope = persons.filter(
-          (p) =>
-            `${p.firstName} ${p.lastName}`.toLowerCase().includes(needle) ||
-            p.personnelCode.toLowerCase().includes(needle),
-        )
-      }
-      const scopeIds = scope.map((p) => p.id)
       const punchWin = tehranDayRangeInstantWindow(from, to)
-      const punches = scopeIds.length
+      const punches = personIds.length
         ? await db.punchRecord.findMany({
-            where: { personId: { in: scopeIds }, timestamp: punchWin },
+            where: { personId: { in: personIds }, timestamp: punchWin },
             select: {
               id: true, personId: true, timestamp: true, direction: true, deviceDirection: true,
               effectiveDirection: true, directionSource: true, source: true, edited: true, editReason: true,
@@ -137,16 +188,43 @@ export async function GET(req: NextRequest) {
           })),
         })
       }
+      // v1.10.0 (§4): Fridays WITHOUT rows are synthesized per person — display
+      // only (no DB write); a Friday never silently disappears from the report.
+      if (review !== '1' && late !== '1' && late !== '0' && early !== '1' && early !== '0') {
+        const fridays = fridaysBetween(from, to)
+        const seen = new Set(records.map((r) => `${r.personId}|${markerKey(r.date)}`))
+        for (const p of persons) {
+          for (const f of fridays) {
+            const k = `${p.id}|${markerKey(f)}`
+            if (seen.has(k)) continue
+            attendanceRows.push({
+              date: f, personId: p.id, code: p.personnelCode, name: `${p.firstName} ${p.lastName}`,
+              department: p.department?.name ?? '-', shift: '-', status: 'OFF',
+              fridayOnly: true, displayStatus: 'FRIDAY',
+              firstIn: null, lastOut: null, workedMinutes: 0,
+              lateMinutes: 0, earlyLeaveMinutes: 0, overtimeMinutes: 0, leaveMinutes: 0,
+              missionMinutes: 0, nightMinutes: 0, leaveType: null,
+              reviewStatus: 'NONE', punches: [],
+            })
+          }
+        }
+        attendanceRows.sort((a, b) => {
+          const da = new Date(a.date as Date).getTime()
+          const dbb = new Date(b.date as Date).getTime()
+          return da - dbb || String(a.code).localeCompare(String(b.code), 'fa')
+        })
+      }
       if (sp.get('export') === 'xlsx') {
-        return exportAttendanceXlsx(attendanceRows, from, to)
+        if (!canExport) throw new ApiError(403, 'دسترسی لازم را ندارید')
+        return exportAttendanceXlsx(orgName, attendanceRows, from, to, ctx.user.fullName)
       }
       return NextResponse.json({ type, from, to, rows: attendanceRows, summary })
     }
 
     // v1.9.3 (8): PAYROLL report — per-run lines + comparison with the
-    // previous period. ADMIN ONLY (salary data never reaches lower roles).
+    // previous period. payroll.view permission (salary data).
     if (type === 'payroll') {
-      const user = await requireRole('ADMIN')
+      await requirePerm('payroll.view')
       const runId = sp.get('runId') || ''
       const run = runId
         ? await db.payrollRun.findUnique({ where: { id: runId } })
@@ -157,6 +235,18 @@ export async function GET(req: NextRequest) {
         include: { personnel: { select: { personnelCode: true, firstName: true, lastName: true, department: { select: { name: true } } } } },
         orderBy: { personnel: { personnelCode: 'asc' } },
       })
+      // v1.10.0 (§3): amendments are visible rows — never silently merged
+      const amendments = await db.payrollAmendment.findMany({
+        where: { runId: run.id },
+        include: { personnel: { select: { personnelCode: true } } },
+        orderBy: { createdAt: 'asc' },
+      })
+      const amendByLine = new Map<string, typeof amendments>()
+      for (const a of amendments) {
+        const arr = amendByLine.get(a.sourceLineId) ?? []
+        arr.push(a)
+        amendByLine.set(a.sourceLineId, arr)
+      }
       let prevMonth = run.jMonth - 1
       let prevYear = run.jYear
       if (prevMonth === 0) { prevMonth = 12; prevYear -= 1 }
@@ -167,6 +257,8 @@ export async function GET(req: NextRequest) {
       const prevBy = new Map(prevLines.map((l) => [l.personnelId, l]))
       const rows = lines.map((l) => {
         const prev = prevBy.get(l.personnelId)
+        const amends = amendByLine.get(l.id) ?? []
+        const approvedDelta = amends.filter((a) => a.status === 'APPROVED').reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
         return {
           lineId: l.id, personId: l.personnelId, code: l.personnel.personnelCode,
           name: `${l.personnel.firstName} ${l.personnel.lastName}`,
@@ -175,12 +267,17 @@ export async function GET(req: NextRequest) {
           leaveDaysAnnual: l.leaveDaysAnnual, leaveDaysSick: l.leaveDaysSick,
           overtimeMinutes: l.overtimeMinutes + l.holidayOvertimeMinutes, nightMinutes: l.nightMinutes,
           grossEarnings: l.grossEarnings, totalDeductions: l.totalDeductions, netPay: l.netPay,
-          adjusted: l.adjusted, amended: !!l.amendedFromLineId,
+          effectiveNetPay: l.netPay + approvedDelta,
+          adjusted: l.adjusted,
+          amendments: amends.map((a) => ({
+            id: a.id, status: a.status, reason: a.reason, oldNetPay: a.oldNetPay, newNetPay: a.newNetPay,
+            adjustments: JSON.parse(a.adjustmentsJson || '[]'),
+            createdBy: a.createdBy, approvedBy: a.approvedBy, approvedAt: a.approvedAt, createdAt: a.createdAt,
+          })),
           prevNetPay: prev?.netPay ?? null,
           delta: prev ? l.netPay - prev.netPay : null,
         }
       })
-      void user
       return NextResponse.json({
         type, run: { id: run.id, jYear: run.jYear, jMonth: run.jMonth, status: run.status, finalizedAt: run.finalizedAt },
         lines: rows,
@@ -188,6 +285,7 @@ export async function GET(req: NextRequest) {
           gross: rows.reduce((s, r) => s + r.grossEarnings, 0),
           deductions: rows.reduce((s, r) => s + r.totalDeductions, 0),
           net: rows.reduce((s, r) => s + r.netPay, 0),
+          effectiveNet: rows.reduce((s, r) => s + r.effectiveNetPay, 0),
           prevNet: prevRun ? prevLines.reduce((s, l) => s + l.netPay, 0) : null,
         },
       })
@@ -199,79 +297,143 @@ export async function GET(req: NextRequest) {
   }
 }
 
-/** v1.9.3 (8): attendance (punch-level) Excel export with company header. */
+/** v1.10.0 (§8): attendance (punch-level) Excel export — unified standard. */
 function exportAttendanceXlsx(
+  orgName: string,
   rows: Array<Record<string, unknown>>,
   from: Date,
   to: Date,
+  actingUser: string,
 ) {
   return (async () => {
-    const XLSX = await import('xlsx')
-    const org = await db.setting.findUnique({ where: { id: 'org_name' } })
-    const header = [
-      { 'گزارش تردد': org?.value ?? 'HozorPlus', 'تاریخ تولید': new Date().toLocaleString('fa-IR') },
-      { 'بازه': `${from.toISOString().slice(0, 10)} تا ${to.toISOString().slice(0, 10)}`, 'تعداد ردیف‌ها': rows.length },
-      {},
-    ]
-    const body = rows.map((r) => ({
-      'تاریخ': String(r.date).slice(0, 10),
-      'کد پرسنلی': r.code,
-      'نام و نام خانوادگی': r.name,
-      'دپارتمان': r.department,
-      'شیفت': r.shift,
-      'وضعیت': r.status,
-      'اولین ورود': r.firstIn ? new Date(String(r.firstIn)).toISOString().slice(11, 16) : '-',
-      'آخرین خروج': r.lastOut ? new Date(String(r.lastOut)).toISOString().slice(11, 16) : '-',
-      'ساعت کارکرد': Math.round(Number(r.workedMinutes) / 6) / 10,
-      'دقیقه تأخیر': r.lateMinutes,
-      'دقیقه تعجیل': r.earlyLeaveMinutes,
-      'ساعت اضافه‌کاری': Math.round(Number(r.overtimeMinutes) / 6) / 10,
-      'ساعت مرخصی': Math.round(Number(r.leaveMinutes) / 6) / 10,
-      'ساعت مأموریت': Math.round(Number(r.missionMinutes) / 6) / 10,
-      'بازبینی': r.reviewStatus === 'NEEDED' ? 'نیازمند بازبینی' : r.reviewStatus === 'RESOLVED' ? 'بازبینی شده' : '',
-      'تعداد تردد': Array.isArray(r.punches) ? r.punches.length : 0,
-    }))
-    const wb = XLSX.utils.book_new()
-    const ws = XLSX.utils.json_to_sheet([...header, ...body])
-    XLSX.utils.book_append_sheet(wb, ws, 'گزارش تردد')
-    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
-    const res = new NextResponse(new Uint8Array(buf))
-    res.headers.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-    res.headers.set('Content-Disposition', 'attachment; filename="hozorplus-report-attendance.xlsx"')
-    return res
-  })()
-}
-
-function exportXlsx(type: string, persons: unknown[], byPerson: Map<string, unknown[]>, otReqs: unknown[], from: Date, to: Date) {
-  // dynamic import to avoid bundling xlsx in every request
-  return (async () => {
-    const XLSX = await import('xlsx')
-    const data: Record<string, unknown>[] = []
-    const summaryRows = (persons as Array<{ personnelCode: string; firstName: string; lastName: string; department?: { name: string }; id: string }>).map((p) => {
-      const rs = (byPerson.get(p.id) ?? []) as Array<{ status: string; workedMinutes: number; lateMinutes: number; overtimeMinutes: number; leaveMinutes: number }>
+    const { DAY_DISPLAY_FA, DAY_DISPLAY_FILL, DAY_DISPLAY_TEXT } = await import('@/lib/day-status')
+    const { formatTehranTime } = await import('@/lib/time')
+    const body = rows.map((r) => {
+      const fridayOnly = !!r.fridayOnly
+      const displayStatus = (dayDisplayStatus({
+        status: String(r.status ?? 'OFF'),
+        lateMinutes: Number(r.lateMinutes ?? 0),
+        earlyLeaveMinutes: Number(r.earlyLeaveMinutes ?? 0),
+        fridayOnly,
+      }) || (r.displayStatus as DayDisplayStatus)) as DayDisplayStatus
       return {
-        'کد پرسنلی': p.personnelCode,
-        'نام و نام خانوادگی': `${p.firstName} ${p.lastName}`,
-        'دپارتمان': p.department?.name ?? '-',
-        'روزهای حضور': rs.filter((r) => r.status === 'PRESENT' || r.status === 'INCOMPLETE').length,
-        'روزهای غیبت': rs.filter((r) => r.status === 'ABSENT').length,
-        'روزهای مرخصی': rs.filter((r) => r.status === 'LEAVE').length,
-        'ساعت کارکرد': Math.round(rs.reduce((a, r) => a + r.workedMinutes, 0) / 6) / 10,
-        'دقیقه تأخیر': rs.reduce((a, r) => a + r.lateMinutes, 0),
-        'ساعت اضافه‌کاری': Math.round(rs.reduce((a, r) => a + r.overtimeMinutes, 0) / 6) / 10,
-        'ساعت مرخصی': Math.round(rs.reduce((a, r) => a + r.leaveMinutes, 0) / 6) / 10,
+        date: formatJalaliMarker(new Date(r.date as string), { fa: true }),
+        code: r.code,
+        name: r.name,
+        department: r.department,
+        shift: r.shift,
+        status: DAY_DISPLAY_FA[displayStatus],
+        firstIn: r.firstIn ? formatTehranTime(new Date(r.firstIn as string)) : '—',
+        lastOut: r.lastOut ? formatTehranTime(new Date(r.lastOut as string)) : '—',
+        workedHours: Math.round(Number(r.workedMinutes ?? 0) / 6) / 10,
+        lateMinutes: Number(r.lateMinutes ?? 0),
+        earlyLeaveMinutes: Number(r.earlyLeaveMinutes ?? 0),
+        overtimeHours: Math.round(Number(r.overtimeMinutes ?? 0) / 6) / 10,
+        leaveHours: Math.round(Number(r.leaveMinutes ?? 0) / 6) / 10,
+        missionHours: Math.round(Number(r.missionMinutes ?? 0) / 6) / 10,
+        nightHours: Math.round(Number(r.nightMinutes ?? 0) / 6) / 10,
+        review: r.reviewStatus === 'NEEDED' ? 'نیازمند بازبینی' : r.reviewStatus === 'RESOLVED' ? 'بازبینی شده' : '—',
+        punchCount: Array.isArray(r.punches) ? (r.punches as unknown[]).length : 0,
+        __status: displayStatus,
       }
     })
-    const wb = XLSX.utils.book_new()
-    const ws = XLSX.utils.json_to_sheet(summaryRows)
-    XLSX.utils.book_append_sheet(wb, ws, 'خلاصه ماهانه')
-    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
-    // Uint8Array copy — BodyInit-compatible under the DOM typings
-    const res = new NextResponse(new Uint8Array(buf))
-    res.headers.set('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-    res.headers.set('Content-Disposition', `attachment; filename="hozorplus-report-${type}.xlsx"`)
-    return res
+    const buf = await buildReportWorkbook({
+      orgName,
+      reportTitle: 'تردد (سطح رکورد)',
+      rangeLabel: jalaliRangeLabel(from, to),
+      actingUser,
+      sheetName: 'گزارش تردد',
+      columns: [
+        { key: 'date', fa: 'تاریخ', width: 14 },
+        { key: 'code', fa: 'کد پرسنلی', width: 12 },
+        { key: 'name', fa: 'نام و نام خانوادگی', width: 24 },
+        { key: 'department', fa: 'دپارتمان', width: 16 },
+        { key: 'shift', fa: 'شیفت', width: 14 },
+        { key: 'status', fa: 'وضعیت', width: 18, kind: 'status' },
+        { key: 'firstIn', fa: 'اولین ورود', width: 11, kind: 'time' },
+        { key: 'lastOut', fa: 'آخرین خروج', width: 11, kind: 'time' },
+        { key: 'workedHours', fa: 'ساعت کارکرد', width: 12, kind: 'number' },
+        { key: 'lateMinutes', fa: 'دقیقه تأخیر', width: 12, kind: 'number' },
+        { key: 'earlyLeaveMinutes', fa: 'دقیقه تعجیل', width: 12, kind: 'number' },
+        { key: 'overtimeHours', fa: 'ساعت اضافه‌کاری', width: 13, kind: 'number' },
+        { key: 'leaveHours', fa: 'ساعت مرخصی', width: 12, kind: 'number' },
+        { key: 'missionHours', fa: 'ساعت مأموریت', width: 12, kind: 'number' },
+        { key: 'nightHours', fa: 'ساعت شب‌کاری', width: 12, kind: 'number' },
+        { key: 'review', fa: 'بازبینی', width: 14 },
+        { key: 'punchCount', fa: 'تعداد تردد', width: 12, kind: 'number' },
+      ],
+      rows: body,
+      statusOf: (r) => String(r.__status ?? ''),
+      summaryRows: [
+        { label: 'مجموع ساعت کارکرد', value: String(Math.round(body.reduce((s, r) => s + Number(r.workedHours), 0) * 10) / 10) },
+        { label: 'مجموع دقایق تأخیر', value: String(body.reduce((s, r) => s + Number(r.lateMinutes), 0)) },
+        { label: 'مجموع دقایق تعجیل', value: String(body.reduce((s, r) => s + Number(r.earlyLeaveMinutes), 0)) },
+        { label: 'مجموع ساعت اضافه‌کاری', value: String(Math.round(body.reduce((s, r) => s + Number(r.overtimeHours), 0) * 10) / 10) },
+      ],
+      notes: [
+        'زمان‌ها بر پایهٔ منطقهٔ زمانی تهران است.',
+        'روزهای جمعهٔ بدون تردد با وضعیت «جمعه (تعطیل هفتگی)» نمایش داده می‌شوند (صرفاً نمایشی — در محاسبات تغییری ایجاد نمی‌کنند).',
+      ],
+    })
+    void DAY_DISPLAY_FILL
+    void DAY_DISPLAY_TEXT
+    void DIRECTION_FA
+    return xlsxResponse(buf, 'hozorplus-report-attendance.xlsx')
   })()
 }
 
-
+function exportXlsx(
+  type: string,
+  orgName: string,
+  persons: Array<{ id: string; personnelCode: string; firstName: string; lastName: string; department?: { name: string } | null }>,
+  byPerson: Map<string, Array<{ status: string; workedMinutes: number; lateMinutes: number; earlyLeaveMinutes?: number; overtimeMinutes: number; leaveMinutes: number }>>,
+  from: Date,
+  to: Date,
+  actingUser: string,
+) {
+  return (async () => {
+    const summaryRows = persons.map((p) => {
+      const rs = byPerson.get(p.id) ?? []
+      return {
+        code: p.personnelCode,
+        name: `${p.firstName} ${p.lastName}`,
+        department: p.department?.name ?? '-',
+        presentDays: rs.filter((r) => r.status === 'PRESENT' || r.status === 'INCOMPLETE').length,
+        absentDays: rs.filter((r) => r.status === 'ABSENT').length,
+        leaveDays: rs.filter((r) => r.status === 'LEAVE').length,
+        workedHours: Math.round(rs.reduce((a, r) => a + r.workedMinutes, 0) / 6) / 10,
+        lateMinutes: rs.reduce((a, r) => a + r.lateMinutes, 0),
+        earlyLeaveMinutes: rs.reduce((a, r) => a + (r.earlyLeaveMinutes ?? 0), 0),
+        overtimeHours: Math.round(rs.reduce((a, r) => a + r.overtimeMinutes, 0) / 6) / 10,
+        leaveHours: Math.round(rs.reduce((a, r) => a + r.leaveMinutes, 0) / 6) / 10,
+      }
+    })
+    const buf = await buildReportWorkbook({
+      orgName,
+      reportTitle: 'کارکرد (خلاصهٔ بازه)',
+      rangeLabel: jalaliRangeLabel(from, to),
+      actingUser,
+      sheetName: 'خلاصه کارکرد',
+      columns: [
+        { key: 'code', fa: 'کد پرسنلی', width: 12 },
+        { key: 'name', fa: 'نام و نام خانوادگی', width: 24 },
+        { key: 'department', fa: 'دپارتمان', width: 16 },
+        { key: 'presentDays', fa: 'روزهای حضور', width: 12, kind: 'number' },
+        { key: 'absentDays', fa: 'روزهای غیبت', width: 12, kind: 'number' },
+        { key: 'leaveDays', fa: 'روزهای مرخصی', width: 12, kind: 'number' },
+        { key: 'workedHours', fa: 'ساعت کارکرد', width: 12, kind: 'number' },
+        { key: 'lateMinutes', fa: 'دقیقه تأخیر', width: 12, kind: 'number' },
+        { key: 'earlyLeaveMinutes', fa: 'دقیقه تعجیل', width: 12, kind: 'number' },
+        { key: 'overtimeHours', fa: 'ساعت اضافه‌کاری', width: 13, kind: 'number' },
+        { key: 'leaveHours', fa: 'ساعت مرخصی', width: 12, kind: 'number' },
+      ],
+      rows: summaryRows,
+      statusOf: () => null,
+      summaryRows: [
+        { label: 'تعداد پرسنل', value: String(persons.length) },
+        { label: 'مجموع ساعت کارکرد', value: String(Math.round(summaryRows.reduce((s, r) => s + r.workedHours, 0) * 10) / 10) },
+      ],
+    })
+    return xlsxResponse(buf, `hozorplus-report-${type}.xlsx`)
+  })()
+}

@@ -1,21 +1,51 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
+import { requirePerm, can, resolveScope, auditSensitive } from '@/lib/rbac'
 import { rematchRawPunches } from '@/lib/raw-import'
 import { recordDefaultShiftChange } from '@/lib/default-shift'
 import { recalcRange } from '@/lib/attendance'
 import { parseDayParam, tehranTodayMarker } from '@/lib/time'
 
+/** v1.10.0 (§2): walk up the direct-manager chain from `managerId` — reject
+ *  when it reaches `selfId` (A→B→A cycle). Bounded depth, DB-backed. */
+async function managerChainCreatesCycle(managerId: string, selfId: string): Promise<boolean> {
+  let cursor: string | null = managerId
+  const seen = new Set<string>([selfId])
+  let depth = 0
+  while (cursor && depth < 100) {
+    if (seen.has(cursor)) return true
+    seen.add(cursor)
+    const row = await db.personnel.findUnique({ where: { id: cursor }, select: { directManagerId: true } })
+    cursor = row?.directManagerId ?? null
+    depth++
+  }
+  return false
+}
+
 export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   try {
+    const access = await requirePerm('personnel.view')
     const { id } = await ctx.params
     const p = await db.personnel.findUnique({
       where: { id },
       include: { department: true, jobTitle: true, employmentType: true, defaultShift: true, user: { select: { id: true, username: true, role: true } } },
     })
     if (!p) return NextResponse.json({ error: 'یافت نشد' }, { status: 404 })
-    return NextResponse.json({ personnel: p })
+    // v1.10.0 (§2): a detail view OUTSIDE the acting user's scope → 404 (never
+    // reveal existence); sensitive fields additionally masked.
+    const scope = await resolveScope(access)
+    if (!scope.all && !scope.ids.has(id)) return NextResponse.json({ error: 'یافت نشد' }, { status: 404 })
+    const canSeeSensitive = can(access, 'personnel.view_sensitive')
+    return NextResponse.json({
+      personnel: {
+        ...p,
+        nationalId: canSeeSensitive ? p.nationalId : undefined,
+        phone: canSeeSensitive ? p.phone : undefined,
+        address: canSeeSensitive ? p.address : undefined,
+      },
+    })
   } catch (err) {
     return fail(err)
   }
@@ -23,11 +53,22 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
 
 export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   try {
-    const user = await requireRole('ADMIN')
+    const access = await requirePerm('personnel.edit')
     const { id } = await ctx.params
     const b = await req.json()
-    const { id: _id, createdAt, updatedAt, user: _user, defaultShiftEffectiveFrom, ...rest } = b
-    const before = await db.personnel.findUnique({ where: { id }, select: { defaultShiftId: true } })
+    const before = await db.personnel.findUnique({ where: { id } })
+    if (!before) throw new ApiError(404, 'پرسنل یافت نشد')
+    const { id: _id, createdAt, updatedAt, user: _user, defaultShiftEffectiveFrom, directManagerId, ...rest } = b
+    // v1.10.0 (§2): cycle-safe direct-manager edits
+    if (typeof directManagerId === 'string' && directManagerId && directManagerId !== before.directManagerId) {
+      if (directManagerId === id) throw new ApiError(400, 'پرسنل نمی‌تواند مدیر مستقیم خودش باشد')
+      if (await managerChainCreatesCycle(directManagerId, id)) {
+        throw new ApiError(400, 'زنجیرهٔ مدیر مستقیم حلقه می‌سازد — این انتخاب مجاز نیست')
+      }
+      rest.directManagerId = directManagerId
+    } else if (directManagerId === null || directManagerId === '') {
+      rest.directManagerId = null
+    }
     const p = await db.personnel.update({ where: { id }, data: { ...rest } })
     // Phase 2 S3 review fix 1: a defaultShiftId CHANGE records its effective
     // date (optional `defaultShiftEffectiveFrom` day param, default TODAY) —
@@ -58,7 +99,15 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
     }
     // v1.3.0 (Phase 1): an edited code/deviceUserId may match UNMATCHED punches — rematch them
     // v1.3.1 (fix 3): the acting admin is recorded in the AuditLog rows
-    const rematch = await rematchRawPunches({ userId: user.id }).catch(() => null)
+    const rematch = await rematchRawPunches({ userId: access.user.id }).catch(() => null)
+    // v1.10.0 (§10): personnel edits are sensitive — audited with old→new
+    // values (sensitive fields redacted in the audit helper).
+    await auditSensitive({
+      userId: access.user.id, action: 'PERSONNEL_UPDATE', entity: 'Personnel', entityId: id,
+      old: { personnelCode: before.personnelCode, departmentId: before.departmentId, defaultShiftId: before.defaultShiftId, directManagerId: before.directManagerId, status: before.status },
+      new: { personnelCode: p.personnelCode, departmentId: p.departmentId, defaultShiftId: p.defaultShiftId, directManagerId: p.directManagerId, status: p.status },
+      reason: 'ویرایش پروندهٔ پرسنل',
+    })
     return NextResponse.json({ personnel: p, ...(rematch ? { rematch } : {}) })
   } catch (err) {
     return fail(err)
@@ -67,9 +116,16 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
 
 export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: string }> }) {
   try {
-    await requireRole('ADMIN')
+    const access = await requirePerm('personnel.delete')
     const { id } = await ctx.params
+    const before = await db.personnel.findUnique({ where: { id }, select: { personnelCode: true, firstName: true, lastName: true } })
+    if (!before) throw new ApiError(404, 'پرسنل یافت نشد')
     await db.personnel.delete({ where: { id } })
+    await auditSensitive({
+      userId: access.user.id, action: 'PERSONNEL_DELETE', entity: 'Personnel', entityId: id,
+      old: { personnelCode: before.personnelCode, name: `${before.firstName} ${before.lastName}` },
+      reason: 'حذف پرسنل',
+    })
     return NextResponse.json({ ok: true })
   } catch (err) {
     return fail(err)

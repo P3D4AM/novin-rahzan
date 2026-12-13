@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { parseDayParam } from '@/lib/time'
 import { calendarRange } from '@/lib/calendar/queries'
@@ -12,7 +13,7 @@ import { calendarRange } from '@/lib/calendar/queries'
  */
 export async function GET(req: NextRequest) {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('calendar.view'))
     const sp = req.nextUrl.searchParams
     const from = parseDayParam(sp.get('from'))
     if (!from) throw new ApiError(400, 'بازه تاریخ نامعتبر')

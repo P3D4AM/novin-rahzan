@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { addDaysMarker, jalaliOfMarker, parseDayParam, parseJalaliStringToMarker } from '@/lib/time'
 
@@ -16,7 +17,7 @@ const CATEGORIES = ['NATIONAL', 'RELIGIOUS', 'CULTURAL', 'INTERNATIONAL']
 
 export async function POST(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('calendar.manage')).user
     const b = (await req.json()) as { dateJalali?: unknown; date?: unknown; title?: unknown; category?: unknown }
     let date = b.dateJalali ? parseJalaliStringToMarker(String(b.dateJalali)) : b.date ? parseDayParam(String(b.date)) : null
     if (!date) throw new ApiError(400, 'تاریخ نامعتبر است')
@@ -44,7 +45,7 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = await requireRole('ADMIN')
+    const user = (await requirePerm('calendar.manage')).user
     const id = req.nextUrl.searchParams.get('id') || ''
     const o = await db.calendarOccasion.findUnique({ where: { id } })
     if (!o) throw new ApiError(404, 'یافت نشد')

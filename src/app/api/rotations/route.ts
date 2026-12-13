@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requireRole, ApiError } from '@/lib/auth'
+import { ApiError } from '@/lib/auth'
+import { requirePerm } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { datesBetween } from '@/lib/jalali'
 import { parseDayParam } from '@/lib/time'
@@ -8,7 +9,7 @@ import { recalcRange } from '@/lib/attendance'
 
 export async function GET() {
   try {
-    await requireRole('EMPLOYEE')
+    (await requirePerm('shifts.view'))
     const rotations = await db.shiftRotation.findMany({ orderBy: { name: 'asc' } })
     return NextResponse.json({ rotations })
   } catch (err) {
@@ -19,7 +20,7 @@ export async function GET() {
 /** Apply a rotation: POST { rotationId, personIds, from, to } */
 export async function POST(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const b = await req.json()
     const rotation = await db.shiftRotation.findUnique({ where: { id: b.rotationId } })
     if (!rotation) throw new ApiError(404, 'چرخش یافت نشد')
@@ -60,7 +61,7 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const b = await req.json()
     if (!b.name || !b.pattern) throw new ApiError(400, 'نام و الگو الزامی است')
     const rotation = await db.shiftRotation.upsert({
@@ -76,7 +77,7 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    await requireRole('ADMIN')
+    (await requirePerm('shifts.edit'))
     const id = req.nextUrl.searchParams.get('id') || ''
     if (!id) throw new ApiError(400, 'شناسه لازم است')
     await db.shiftRotation.delete({ where: { id } })
