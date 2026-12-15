@@ -224,6 +224,14 @@ const COLUMN_ADDITIONS = [
   ['Notification', 'dedupeKey', `TEXT`],
   ['Notification', 'source', `TEXT`],
   ['AuditLog', 'reason', `TEXT`],
+  // v1.10.0-audit (§2): per-operation structured sync outcome. On a FRESH
+  // push the column exists already; on an EARLIER v1.10.0 dev DB (before the
+  // audit fixes) it is added here — re-running `up` is the supported path.
+  ['IdealSyncRun', 'opsJson', `TEXT`],
+  // v1.10.0-audit (§2): the admin's conflict decision CLOSES an override —
+  // the row is never deleted (full history), just timestamped.
+  ['IdealOverrideLog', 'resolvedAt', `DATETIME`],
+  ['IdealOverrideLog', 'resolvedBy', `TEXT`],
 ]
 
 const NEW_TABLES = [
@@ -312,7 +320,8 @@ const NEW_TABLES = [
     "missionsSeen" INTEGER NOT NULL DEFAULT 0,
     "missionsApplied" INTEGER NOT NULL DEFAULT 0,
     "conflicts" INTEGER NOT NULL DEFAULT 0,
-    "error" TEXT
+    "error" TEXT,
+    "opsJson" TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS "IdealOverrideLog" (
     "id" TEXT NOT NULL PRIMARY KEY,
@@ -324,7 +333,23 @@ const NEW_TABLES = [
     "reason" TEXT NOT NULL,
     "changedBy" TEXT NOT NULL,
     "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "resolvedAt" DATETIME,
+    "resolvedBy" TEXT,
     CONSTRAINT "IdealOverrideLog_personnelId_fkey" FOREIGN KEY ("personnelId") REFERENCES "Personnel" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+  )`,
+  // v1.10.0-audit (§2): durable leave/mission link — the idempotency anchor
+  `CREATE TABLE IF NOT EXISTS "IdealLeaveLink" (
+    "id" TEXT NOT NULL PRIMARY KEY,
+    "kind" TEXT NOT NULL,
+    "externalId" TEXT NOT NULL,
+    "personnelId" TEXT NOT NULL,
+    "leaveRequestId" TEXT,
+    "idealValueJson" TEXT NOT NULL,
+    "lastIdealStatus" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'ACTIVE',
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "lastSeenAt" DATETIME,
+    CONSTRAINT "IdealLeaveLink_personnelId_fkey" FOREIGN KEY ("personnelId") REFERENCES "Personnel" ("id") ON DELETE CASCADE ON UPDATE CASCADE
   )`,
 ]
 
@@ -340,6 +365,9 @@ const NEW_INDEXES = [
   `CREATE INDEX IF NOT EXISTS "IdealSyncRun_startedAt_idx" ON "IdealSyncRun"("startedAt")`,
   `CREATE INDEX IF NOT EXISTS "IdealOverrideLog_personnelId_idx" ON "IdealOverrideLog"("personnelId")`,
   `CREATE INDEX IF NOT EXISTS "IdealOverrideLog_createdAt_idx" ON "IdealOverrideLog"("createdAt")`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS "IdealLeaveLink_kind_externalId_key" ON "IdealLeaveLink"("kind", "externalId")`,
+  `CREATE INDEX IF NOT EXISTS "IdealLeaveLink_leaveRequestId_idx" ON "IdealLeaveLink"("leaveRequestId")`,
+  `CREATE INDEX IF NOT EXISTS "IdealLeaveLink_personnelId_idx" ON "IdealLeaveLink"("personnelId")`,
   `CREATE INDEX IF NOT EXISTS "Notification_userId_read_idx" ON "Notification"("userId", "read")`,
   // structural idempotency (schema @@unique([userId, dedupeKey]) — same form
   // prisma db push creates; the index is added as an INDEX, never a rebuild)

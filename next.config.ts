@@ -12,10 +12,9 @@ const nextConfig: NextConfig = {
   turbopack: {
     root: path.join(__dirname),
   },
-  /* config options here */
-  typescript: {
-    ignoreBuildErrors: true,
-  },
+  // v1.10.0-audit: the legacy v1.0.0 `ignoreBuildErrors: true` is REMOVED —
+  // `next build` now type-checks for real (tsc --noEmit is the repo's gate and
+  // is clean, so this hardening is free and honest).
   reactStrictMode: false,
 };
 

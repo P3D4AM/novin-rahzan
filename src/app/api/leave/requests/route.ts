@@ -6,6 +6,7 @@ import { requirePerm, can, resolveScope, auditSensitive } from '@/lib/rbac'
 import { onLeaveRequest, notifyUser } from '@/lib/notify'
 import { recalcRange } from '@/lib/attendance'
 import { dayMarkerOf, addDaysMarker, parseInstantParam } from '@/lib/time'
+import { idealLinkOfLeave, recordLocalOverride } from '@/lib/ideal-adapter'
 
 /** Phase 2 S3: the workdays a leave/mission span can affect are
  * [Tehran day of start − 1, Tehran day of end] (a night mission's tail
@@ -185,6 +186,23 @@ export async function PUT(req: NextRequest) {
       const msg = b.status === 'APPROVED' ? 'درخواست مرخصی شما تأیید شد' : b.status === 'REJECTED' ? 'درخواست مرخصی شما رد شد' : 'درخواست مرخصی شما لغو شد'
       await notifyUser({ userId: req2.id, title: 'نتیجه درخواست مرخصی', body: msg, type: b.status, dedupeKey: `LEAVE_DECISION|${b.id}|${req2.id}`, source: 'RULE' })
     }
+    // v1.10.0-audit (§2): a local decision on an Ideal-synced leave/mission is
+    // an OVERRIDE — record it so the NEXT sync flags CONFLICT for an admin
+    // decision instead of silently overwriting what was just decided here.
+    {
+      const link = await idealLinkOfLeave(item.id)
+      if (link) {
+        await recordLocalOverride({
+          personnelId: req0.personId,
+          entity: link.kind,
+          localId: item.id,
+          localValue: { status: item.status, decidedBy: ctx.user.username, note: b.note || null },
+          idealValue: JSON.parse(link.idealValueJson),
+          reason: `تصمیم محلی مدیر (${item.status === 'APPROVED' ? 'تأیید' : item.status === 'REJECTED' ? 'رد' : 'لغو'} درخواست همگام‌شده از ایده‌آل)`,
+          changedBy: ctx.user.username,
+        })
+      }
+    }
     const span = affectedWorkdayRange(req0.startDateTime, req0.endDateTime)
     await recalcRange([req0.personId], span.from, span.to)
     return NextResponse.json({ item })
@@ -212,6 +230,23 @@ export async function DELETE(req: NextRequest) {
       userId: ctx.user.id, action: 'LEAVE_DELETE', entity: 'LeaveRequest', entityId: id,
       old: { status: item.status, personId: item.personId }, reason: 'حذف درخواست مرخصی',
     })
+    // v1.10.0-audit (§2): deleting an Ideal-synced row is an admin decision —
+    // record the override so the next sync raises a CONFLICT (the delete is
+    // never silently resurrected) and the Ideal value stays comparable.
+    {
+      const link = await idealLinkOfLeave(id)
+      if (link) {
+        await recordLocalOverride({
+          personnelId: item.personId,
+          entity: link.kind,
+          localId: id,
+          localValue: { deleted: true, deletedBy: ctx.user.username },
+          idealValue: JSON.parse(link.idealValueJson),
+          reason: 'حذف محلی درخواست همگام‌شده از ایده‌آل — تصمیم مدیر',
+          changedBy: ctx.user.username,
+        })
+      }
+    }
     const span = affectedWorkdayRange(item.startDateTime, item.endDateTime)
     await recalcRange([item.personId], span.from, span.to)
     return NextResponse.json({ ok: true })

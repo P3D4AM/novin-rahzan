@@ -1,0 +1,94 @@
+# v1.10.0-audit (§3) — calendar test battery, split by what it proves:
+# ====================================================================
+#   logic (offline)   — the FULL calendar suite (unit/mock + provider-outage
+#                        fallback sections) with global.fetch STUBBED: zero
+#                        network. This is the actual product-logic regression;
+#                        a failure here is a real defect and reddens the
+#                        workflow unconditionally.
+#   live-provider      — the REAL Persian-Calendar.com endpoints. Outcomes are
+#                        explicit and never hidden behind a green job:
+#                          SUCCESS                    → exit 0 (green)
+#                          LOGIC_FAILURE              → exit 1 (RED — the
+#                                                     service answered but the
+#                                                     shape failed our checks)
+#                          INFRASTRUCTURE_FAILURE /
+#                          SKIPPED_EXTERNAL_SERVICE   → exit 3 (RED with the
+#                                                     explicit annotation — the
+#                                                     external service was
+#                                                     unreachable, so the LIVE
+#                                                     verification was NOT
+#                                                     performed this run; this
+#                                                     is not a test success
+#                                                     and is never reported as
+#                                                     one. The offline logic
+#                                                     job is unaffected.)
+# The live job is intentionally SEPARATE from the installer CI: a third-party
+# outage must never redden the installer pipeline, but it is equally never
+# allowed to masquerade as a passing live test (v1.10.0-audit finding).
+name: calendar-tests
+
+on:
+  push:
+    branches: [develop]
+  schedule:
+    - cron: '0 6 * * 1' # Mondays 06:00 UTC
+  workflow_dispatch:
+
+jobs:
+  logic:
+    name: calendar logic (offline — no network)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies (the repo's pinned prisma 6 — npx alone would fetch the latest major)
+        run: npm install --no-audit --no-fund
+
+      - name: Prisma generate (client for the offline suite)
+        run: npx prisma generate
+
+      - name: Offline calendar suite (unit/mock + outage-fallback, fetch stubbed)
+        run: npx tsx scripts/test-calendar.ts
+
+  live-provider:
+    name: live provider check (real network, explicit outcomes)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies (the repo's pinned prisma 6 — npx alone would fetch the latest major)
+        run: npm install --no-audit --no-fund
+
+      - name: Prisma generate (client for the live-check script)
+        run: npx prisma generate
+
+      - name: Live provider check — exit 0 SUCCESS / 1 LOGIC_FAILURE / 3 INFRASTRUCTURE_FAILURE
+        id: live
+        run: |
+          set +e
+          npx tsx scripts/test-calendar-live.ts
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 0 ]; then
+            echo "### ✅ calendar live check — SUCCESS (provider reachable, all shape checks passed)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          elif [ "$code" -eq 1 ]; then
+            echo "### ❌ calendar live check — LOGIC_FAILURE (the live service answered but failed our shape assertions — provider module needs attention)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=LOGIC_FAILURE::live calendar provider answered but failed the shape assertions"
+            exit 1
+          elif [ "$code" -eq 3 ]; then
+            echo "### ❌ calendar live check — INFRASTRUCTURE_FAILURE / SKIPPED_EXTERNAL_SERVICE (persian-calendar.com unreachable from this runner; the LIVE verification was NOT performed this run — NOT a test success. Offline logic suite unaffected.)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=INFRASTRUCTURE_FAILURE::external calendar provider unreachable — live verification NOT performed (SKIPPED_EXTERNAL_SERVICE); this is not a passing test"
+            exit 3
+          else
+            echo "### ❌ calendar live check — crashed (exit $code)" >> "$GITHUB_STEP_SUMMARY"
+            exit $code
+          fi

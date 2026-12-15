@@ -1,20 +1,12 @@
 # v1.9.3 — UI Browser E2E + the v1.9.3 engine/backend suites, on every push
 # to develop. Complements installer-matrix.yml (install stages), the REAL
 # Windows installer E2E (installer-windows-e2e.yml — INSTALL.bat end to end
-# from C:\Ho!zor Plus\Installer (E2e)) and calendar-live-check.yml.
+# from C:\Ho!zor Plus\Installer (E2e)) and calendar-tests.yml.
 #
-# This workflow proves, on the LIVE built app (headless Chromium):
-#   * every table-bearing view renders with aligned header/body columns at
-#     1366x768, 1920x1080 and 375x812 (task §1.4/§11)
-#   * the 3-state smart sorting cycle works on the real daily table (§2)
-#   * the status-color legend exists ONLY in the daily tab (§3)
-#   * the payroll module and SMS settings views render (§7/§9)
-#   * the §1.1 database-path E2E: the REAL launcher boots from a path with
-#     spaces/!/parens and opens the installer's database (no second .db)
-# plus the mandatory engine suites (attendance, direction, payroll, SMS).
-#
-# NO step may hide a failure (no || true, no swallowed exit codes); every
-# step's name states exactly what it proves.
+# v1.10.0-audit: the browser E2E now sweeps EVERY mandatory page/table with
+# REAL fixture rows (a missing table or an empty mandatory table FAILS — no
+# silent skips) and prints a per-table COVERAGE MATRIX; the live security
+# scenarios additionally prove the §1 attendance-recalc scope fix.
 name: ui-browser-e2e
 
 on:
@@ -70,10 +62,13 @@ jobs:
       - name: Payroll AMENDMENT suite (FINALIZED lock + independent amendments — §3)
         run: npx tsx scripts/test-payroll-amend.ts
 
-      - name: Ideal infrastructure suite (honest adapter + durable mapping + override audit — §9)
+      - name: Ideal suite (THREE independent operations via mock transport + honest statuses + override/conflict + recalc — v1.10.0-audit §2)
         run: npx tsx scripts/test-ideal.ts
 
-      - name: migrate-v1.10.0 three-state suite (fresh / v1.9.3 upgrade / migrate-first — §10)
+      - name: Attendance recalc SCOPE suite (POST /api/attendance bounded by the acting user's org scope — v1.10.0-audit §1)
+        run: npx tsx scripts/test-recalc-scope.ts
+
+      - name: migrate-v1.10.0 suite (fresh / v1.9.3 upgrade / migrate-first / interrupted re-run / hostile path — §10 + audit §6)
         run: npx tsx scripts/test-migrate-v1100.ts
 
       - name: Attendance DB suite (upgrade chain incl. migrate-v1.9.3 — §1.2/§13)
@@ -91,13 +86,13 @@ jobs:
       - name: Install Playwright browsers
         run: npx playwright install --with-deps chromium
 
-      - name: UI Browser E2E v1.10.0 — 3 resolutions + LIVE SECURITY scenarios (§1.4/§2/§3/§11 + v1.10.0 §2)
+      - name: UI Browser E2E v1.10.0 — every mandatory table with REAL fixtures + coverage matrix + LIVE SECURITY/recalc-scope scenarios
         run: node scripts/verify-ui-v1100.mjs
 
-      - name: Upload UI screenshots (evidence)
+      - name: Upload UI screenshots + coverage matrix (evidence)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ui-evidence-v1100
-          path: /tmp/v193-e2e/
+          path: /tmp/v1100-e2e/
           if-no-files-found: warn

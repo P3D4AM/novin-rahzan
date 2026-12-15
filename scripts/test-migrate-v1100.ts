@@ -262,7 +262,7 @@ async function main() {
     const { dbUrl, keyFile } = freshDb('v1.9.3')
     const out = runMigration(dbUrl, keyFile)
     check('migration (no push first) exits 0', out.status === 0, out.stderr.slice(0, 400))
-    check('tables were created by the migration itself', out.stdout.includes('tables: 7 examined, 7 created'))
+    check('tables were created by the migration itself', out.stdout.includes('tables: 8 examined, 8 created'))
     // now the INSTALLER's push must CONVERGE on top of the migrated state
     // NOTE: the shipped install path is push-THEN-migrate (INSTALL.bat), so
     // migrate-first is the manual path; its convergence push may need
@@ -291,6 +291,79 @@ async function main() {
     check('status بدون کلید sms صادق است', out.stdout.includes('sms_api_key: not set'))
   })
 
+  await section('[E] INTERRUPTED migration — a partially-applied DB re-runs `up` to completion (data preserved)', async () => {
+    // the EARLIER v1.10.0-dev shape: a DB migrated BEFORE the §2 audit
+    // additions (no IdealSyncRun.opsJson, no resolvedAt/resolvedBy on the
+    // override log, no IdealLeaveLink at all) that also carries real rows —
+    // the supported path is simply re-running `up` (every step is idempotent)
+    const { dbUrl, keyFile } = freshDb('current')
+    process.env.DATABASE_URL = dbUrl
+    const db = new PrismaClient()
+    try {
+      // real earlier-dev-shaped rows: a sync history + an open override + audit
+      const person = await db.personnel.create({ data: { personnelCode: '7001', firstName: 'قبلی', lastName: 'مهاجرت', pin: '9972' } })
+      await db.idealSyncRun.create({ data: { mode: 'MANUAL', status: 'FAILED', finishedAt: new Date(), error: 'قبلی' } })
+      await db.idealOverrideLog.create({ data: { personnelId: person.id, entity: 'PERSONNEL', idealValue: '{}', localValue: '{}', reason: 'تصمیم قبلی مدیر', changedBy: 'old-admin' } })
+      await db.auditLog.create({ data: { userId: 'old-admin', action: 'PERSONNEL_EDIT', entity: 'Personnel', details: '{}' } })
+      const beforeRun = await db.idealSyncRun.count()
+      const beforeOverride = await db.idealOverrideLog.count()
+      const beforeAudit = await db.auditLog.count()
+      // simulate the crash/partial apply: drop the LATER additions again
+      await db.$executeRawUnsafe('ALTER TABLE "IdealSyncRun" DROP COLUMN "opsJson"').catch(() => {})
+      await db.$executeRawUnsafe('ALTER TABLE "IdealOverrideLog" DROP COLUMN "resolvedAt"').catch(() => {})
+      await db.$executeRawUnsafe('ALTER TABLE "IdealOverrideLog" DROP COLUMN "resolvedBy"').catch(() => {})
+      await db.$executeRawUnsafe('DROP TABLE IF EXISTS "IdealLeaveLink"')
+
+      const out = runMigration(dbUrl, keyFile)
+      check('re-run `up` on the partially-applied DB exits 0', out.status === 0, out.stderr.slice(0, 300))
+      const cols = (await db.$queryRawUnsafe('PRAGMA table_info("IdealSyncRun")')) as Array<{ name: string }>
+      check('opsJson بازسازی شد', cols.some((c) => c.name === 'opsJson'))
+      const ovCols = (await db.$queryRawUnsafe('PRAGMA table_info("IdealOverrideLog")')) as Array<{ name: string }>
+      check('resolvedAt/resolvedBy بازسازی شد', ovCols.some((c) => c.name === 'resolvedAt') && ovCols.some((c) => c.name === 'resolvedBy'))
+      const linkTable = (await db.$queryRawUnsafe('SELECT name FROM sqlite_master WHERE type="table" AND name="IdealLeaveLink"')) as Array<{ name: string }>
+      check('جدول IdealLeaveLink بازسازی شد', linkTable.length === 1)
+      check('تاریخچهٔ همگام‌سازی قبلی حفظ شد', (await db.idealSyncRun.count()) === beforeRun)
+      const ov = await db.idealOverrideLog.findFirst({})
+      check('رکورد override قبلی حفظ شد (resolvedAt=null = باز)', ov?.resolvedAt === null && ov?.reason === 'تصمیم قبلی مدیر')
+      check('دادهٔ حسابرسی حفظ شد', (await db.auditLog.count()) === beforeAudit)
+      check('پرسنل قبلی حفظ شد', (await db.personnel.count()) === 1)
+    } finally {
+      await db.$disconnect()
+    }
+  })
+
+  await section('[F] مسیر نصب با فاصله/پرانتز/علامت ! — مهاجرت و push سالم اجرا می‌شوند', async () => {
+    // the Windows side is covered STATICALLY by test-installer-bat (DelayedExpansion
+    // disabled, no !VAR!; parens ^-escaped in echo lines). This section proves the
+    // Linux/sqlite path handling with the same hostile directory name.
+    const hostile = path.join(TMP, 'install path (with) spaces and !bang')
+    mkdirSync(hostile, { recursive: true })
+    const dbPath = assertTestOwnedDatabasePath(generateTestDatabasePath(hostile), hostile)
+    const dbUrl = sqliteUrl(dbPath)
+    const keyFile = path.join(hostile, 'secret (key).key')
+    const push = sh('npx', ['prisma', 'db', 'push', '--skip-generate', '--schema', path.join(ROOT, 'prisma', 'schema.prisma')], { DATABASE_URL: dbUrl })
+    check('db push روی مسیر خصمانه موفق است', push.status === 0, push.stderr.slice(0, 300))
+    // a plaintext key: S3 must encrypt it AND create the key file — all on
+    // the hostile path (spaces/parens/!)
+    process.env.DATABASE_URL = dbUrl
+    const seedDb = new PrismaClient()
+    await seedDb.setting.create({ data: { id: 'sms_api_key', value: 'HOSTILE-PATH-KEY-1' } })
+    await seedDb.$disconnect()
+    const out = runMigration(dbUrl, keyFile)
+    check('مهاجرت روی مسیر خصمانه موفق است', out.status === 0, out.stderr.slice(0, 300))
+    check('فایل کلید روی مسیر خصمانه ساخته شد', existsSync(keyFile))
+    process.env.DATABASE_URL = dbUrl
+    const verifyDb = new PrismaClient()
+    const storedKey = await verifyDb.setting.findUnique({ where: { id: 'sms_api_key' } })
+    check('کلید روی مسیر خصمانه رمز شد و مستقل رمزگشایی می‌شود', String(storedKey?.value ?? '').startsWith('enc:v1:') && decryptEncV1(keyFile, String(storedKey?.value ?? '')) === 'HOSTILE-PATH-KEY-1')
+    await verifyDb.$disconnect()
+    const selftest = sh('node', ['scripts/migrate-v1.10.0.mjs', 'selftest'], { DATABASE_URL: dbUrl, HOZOR_SECRET_KEY_FILE: keyFile })
+    check('selftest رمزنگاری روی مسیر خصمانه موفق است', selftest.status === 0 && selftest.stdout.includes('OK'))
+    process.env.DATABASE_URL = dbUrl
+    const db = new PrismaClient()
+    check('نقش‌ها روی مسیر خصمانه ساخته شدند', (await db.role.count()) === 4)
+    await db.$disconnect()
+  })
   console.log('')
   console.log('════ migrate-v1.10.0 suite summary ════')
   console.log(`assertions: ${assertionsPassed} passed, ${assertionsFailed} failed`)

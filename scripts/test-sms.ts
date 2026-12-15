@@ -48,6 +48,17 @@ const TEHRAN = (y: number, m: number, d: number, h = 0, mi = 0) =>
   new Date(Date.UTC(y, m - 1, d, h, mi) - 3.5 * 3600 * 1000)
 
 async function main() {
+  // ---- DB FIRST (v1.10.0-audit fix): the throwaway DB is pushed and
+  // DATABASE_URL is set BEFORE any src/lib import — src/lib/sms transitively
+  // imports src/lib/db, whose module-level PrismaClient otherwise captures a
+  // STALE shell DATABASE_URL (a real dev-environment hazard: with an exported
+  // DATABASE_URL pointing at an empty/foreign DB, every db-backed section
+  // crashed with "table does not exist").
+  const DB_PATH = generateTestDatabasePath(TMP)
+  const DB_URL = sqliteUrl(DB_PATH)
+  execFileSync('npx', ['prisma', 'db', 'push', '--skip-generate'], { cwd: ROOT, env: { ...process.env, DATABASE_URL: DB_URL }, timeout: 180_000, stdio: 'pipe' })
+  process.env.DATABASE_URL = DB_URL
+
   /* ---------------- [pure] template + client ---------------- */
   const { renderSmsTemplate, parseSmsMaxAttempts, smsBackoffSeconds, parsgreenSendSms, PARSGREEN_SEND_URL } = await import('../src/lib/sms')
 
@@ -70,15 +81,22 @@ async function main() {
   await runSection('۳. کلاینت پارس‌گرین: دقیقاً مطابق مستند رسمی (mock fetch)', async () => {
     // success shape
     let captured: { url: string; headers: Record<string, string>; body: unknown } | null = null
-    const okFetch = (async () => ({
-      status: 200, ok: true, text: async () => JSON.stringify({
-        SuccessCount: 1, DataList: [{ SendStatus: 0, Mobile: '09120000000', ReqID: '146205132118171224' }],
-        R_Success: true, R_Code: 0, R_Error: null, R_Message: 'پیام شما در لیست ارسال قرار گرفت',
-      }),
-    })) as unknown as typeof fetch
+    const okFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      captured = { url: String(url), headers: (init?.headers ?? {}) as Record<string, string>, body: init?.body ? JSON.parse(String(init.body)) : null }
+      return {
+        status: 200, ok: true, text: async () => JSON.stringify({
+          SuccessCount: 1, DataList: [{ SendStatus: 0, Mobile: '09120000000', ReqID: '146205132118171224' }],
+          R_Success: true, R_Code: 0, R_Error: null, R_Message: 'پیام شما در لیست ارسال قرار گرفت',
+        }),
+      }
+    }) as unknown as typeof fetch
     const r1 = await parsgreenSendSms({ apiKey: 'KEY-123', sender: '1000200', body: 'سلام', phones: ['09120000000'], fetchImpl: okFetch })
     check('ارسال موفق: ok=true و ReqID ثبت می‌شود', r1.ok === true && r1.reqIds['09120000000'] === '146205132118171224')
     check('آدرس Endpoint رسمی ثابت است (بدون حدس)', PARSGREEN_SEND_URL === 'https://sms.parsgreen.ir/Apiv2/Message/SendSms')
+    // v1.10.0-audit (§5): the exact REQUEST contract per the official docs
+    check('قرارداد درخواست: هدر Authorization دقیقاً «basic apikey:<کلید>»', captured?.headers.Authorization === 'basic apikey:KEY-123', JSON.stringify(captured?.headers))
+    check('قرارداد درخواست: بدنه دقیقاً {SmsBody, Mobiles, SmsNumber}', !!captured?.body && JSON.stringify(Object.keys(captured.body as object).sort()) === JSON.stringify(['Mobiles', 'SmsBody', 'SmsNumber']) && (captured.body as { SmsBody: string }).SmsBody === 'سلام', JSON.stringify(captured?.body))
+    check('قرارداد درخواست: آدرس فراخوانی همان Endpoint رسمی است', captured?.url === PARSGREEN_SEND_URL, captured?.url ?? '')
     // provider-side rejection shape
     const failFetch = (async () => ({
       status: 200, ok: true, text: async () => JSON.stringify({ R_Success: false, R_Code: 12, R_Error: 'InvalidApiKey', R_Message: 'کلید نامعتبر' }),
@@ -95,11 +113,24 @@ async function main() {
     void captured
   })
 
+  await runSection('۳ب. مهلت پاسخ (timeout): خطای پاک‌شده، بدون افشای کلید، بدون هنگ', async () => {
+    // a transport that HANGS: the ref'd fallback keeps the event loop alive
+    // (AbortSignal.timeout timers are unref'd in Node) and the abort rejects
+    const hangFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        const fallback = setTimeout(() => reject(new Error('The operation was aborted due to timeout')), 10_000)
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(fallback)
+          reject(new Error('The operation was aborted due to timeout'))
+        })
+      })
+    }) as unknown as typeof fetch
+    const r = await parsgreenSendSms({ apiKey: 'KEY-TIMEOUT', body: 'x', phones: ['09120000000'], fetchImpl: hangFetch, timeoutMs: 80 })
+    check('پاسخ‌نگرفتن: ok=false (نه حالت موفق جعلی)', r.ok === false)
+    check('خطای timeout پاک‌سازی شده و کلید در آن نیست', (r.error ?? '').includes('ارتباط') && !JSON.stringify(r).includes('KEY-TIMEOUT'), r.error ?? '')
+  })
+
   /* ---------------- [db] outbox: dedupe + dispatch ---------------- */
-  const DB_PATH = generateTestDatabasePath(TMP)
-  const DB_URL = sqliteUrl(DB_PATH)
-  execFileSync('npx', ['prisma', 'db', 'push', '--skip-generate'], { cwd: ROOT, env: { ...process.env, DATABASE_URL: DB_URL }, timeout: 180_000, stdio: 'pipe' })
-  process.env.DATABASE_URL = DB_URL
   const { db } = await import('../src/lib/db')
   const { enqueuePunchSmsCatchUp, dispatchSmsOutbox } = await import('../src/lib/sms')
 

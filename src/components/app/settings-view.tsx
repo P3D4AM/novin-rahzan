@@ -131,6 +131,7 @@ interface IdealSettingsT {
   pollMinutes: number
   lastSyncAt: string | null
   paths: { listEmployees: string; listLeaves: string; listMissions: string }
+  types: { leaveTypeId: string; missionTypeId: string }
 }
 
 interface IdealRunRow {
@@ -154,6 +155,14 @@ interface IdealStatusRes {
   mapStats: Record<string, number>
   runs: IdealRunRow[]
   overrideCount: number
+  leaveTypes: Array<{ id: string; name: string; isMission: boolean }>
+  linkConflicts: Array<{
+    id: string
+    kind: 'LEAVE' | 'MISSION'
+    externalId: string
+    personName: string
+    idealValue: { status?: string; start?: string; end?: string; reason?: string | null }
+  }>
 }
 
 interface IdealMapRow {
@@ -2336,12 +2345,13 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
 /* -------- Ideal integration (v1.10.0 §9 — یکپارچه‌سازی ایده‌آل) -------- */
 
 /** Sync-run status → Persian label + color (sync history table). */
-const IDEAL_RUN_STATUS_FA: Record<string, string> = { SUCCESS: 'موفق', PARTIAL: 'ناقص', FAILED: 'ناموفق', RUNNING: 'در حال اجرا' }
+const IDEAL_RUN_STATUS_FA: Record<string, string> = { SUCCESS: 'موفق', PARTIAL: 'ناقص', FAILED: 'ناموفق', RUNNING: 'در حال اجرا', NOT_CONFIGURED: 'پیکربندی نشده' }
 const IDEAL_RUN_STATUS_COLOR: Record<string, string> = {
   SUCCESS: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200',
   PARTIAL: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
   FAILED: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
   RUNNING: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+  NOT_CONFIGURED: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
 }
 
 /** Sync-run mode → Persian label. */
@@ -2372,6 +2382,7 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
     enabled: false, baseUrl: '',
     personnelSync: false, leaveSync: false, missionSync: false,
     pollMinutes: '0', listEmployees: '', listLeaves: '', listMissions: '',
+    leaveTypeId: '', missionTypeId: '',
   })
 
   // withForm=true seeds the connection form ONCE (later refreshes — e.g. after
@@ -2393,6 +2404,8 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
           listEmployees: r.settings.paths.listEmployees ?? '',
           listLeaves: r.settings.paths.listLeaves ?? '',
           listMissions: r.settings.paths.listMissions ?? '',
+          leaveTypeId: r.settings.types?.leaveTypeId ?? '',
+          missionTypeId: r.settings.types?.missionTypeId ?? '',
         })
         setFormInit(true)
       }
@@ -2420,6 +2433,7 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
         missionSync: form.missionSync,
         pollMinutes: n,
         paths: { listEmployees: form.listEmployees, listLeaves: form.listLeaves, listMissions: form.listMissions },
+        types: { leaveTypeId: form.leaveTypeId, missionTypeId: form.missionTypeId },
       }
       // the stored key is NEVER overwritten with the mask — only a newly
       // typed value is sent (same '•••' sentinel contract as the SMS key)
@@ -2437,11 +2451,13 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
   const syncNow = async () => {
     setSyncing(true)
     try {
-      const r = await api<{ runId: string; status: 'SUCCESS' | 'PARTIAL' | 'FAILED'; personsSeen: number; personsApplied: number; conflicts: number; error: string | null }>('/api/ideal/sync', { method: 'POST', body: JSON.stringify({}) })
+      const r = await api<{ runId: string; status: 'SUCCESS' | 'PARTIAL' | 'FAILED' | 'NOT_CONFIGURED'; personsSeen: number; personsApplied: number; leavesSeen: number; leavesApplied: number; missionsSeen: number; missionsApplied: number; conflicts: number; error: string | null }>('/api/ideal/sync', { method: 'POST', body: JSON.stringify({}) })
       if (r.status === 'SUCCESS') {
-        toast({ title: 'همگام‌سازی کامل شد', description: `${faDigits(r.personsSeen)} پرسنل دیده شد، ${faDigits(r.personsApplied)} اعمال شد` })
+        toast({ title: 'همگام‌سازی کامل شد', description: `${faDigits(r.personsSeen)} پرسنل، ${faDigits(r.leavesSeen)} مرخصی، ${faDigits(r.missionsSeen)} مأموریت دیده شد — ${faDigits(r.personsApplied)}/${faDigits(r.leavesApplied)}/${faDigits(r.missionsApplied)} اعمال شد` })
       } else if (r.status === 'PARTIAL') {
         toast({ title: 'همگام‌سازی ناقص انجام شد', description: r.error ?? '' })
+      } else if (r.status === 'NOT_CONFIGURED') {
+        toast({ title: 'همگام‌سازی اجرا نشد — پیکربندی ناقص', description: r.error ?? 'موارد ناقص را در تنظیمات تکمیل کنید', variant: 'destructive' })
       } else {
         toast({ title: 'همگام‌سازی ناموفق بود', description: r.error ?? '', variant: 'destructive' })
       }
@@ -2449,6 +2465,26 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
     } catch (err) {
       toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
     } finally { setSyncing(false) }
+  }
+
+  // v1.10.0-audit (§2): admin conflict resolution — both sides stay visible;
+  // the decision (with its mandatory note) is audited server-side.
+  const [resolving, setResolving] = useState<string | null>(null)
+  const [resolveNotes, setResolveNotes] = useState<Record<string, string>>({})
+  const resolveConflict = async (linkId: string, decision: 'ACCEPT_IDEAL' | 'KEEP_LOCAL') => {
+    const note = (resolveNotes[linkId] ?? '').trim()
+    if (!note) {
+      toast({ title: 'دلیل تصمیم الزامی است', variant: 'destructive' })
+      return
+    }
+    setResolving(linkId)
+    try {
+      await api('/api/ideal/resolve', { method: 'POST', body: JSON.stringify({ linkId, decision, note }) })
+      toast({ title: decision === 'ACCEPT_IDEAL' ? 'مقدار ایده‌آل پذیرفته و اعمال شد' : 'مقدار محلی حفظ شد' })
+      await load(false)
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setResolving(null) }
   }
 
   const hasKey = st?.settings.hasKey ?? false
@@ -2513,6 +2549,33 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
                   <label className="flex items-center gap-2 text-sm cursor-pointer"><Checkbox checked={form.missionSync} disabled={!canConfigure} onCheckedChange={(v) => setForm({ ...form, missionSync: !!v })} /> همگام‌سازی مأموریت‌ها</label>
                 </div>
               </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <Label className="text-xs">نوع مرخصی محلی برای مرخصی‌های ایده‌آل</Label>
+                  <Select dir="rtl" value={form.leaveTypeId} disabled={!canConfigure} onValueChange={(v) => setForm({ ...form, leaveTypeId: v === '__none__' ? '' : v })}>
+                    <SelectTrigger><SelectValue placeholder="— انتخاب کنید —" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__">— انتخاب نشده (مرخصی‌ها همگام نمی‌شوند) —</SelectItem>
+                      {(st?.leaveTypes ?? []).filter((t) => !t.isMission).map((t) => (
+                        <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">نوع مأموریت محلی برای مأموریت‌های ایده‌آل</Label>
+                  <Select dir="rtl" value={form.missionTypeId} disabled={!canConfigure} onValueChange={(v) => setForm({ ...form, missionTypeId: v === '__none__' ? '' : v })}>
+                    <SelectTrigger><SelectValue placeholder="— انتخاب کنید —" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__">— انتخاب نشده (مأموریت‌ها همگام نمی‌شوند) —</SelectItem>
+                      {(st?.leaveTypes ?? []).filter((t) => t.isMission).map((t) => (
+                        <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              <p className="text-[11px] text-muted-foreground">مرخصی‌ها و مأموریت‌های ایده‌آل به همین دو نوع محلی نگاشت می‌شوند — تا زمانی که انتخاب نشوند، آن عملیات به‌صورت صادقانه «پیکربندی نشده» گزارش می‌شود و چیزی جعل نمی‌شود.</p>
               {canConfigure ? (
                 <Button onClick={save} disabled={saving} className="gap-1.5">{saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} ذخیره پیکربندی</Button>
               ) : (
@@ -2553,7 +2616,9 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
                     <TableHead>نوع</TableHead>
                     <TableHead>شروع</TableHead>
                     <TableHead>پایان</TableHead>
-                    <TableHead>پرسنل دیده‌شده/اعمال‌شده</TableHead>
+                    <TableHead>پرسنل د/ا</TableHead>
+                    <TableHead>مرخصی د/ا</TableHead>
+                    <TableHead>مأموریت د/ا</TableHead>
                     <TableHead>مغایرت</TableHead>
                     <TableHead className="hidden md:table-cell">خطا</TableHead>
                   </TableRow>
@@ -2566,11 +2631,13 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
                       <TableCell className="text-xs whitespace-nowrap">{faDateTime(r.startedAt)}</TableCell>
                       <TableCell className="text-xs whitespace-nowrap">{r.finishedAt ? faDateTime(r.finishedAt) : '—'}</TableCell>
                       <TableCell className="text-xs" dir="ltr">{faDigits(r.personsSeen)} / {faDigits(r.personsApplied)}</TableCell>
+                      <TableCell className="text-xs" dir="ltr">{faDigits(r.leavesSeen)} / {faDigits(r.leavesApplied)}</TableCell>
+                      <TableCell className="text-xs" dir="ltr">{faDigits(r.missionsSeen)} / {faDigits(r.missionsApplied)}</TableCell>
                       <TableCell className="text-xs">{r.conflicts ? faDigits(r.conflicts) : '—'}</TableCell>
                       <TableCell className="hidden md:table-cell text-xs text-muted-foreground max-w-52 break-words" dir="rtl">{r.error ?? '—'}</TableCell>
                     </TableRow>
                   ))}
-                  {(st?.runs ?? []).length === 0 && <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-6">هنوز همگام‌سازی‌ای اجرا نشده است</TableCell></TableRow>}
+                  {(st?.runs ?? []).length === 0 && <TableRow><TableCell colSpan={9} className="text-center text-muted-foreground py-6">هنوز همگام‌سازی‌ای اجرا نشده است</TableCell></TableRow>}
                 </TableBody>
               </Table>
             </div>
@@ -2587,6 +2654,48 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
           <AlertTitle>همگام‌سازی</AlertTitle>
           <AlertDescription>برای اجرای همگام‌سازی مجوز ideal.sync لازم است.</AlertDescription>
         </Alert>
+      )}
+
+      {/* ---- 2b) OPEN conflicts — both sides visible, admin decides ---- */}
+      {(st?.linkConflicts ?? []).length > 0 && (
+        <Card>
+          <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><AlertTriangle className="h-4 w-4 text-amber-500" /> مغایرت‌های نیازمند تصمیم ({faDigits(st?.linkConflicts?.length ?? 0)})</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            <div className="max-h-72 overflow-auto rounded-lg border">
+              <Table>
+                <TableHeader className="sticky top-0 bg-background z-10">
+                  <TableRow>
+                    <TableHead>نوع</TableHead>
+                    <TableHead>پرسنل</TableHead>
+                    <TableHead>شناسهٔ ایده‌آل</TableHead>
+                    <TableHead>مقدار ایده‌آل</TableHead>
+                    <TableHead>تصمیم</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(st?.linkConflicts ?? []).map((c) => (
+                    <TableRow key={c.id}>
+                      <TableCell className="text-xs">{c.kind === 'MISSION' ? 'مأموریت' : 'مرخصی'}</TableCell>
+                      <TableCell className="text-xs">{c.personName}</TableCell>
+                      <TableCell className="text-xs" dir="ltr">{c.externalId}</TableCell>
+                      <TableCell className="text-xs" dir="rtl">{c.idealValue?.status ? `وضعیت: ${c.idealValue.status}` : ''} {c.idealValue?.start ? `از ${faDateTime(c.idealValue.start)}` : ''} {c.idealValue?.end ? `تا ${faDateTime(c.idealValue.end)}` : ''}</TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-1.5 min-w-40">
+                          <Input dir="rtl" placeholder="دلیل تصمیم (الزامی)" value={resolveNotes[c.id] ?? ''} onChange={(e) => setResolveNotes({ ...resolveNotes, [c.id]: e.target.value })} />
+                          <div className="flex gap-1.5">
+                            <Button size="sm" variant="default" disabled={resolving === c.id} onClick={() => resolveConflict(c.id, 'ACCEPT_IDEAL')}>پذیرش ایده‌آل</Button>
+                            <Button size="sm" variant="outline" disabled={resolving === c.id} onClick={() => resolveConflict(c.id, 'KEEP_LOCAL')}>حفظ مقدار محلی</Button>
+                          </div>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+            <p className="text-[11px] text-muted-foreground">«پذیرش ایده‌آل» مقدار منبع را فوراً اعمال و بازهٔ کارکرد را بازمحاسبه می‌کند؛ «حفظ مقدار محلی» تصمیم شما را ماندگار می‌کند — هر دو با ثبت دفتر حسابرسی. تغییر واقعیِ بعدیِ ایده‌آل در هر دو حالت دوباره اعمال می‌شود.</p>
+          </CardContent>
+        </Card>
       )}
 
       {/* ---- 3) mapping manager (ideal.map) ---- */}

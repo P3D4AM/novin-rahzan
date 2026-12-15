@@ -36,12 +36,15 @@ export async function GET(req: NextRequest) {
     const scope = await resolveScope(ctx)
     const sp = req.nextUrl.searchParams
     const type = sp.get('type') || 'daily'
-    // v1.6.0 (phase 1 stage 3): from/to are DATE-ONLY business days → markers
+    // v1.6.0 (phase 1 stage 3): from/to are DATE-ONLY business days → markers.
+    // v1.10.0-audit (§4): the PAYROLL report is RUN-scoped, not date-scoped —
+    // from/to are OPTIONAL for it (the UI legitimately sends only runId; the
+    // previous unconditional 400 made the payroll report tab permanently
+    // empty — a real v1.10.0 defect caught by the table-coverage suite).
     const from = parseDayParam(sp.get('from'))
     const to = parseDayParam(sp.get('to'))
     const departmentId = sp.get('departmentId') || ''
     const personIdParam = sp.get('personId') || ''
-    if (!from || !to) throw new ApiError(400, 'بازه تاریخ نامعتبر')
     const canExport = can(ctx, 'reports.export')
 
     // ---- v1.10.0 (§5): server-side filters (full data, not the page) ----
@@ -49,6 +52,81 @@ export async function GET(req: NextRequest) {
     const early = sp.get('early')
     const review = sp.get('review') // '1' = only review-needed days
     const q = sp.get('q')?.trim() || ''
+
+    // v1.9.3 (8): PAYROLL report — per-run lines + comparison with the
+    // previous period. payroll.view permission (salary data).
+    if (type === 'payroll') {
+      await requirePerm('payroll.view')
+      const runId = sp.get('runId') || ''
+      const run = runId
+        ? await db.payrollRun.findUnique({ where: { id: runId } })
+        : await db.payrollRun.findFirst({ orderBy: [{ jYear: 'desc' }, { jMonth: 'desc' }] })
+      if (!run) return NextResponse.json({ type, run: null, lines: [], previous: null })
+      const lines = await db.payrollLine.findMany({
+        where: { runId: run.id },
+        include: { personnel: { select: { personnelCode: true, firstName: true, lastName: true, department: { select: { name: true } } } } },
+        orderBy: { personnel: { personnelCode: 'asc' } },
+      })
+      // v1.10.0 (§3): amendments are visible rows — never silently merged
+      const amendments = await db.payrollAmendment.findMany({
+        where: { runId: run.id },
+        include: { personnel: { select: { personnelCode: true } } },
+        orderBy: { createdAt: 'asc' },
+      })
+      const amendByLine = new Map<string, typeof amendments>()
+      for (const a of amendments) {
+        const arr = amendByLine.get(a.sourceLineId) ?? []
+        arr.push(a)
+        amendByLine.set(a.sourceLineId, arr)
+      }
+      let prevMonth = run.jMonth - 1
+      let prevYear = run.jYear
+      if (prevMonth === 0) { prevMonth = 12; prevYear -= 1 }
+      const prevRun = await db.payrollRun.findUnique({ where: { jYear_jMonth: { jYear: prevYear, jMonth: prevMonth } } })
+      const prevLines = prevRun
+        ? await db.payrollLine.findMany({ where: { runId: prevRun.id }, select: { personnelId: true, netPay: true, grossEarnings: true, totalDeductions: true } })
+        : []
+      const prevBy = new Map(prevLines.map((l) => [l.personnelId, l]))
+      const rows = lines.map((l) => {
+        const prev = prevBy.get(l.personnelId)
+        const amends = amendByLine.get(l.id) ?? []
+        const approvedDelta = amends.filter((a) => a.status === 'APPROVED').reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
+        return {
+          lineId: l.id, personId: l.personnelId, code: l.personnel.personnelCode,
+          name: `${l.personnel.firstName} ${l.personnel.lastName}`,
+          department: l.personnel.department?.name ?? '-',
+          presentDays: l.presentDays, absentDays: l.absentDays,
+          leaveDaysAnnual: l.leaveDaysAnnual, leaveDaysSick: l.leaveDaysSick,
+          overtimeMinutes: l.overtimeMinutes + l.holidayOvertimeMinutes, nightMinutes: l.nightMinutes,
+          grossEarnings: l.grossEarnings, totalDeductions: l.totalDeductions, netPay: l.netPay,
+          effectiveNetPay: l.netPay + approvedDelta,
+          adjusted: l.adjusted,
+          amendments: amends.map((a) => ({
+            id: a.id, status: a.status, reason: a.reason, oldNetPay: a.oldNetPay, newNetPay: a.newNetPay,
+            adjustments: JSON.parse(a.adjustmentsJson || '[]'),
+            createdBy: a.createdBy, approvedBy: a.approvedBy, approvedAt: a.approvedAt, createdAt: a.createdAt,
+          })),
+          prevNetPay: prev?.netPay ?? null,
+          delta: prev ? l.netPay - prev.netPay : null,
+        }
+      })
+      return NextResponse.json({
+        type, run: { id: run.id, jYear: run.jYear, jMonth: run.jMonth, status: run.status, finalizedAt: run.finalizedAt },
+        lines: rows,
+        totals: {
+          gross: rows.reduce((s, r) => s + r.grossEarnings, 0),
+          deductions: rows.reduce((s, r) => s + r.totalDeductions, 0),
+          net: rows.reduce((s, r) => s + r.netPay, 0),
+          effectiveNet: rows.reduce((s, r) => s + r.effectiveNetPay, 0),
+          prevNet: prevRun ? prevLines.reduce((s, l) => s + l.netPay, 0) : null,
+        },
+      })
+    }
+
+
+    // payroll returned above — from here on the date-scoped report types
+    // (daily/monthly/attendance) REQUIRE a valid range (type narrowing too)
+    if (!from || !to) throw new ApiError(400, 'بازه تاریخ نامعتبر')
 
     // ---- scope enforcement (§2) ----
     const personWhere: Record<string, unknown> = { status: 'ACTIVE' }
@@ -219,76 +297,6 @@ export async function GET(req: NextRequest) {
         return exportAttendanceXlsx(orgName, attendanceRows, from, to, ctx.user.fullName)
       }
       return NextResponse.json({ type, from, to, rows: attendanceRows, summary })
-    }
-
-    // v1.9.3 (8): PAYROLL report — per-run lines + comparison with the
-    // previous period. payroll.view permission (salary data).
-    if (type === 'payroll') {
-      await requirePerm('payroll.view')
-      const runId = sp.get('runId') || ''
-      const run = runId
-        ? await db.payrollRun.findUnique({ where: { id: runId } })
-        : await db.payrollRun.findFirst({ orderBy: [{ jYear: 'desc' }, { jMonth: 'desc' }] })
-      if (!run) return NextResponse.json({ type, run: null, lines: [], previous: null })
-      const lines = await db.payrollLine.findMany({
-        where: { runId: run.id },
-        include: { personnel: { select: { personnelCode: true, firstName: true, lastName: true, department: { select: { name: true } } } } },
-        orderBy: { personnel: { personnelCode: 'asc' } },
-      })
-      // v1.10.0 (§3): amendments are visible rows — never silently merged
-      const amendments = await db.payrollAmendment.findMany({
-        where: { runId: run.id },
-        include: { personnel: { select: { personnelCode: true } } },
-        orderBy: { createdAt: 'asc' },
-      })
-      const amendByLine = new Map<string, typeof amendments>()
-      for (const a of amendments) {
-        const arr = amendByLine.get(a.sourceLineId) ?? []
-        arr.push(a)
-        amendByLine.set(a.sourceLineId, arr)
-      }
-      let prevMonth = run.jMonth - 1
-      let prevYear = run.jYear
-      if (prevMonth === 0) { prevMonth = 12; prevYear -= 1 }
-      const prevRun = await db.payrollRun.findUnique({ where: { jYear_jMonth: { jYear: prevYear, jMonth: prevMonth } } })
-      const prevLines = prevRun
-        ? await db.payrollLine.findMany({ where: { runId: prevRun.id }, select: { personnelId: true, netPay: true, grossEarnings: true, totalDeductions: true } })
-        : []
-      const prevBy = new Map(prevLines.map((l) => [l.personnelId, l]))
-      const rows = lines.map((l) => {
-        const prev = prevBy.get(l.personnelId)
-        const amends = amendByLine.get(l.id) ?? []
-        const approvedDelta = amends.filter((a) => a.status === 'APPROVED').reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
-        return {
-          lineId: l.id, personId: l.personnelId, code: l.personnel.personnelCode,
-          name: `${l.personnel.firstName} ${l.personnel.lastName}`,
-          department: l.personnel.department?.name ?? '-',
-          presentDays: l.presentDays, absentDays: l.absentDays,
-          leaveDaysAnnual: l.leaveDaysAnnual, leaveDaysSick: l.leaveDaysSick,
-          overtimeMinutes: l.overtimeMinutes + l.holidayOvertimeMinutes, nightMinutes: l.nightMinutes,
-          grossEarnings: l.grossEarnings, totalDeductions: l.totalDeductions, netPay: l.netPay,
-          effectiveNetPay: l.netPay + approvedDelta,
-          adjusted: l.adjusted,
-          amendments: amends.map((a) => ({
-            id: a.id, status: a.status, reason: a.reason, oldNetPay: a.oldNetPay, newNetPay: a.newNetPay,
-            adjustments: JSON.parse(a.adjustmentsJson || '[]'),
-            createdBy: a.createdBy, approvedBy: a.approvedBy, approvedAt: a.approvedAt, createdAt: a.createdAt,
-          })),
-          prevNetPay: prev?.netPay ?? null,
-          delta: prev ? l.netPay - prev.netPay : null,
-        }
-      })
-      return NextResponse.json({
-        type, run: { id: run.id, jYear: run.jYear, jMonth: run.jMonth, status: run.status, finalizedAt: run.finalizedAt },
-        lines: rows,
-        totals: {
-          gross: rows.reduce((s, r) => s + r.grossEarnings, 0),
-          deductions: rows.reduce((s, r) => s + r.totalDeductions, 0),
-          net: rows.reduce((s, r) => s + r.netPay, 0),
-          effectiveNet: rows.reduce((s, r) => s + r.effectiveNetPay, 0),
-          prevNet: prevRun ? prevLines.reduce((s, l) => s + l.netPay, 0) : null,
-        },
-      })
     }
 
     return NextResponse.json({ type, from, to, summary, daily })

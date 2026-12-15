@@ -2,7 +2,11 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { io, Socket } from 'socket.io-client'
+// v1.10.0-audit: the footer version is taken from package.json (the previous
+// hardcoded «۱٫۷٫۰» had been stale since v1.7.0)
+import { version as APP_VERSION } from '../../../package.json'
 import { SessionUser, Bootstrap, NotificationT, api, hasPerm, AccessT } from './types'
+import { faDigits } from './jalali-ui'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -335,7 +339,7 @@ export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () =
         </main>
 
         <footer className="mt-auto border-t py-3 px-6 text-center text-xs text-muted-foreground no-print">
-          حضور+ · سامانه شخصی حضور و غیاب · نسخه ۱٫۷٫۰
+          حضور+ · سامانه شخصی حضور و غیاب · نسخه {faDigits(String(APP_VERSION))}
         </footer>
       </div>
 

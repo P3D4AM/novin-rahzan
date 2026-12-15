@@ -24,10 +24,17 @@ export async function GET() {
     await requirePerm('ideal.view')
     const settings = await readIdealSettings()
     const row = await db.idealSetting.findUnique({ where: { id: 'ideal' } })
-    const [maps, runs, overrides] = await Promise.all([
+    const [maps, runs, overrides, leaveTypes, conflicts] = await Promise.all([
       db.idealPersonMap.groupBy({ by: ['status'], _count: { _all: true } }),
       db.idealSyncRun.findMany({ orderBy: { startedAt: 'desc' }, take: 10 }),
-      db.idealOverrideLog.count(),
+      db.idealOverrideLog.count({ where: { resolvedAt: null } }),
+      db.leaveType.findMany({ select: { id: true, name: true, isMission: true }, orderBy: { name: 'asc' } }),
+      db.idealLeaveLink.findMany({
+        where: { status: 'CONFLICT' },
+        include: { personnel: { select: { personnelCode: true, firstName: true, lastName: true } } },
+        orderBy: { lastSeenAt: 'desc' },
+        take: 50,
+      }),
     ])
     const mapStats: Record<string, number> = {}
     for (const m of maps) mapStats[m.status] = m._count._all
@@ -48,7 +55,21 @@ export async function GET() {
           listLeaves: settings.templates.listLeavesPath ?? '',
           listMissions: settings.templates.listMissionsPath ?? '',
         },
+        types: {
+          leaveTypeId: settings.leaveTypeId ?? '',
+          missionTypeId: settings.missionTypeId ?? '',
+        },
       },
+      // the admin's choice list for the type selectors (real rows only)
+      leaveTypes: leaveTypes.map((t) => ({ id: t.id, name: t.name, isMission: t.isMission })),
+      // OPEN link conflicts — both sides visible for the admin decision
+      linkConflicts: conflicts.map((c) => ({
+        id: c.id,
+        kind: c.kind,
+        externalId: c.externalId,
+        personName: `${c.personnel.firstName} ${c.personnel.lastName} (${c.personnel.personnelCode})`,
+        idealValue: JSON.parse(c.idealValueJson),
+      })),
       mapStats,
       runs,
       overrideCount: overrides,
@@ -62,6 +83,13 @@ const PATH_KEYS: Record<string, string> = {
   listEmployees: 'ideal_path_list_employees',
   listLeaves: 'ideal_path_list_leaves',
   listMissions: 'ideal_path_list_missions',
+}
+
+// v1.10.0-audit (§2): the LOCAL leave types that receive Ideal rows — the
+// admin chooses them (no semantic guesswork about what Ideal's own types mean)
+const TYPE_KEYS: Record<string, string> = {
+  leaveTypeId: 'ideal_leave_type_id',
+  missionTypeId: 'ideal_mission_type_id',
 }
 
 export async function PUT(req: NextRequest) {
@@ -98,6 +126,26 @@ export async function PUT(req: NextRequest) {
           await db.setting.upsert({ where: { id: key }, create: { id: key, value: String(b.paths[field]).trim() }, update: { value: String(b.paths[field]).trim() } })
           changed.push(key)
         }
+      }
+    }
+    // v1.10.0-audit (§2): leave/mission type selection — validated against the
+    // REAL rows (a mission type must carry the isMission flag; a leave type
+    // must NOT — no silent reinterpretation of either side's semantics)
+    if (b.types && typeof b.types === 'object') {
+      for (const [field, key] of Object.entries(TYPE_KEYS)) {
+        if (b.types[field] === undefined) continue
+        const value = String(b.types[field]).trim()
+        if (value === '') {
+          await db.setting.upsert({ where: { id: key }, create: { id: key, value: '' }, update: { value: '' } })
+          changed.push(`${key}(cleared)`)
+          continue
+        }
+        const type = await db.leaveType.findUnique({ where: { id: value } })
+        if (!type) throw new ApiError(400, 'نوع مرخصی انتخاب‌شده وجود ندارد')
+        if (field === 'missionTypeId' && !type.isMission) throw new ApiError(400, 'نوع مأموریت باید پرچم «مأموریت» داشته باشد')
+        if (field === 'leaveTypeId' && type.isMission) throw new ApiError(400, 'مرخصی ایده‌آل باید به یک نوع غیرمأموریتی نگاشت شود')
+        await db.setting.upsert({ where: { id: key }, create: { id: key, value }, update: { value } })
+        changed.push(key)
       }
     }
     await auditSensitive({

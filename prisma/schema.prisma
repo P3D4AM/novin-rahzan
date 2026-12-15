@@ -150,6 +150,7 @@ model Personnel {
   // v1.10.0 (§9): Ideal identity mapping + override audit
   idealMaps        IdealPersonMap[]
   idealOverrides   IdealOverrideLog[]
+  idealLeaveLinks IdealLeaveLink[]
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
 }
@@ -1162,7 +1163,7 @@ model IdealPersonMap {
 model IdealSyncRun {
   id             String   @id @default(cuid())
   mode           String   @default("MANUAL") // MANUAL | SCHEDULED | WEBHOOK
-  status         String   @default("RUNNING") // RUNNING | SUCCESS | PARTIAL | FAILED
+  status         String   @default("RUNNING") // RUNNING | SUCCESS | PARTIAL | FAILED | NOT_CONFIGURED
   startedAt      DateTime @default(now())
   finishedAt     DateTime?
   personsSeen    Int      @default(0)
@@ -1173,6 +1174,11 @@ model IdealSyncRun {
   missionsApplied Int     @default(0)
   conflicts      Int      @default(0)
   error          String? // sanitized — no secrets, no raw payloads
+  // v1.10.0-audit (§2): per-OPERATION structured outcome — the three sync
+  // operations (personnel/leave/mission) run INDEPENDENTLY; each one's own
+  // status/counters (SUCCESS/PARTIAL/FAILED/NOT_CONFIGURED/SKIPPED + attempts)
+  // are recorded here so no combination can hide behind a single SUCCESS.
+  opsJson        String?
 
   @@index([startedAt])
 }
@@ -1191,7 +1197,37 @@ model IdealOverrideLog {
   reason        String // MANDATORY — why the local change stands
   changedBy     String // acting user
   createdAt     DateTime @default(now())
+  // v1.10.0-audit (§2): an admin's conflict decision CLOSES the override (the
+  // log row itself is NEVER deleted — the full history stays visible; closed
+  // overrides no longer block sync application)
+  resolvedAt    DateTime?
+  resolvedBy    String?
 
   @@index([personnelId])
   @@index([createdAt])
+}
+
+// v1.10.0-audit (§2) — DURABLE link between an Ideal leave/mission row and the
+// local LeaveRequest it is applied to (idempotency anchor: the (kind,
+// externalId) pair survives every re-sync; nothing is duplicated). The
+// last-seen Ideal payload is kept verbatim (idealValueJson — the original
+// Ideal value is NEVER erased, so an admin can always compare both sides);
+// a local OVERRIDE (IdealOverrideLog, entity LEAVE|MISSION, localId) makes the
+// sync flag CONFLICT instead of overwriting — the admin decision stands.
+model IdealLeaveLink {
+  id              String    @id @default(cuid())
+  kind            String // LEAVE | MISSION
+  externalId      String // Ideal's stable request identifier (whatever its API uses)
+  personnelId     String
+  personnel       Personnel @relation(fields: [personnelId], references: [id], onDelete: Cascade)
+  leaveRequestId  String? // the local LeaveRequest this row was applied to (null → recreate on next sync)
+  idealValueJson  String // canonical last-seen Ideal payload (never erased)
+  lastIdealStatus String? // the mapped local status the Ideal payload last resolved to
+  status          String    @default("ACTIVE") // ACTIVE | CONFLICT
+  createdAt       DateTime  @default(now())
+  lastSeenAt      DateTime?
+
+  @@unique([kind, externalId])
+  @@index([leaveRequestId])
+  @@index([personnelId])
 }

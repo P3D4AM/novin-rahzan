@@ -2,10 +2,54 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
-import { requirePerm, resolveScope } from '@/lib/rbac'
+import { requirePerm, resolveScope, type AccessContext, type ScopeFilter } from '@/lib/rbac'
 import { addDays } from '@/lib/jalali'
 import { parseDayParam } from '@/lib/time'
 import { recalcRange } from '@/lib/attendance'
+
+/**
+ * v1.10.0-audit (§1): the recalc's TARGET SET, bounded by the acting user's
+ * REAL scope on every path — exported so the scope suite proves each rule
+ * against the real DB. Rules:
+ *   * explicit personIds → every ID must be inside the scope (else 404,
+ *     mixed allowed+denied is rejected as a whole — never partially applied)
+ *   * explicit IDs must reference an ACTIVE person (the same eligibility the
+ *     default selection uses; unknown/inactive → 404, never silently skipped)
+ *   * empty array → 400 (never silently widens to "everyone")
+ *   * non-array/non-string payload → 400 — no value can widen the allowed set
+ *   * no personIds → the default is "every ACTIVE person INSIDE the scope";
+ *     for a scoped user that is never "everyone", and a scope with zero
+ *     visible persons recalcs nobody (empty target set, count 0).
+ */
+export async function selectRecalcTargets(ctx: AccessContext, scope: ScopeFilter, personIdsPayload: unknown): Promise<{ targetIds: string[]; requestedCount: number }> {
+  if (personIdsPayload !== undefined && personIdsPayload !== null) {
+    if (!Array.isArray(personIdsPayload) || personIdsPayload.some((id: unknown) => typeof id !== 'string' || !String(id).trim())) {
+      throw new ApiError(400, 'فهرست پرسنل نامعتبر است')
+    }
+    const personIds = [...new Set((personIdsPayload as string[]).map((id) => id.trim()))]
+    const requestedCount = personIds.length
+    if (!requestedCount) throw new ApiError(400, 'فهرست پرسنل خالی است — بازه یا فهرست پرسنل را مشخص کنید')
+    if (!scope.all) {
+      const outside = personIds.filter((id) => !scope.ids.has(id))
+      if (outside.length) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
+    const eligible = await db.personnel.findMany({
+      where: { id: { in: personIds }, status: 'ACTIVE' },
+      select: { id: true },
+    })
+    if (eligible.length !== personIds.length) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    return { targetIds: personIds, requestedCount }
+  }
+  // default selection: ACTIVE ∩ scope (ALL → all active; otherwise the scoped
+  // subset only — an empty scope selects nobody, never everyone)
+  const targetIds = (
+    await db.personnel.findMany({
+      where: { status: 'ACTIVE', ...(scope.all ? {} : { id: { in: [...scope.ids] } }) },
+      select: { id: true },
+    })
+  ).map((p) => p.id)
+  return { targetIds, requestedCount: 0 }
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -79,16 +123,35 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requirePerm('attendance.edit')
+    // v1.10.0-audit (§1): the target set is resolved with the acting user's
+    // REAL scope — the previous version silently fell back to "every active
+    // person" and accepted out-of-scope IDs verbatim (audit finding).
+    const scope = await resolveScope(ctx)
     const b = await req.json()
     const from = parseDayParam(String(b.from))
     const to = parseDayParam(String(b.to))
     if (!from || !to || to < from) throw new ApiError(400, 'بازه تاریخ نامعتبر')
-    const personIds: string[] = b.personIds?.length
-      ? b.personIds
-      : (await db.personnel.findMany({ where: { status: 'ACTIVE' }, select: { id: true } })).map((p) => p.id)
-    const count = await recalcRange(personIds, from, addDays(to, 1))
+    const { targetIds, requestedCount } = await selectRecalcTargets(ctx, scope, b.personIds)
+
+    const count = await recalcRange(targetIds, from, addDays(to, 1))
     await db.auditLog.create({
-      data: { userId: ctx.user.id, action: 'ATTENDANCE_RECALC', entity: 'DailyAttendance', details: JSON.stringify({ from: from.toISOString(), to: to.toISOString(), count }) },
+      data: {
+        userId: ctx.user.id,
+        action: 'ATTENDANCE_RECALC',
+        entity: 'DailyAttendance',
+        // the audit entry records the operation's REAL reach so the scope the
+        // recalc actually ran under is traceable afterwards
+        details: JSON.stringify({
+          from: from.toISOString(),
+          to: to.toISOString(),
+          count,
+          scopeType: ctx.scopeType,
+          scopeAll: scope.all,
+          scopeSize: scope.all ? null : scope.ids.size,
+          requestedCount,
+          targetIds: targetIds.length <= 100 ? targetIds : targetIds.slice(0, 100),
+        }),
+      },
     })
     return NextResponse.json({ ok: true, count })
   } catch (err) {
