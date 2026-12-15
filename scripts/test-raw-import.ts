@@ -47,6 +47,7 @@ import { mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from 'fs'
 import os from 'os'
 import path from 'path'
 import { generateTestDatabasePath, assertTestOwnedDatabasePath, sqliteUrl, UnsafeDatabasePathError } from './test-db-guard'
+import { resolvePinnedSchema } from './lib/pinned-schema'
 import { withRetry } from '../src/lib/retry'
 import { redactDeviceSecrets, sanitizeDeviceForApi, sanitizeResultForApi } from '../src/lib/device-secrets'
 import { isProtectedSecret, isDeviceSecretProtectionEnabled, protectDeviceSecret, storeDevicePassword, getDevicePassword, deviceHasPassword, SecretProtectionUnavailableError } from '../src/lib/device-secret-store'
@@ -194,11 +195,39 @@ async function main() {
   tmpFiles.push(migDb)
   const MIG_URL = sqliteUrl(migDb)
   // the pre-1.3.0 baseline schema is pinned to the PARENT of the Phase 1
-  // commit — never "HEAD", which would drift with future commits
-  const phase1Parent = spawnSync('git', ['rev-parse', '3c254597^'], { cwd: ROOT, encoding: 'utf8' })
-  check('pre-1.3.0 baseline commit resolves (3c254597^)', phase1Parent.status === 0)
-  const old = spawnSync('git', ['show', '3c254597^:prisma/schema.prisma'], { cwd: ROOT, encoding: 'utf8' })
-  writeFileSync(OLD_SCHEMA, old.stdout)
+  // commit — never "HEAD", which would drift with future commits.
+  //
+  // v1.10.2 CI FIX (run #17 root cause): `actions/checkout@v4` clones with
+  // fetch-depth=1 by default, so the pinned historical object does NOT exist
+  // in CI; `git show 3c254597^:prisma/schema.prisma` returned empty stdout,
+  // the empty schema made `prisma db push` fail with "A datasource block is
+  // missing", the Personnel/Device/PunchRecord seed tables were never
+  // created, and the whole migration chain cascaded to 20 failures — killing
+  // the workflow BEFORE the browser E2E steps could run. The suite itself was
+  // correct; its fixture source was unavailable in that environment.
+  //
+  // Fix (shared helper scripts/lib/pinned-schema.ts — same pattern
+  // test-attendance-db.ts already proved green in CI): the pinned commit
+  // stays the source of truth when it resolves; a CHECKED-IN byte-identical
+  // fixture stands in when it does not (shallow CI clones), so the real
+  // upgrade-chain coverage runs in CI instead of being skipped or faked;
+  // whenever the pin IS available, a drift-guard check requires the fixture
+  // to stay byte-identical to the pin.
+  const pre13 = resolvePinnedSchema(ROOT, '3c254597^', 'schema-pre-v1.3.0.prisma')
+  check(
+    `pre-1.3.0 baseline schema resolves (${pre13.src})`,
+    pre13.text.length > 1000 && pre13.text.includes('datasource db') && pre13.text.includes('model Personnel') &&
+      pre13.text.includes('model Device') && pre13.text.includes('model PunchRecord') && !pre13.text.includes('model RawPunch'),
+    `${pre13.text.length} bytes`,
+  )
+  if (pre13.fromPin) {
+    check(
+      'checked-in pre-1.3.0 fixture is byte-identical to the pinned commit (drift guard)',
+      pre13.fixtureMatchesPin === true,
+      'regenerate scripts/test-fixtures/schema-pre-v1.3.0.prisma from git show 3c254597^:prisma/schema.prisma',
+    )
+  }
+  writeFileSync(OLD_SCHEMA, pre13.text)
   tmpFiles.push(OLD_SCHEMA)
   const pushOld = sh('npx', ['prisma', 'db', 'push', '--schema', OLD_SCHEMA, '--skip-generate'], { DATABASE_URL: MIG_URL })
   check('pre-1.3.0 database created (db push, pinned old schema)', pushOld.status === 0, (pushOld.stderr || '').slice(-200))

@@ -34,6 +34,7 @@ import { rmSync, mkdirSync, writeFileSync } from 'fs'
 import net from 'net'
 import path from 'path'
 import { generateTestDatabasePath, assertTestOwnedDatabasePath, sqliteUrl } from './test-db-guard'
+import { resolvePinnedSchema } from './lib/pinned-schema'
 import type { SchedulerDeviceRow } from '../src/lib/scheduler'
 
 const ROOT = path.resolve(__dirname, '..')
@@ -84,8 +85,19 @@ async function main() {
   const { withDeviceSyncLock, isDeviceSyncing } = await import('../src/lib/sync-mutex')
 
   /* ---- DB: Phase-1 schema (pinned commit) + real migration chain ---- */
-  const phase1 = sh('git', ['show', '3c254597:prisma/schema.prisma'], {})
-  writeFileSync(`${TMP}/phase1-schema.prisma`, phase1.stdout)
+  // v1.10.2 CI fix: a shallow CI clone (actions/checkout fetch-depth=1) has
+  // no historical git objects, so the pinned-commit baseline is backed by
+  // the CHECKED-IN byte-identical fixture (same real chain either way —
+  // provenance is always shown in the check label, drift-guarded on full
+  // clones).
+  const phase1 = resolvePinnedSchema(ROOT, '3c254597', 'schema-v1.3.0.prisma')
+  check(
+    `Phase-1 baseline schema resolves (${phase1.src})`,
+    phase1.text.length > 1000 && phase1.text.includes('datasource db') && phase1.text.includes('model RawPunch'),
+    `${phase1.text.length} bytes`,
+  )
+  if (phase1.fromPin) check('checked-in Phase-1 fixture is byte-identical to the pinned commit (drift guard)', phase1.fixtureMatchesPin === true)
+  writeFileSync(`${TMP}/phase1-schema.prisma`, phase1.text)
   sh('npx', ['prisma', 'db', 'push', '--schema', `${TMP}/phase1-schema.prisma`, '--skip-generate'], { DATABASE_URL: MAIN_DB })
   sh('node', ['scripts/migrate-v1.4.0-phase2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   sh('node', ['scripts/migrate-v1.3.1-phase1-fixes.mjs', 'up'], { DATABASE_URL: MAIN_DB })

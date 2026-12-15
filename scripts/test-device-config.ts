@@ -32,6 +32,7 @@ import { spawn } from 'child_process'
 import { rmSync, mkdirSync } from 'fs'
 import path from 'path'
 import { generateTestDatabasePath, assertTestOwnedDatabasePath, sqliteUrl } from './test-db-guard'
+import { resolvePinnedSchema } from './lib/pinned-schema'
 import { validateDeviceSettings } from '../src/lib/device-validation'
 import { sanitizeDeviceForApi } from '../src/lib/device-secrets'
 import { fkWallClockToUTC } from '../src/lib/fkattend'
@@ -315,8 +316,22 @@ async function main() {
   const { writeFileSync } = await import('fs')
   const sh = (cmd: string, args: string[], env: Record<string, string>) =>
     spawnSync(cmd, args, { cwd: ROOT, env: { ...process.env, ...env }, encoding: 'utf8', timeout: 120_000 })
-  const phase1Schema = sh('git', ['show', '3c254597:prisma/schema.prisma'], {})
-  writeFileSync(`${TMP}/phase1-schema.prisma`, phase1Schema.stdout)
+  // base = the v1.3.0 (Phase 1) schema — pinned to the Phase 1 commit, then
+  // the real migration chain a user's DB would follow (fresh unique file —
+  // nothing pre-existing is ever deleted).
+  // v1.10.2 CI fix: a shallow CI clone (actions/checkout fetch-depth=1) has
+  // no historical git objects, so the pinned-commit baseline is backed by
+  // the CHECKED-IN byte-identical fixture (same real chain either way —
+  // provenance is always shown in the check label, drift-guarded on full
+  // clones).
+  const phase1Schema = resolvePinnedSchema(ROOT, '3c254597', 'schema-v1.3.0.prisma')
+  check(
+    `Phase-1 baseline schema resolves (${phase1Schema.src})`,
+    phase1Schema.text.length > 1000 && phase1Schema.text.includes('datasource db') && phase1Schema.text.includes('model RawPunch'),
+    `${phase1Schema.text.length} bytes`,
+  )
+  if (phase1Schema.fromPin) check('checked-in Phase-1 fixture is byte-identical to the pinned commit (drift guard)', phase1Schema.fixtureMatchesPin === true)
+  writeFileSync(`${TMP}/phase1-schema.prisma`, phase1Schema.text)
   sh('npx', ['prisma', 'db', 'push', '--schema', `${TMP}/phase1-schema.prisma`, '--skip-generate'], { DATABASE_URL: MAIN_DB })
   const up14 = sh('node', ['scripts/migrate-v1.4.0-phase2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   sh('node', ['scripts/migrate-v1.3.1-phase1-fixes.mjs', 'up'], { DATABASE_URL: MAIN_DB })

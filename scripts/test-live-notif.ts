@@ -93,19 +93,32 @@ async function main() {
   /* ---- DB ---- */
   let phase1 = sh('git', ['show', '3c254597:prisma/schema.prisma'], {})
   if ((phase1.status !== 0 || phase1.stdout.length <= 1000) && !process.env.HOZOR_SKIP_GIT_BASELINES) {
-    // Sandbox fallback: pinned commit may be absent from a rewritten/truncated
-    // git history. origin/develop (v1.6.0) is a NEWER baseline than v1.3.1, but
-    // every migration in the chain below is existence-guarded/idempotent, so
-    // running it from v1.6.0 is a chain of no-ops up to the steps that still
-    // matter (s3 → … → v1.9.2) and converges on the same final shape.
-    const fb = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
-    if (fb.status === 0 && fb.stdout.length > 1000) phase1 = fb
+    // v1.10.2 CI fix: a shallow CI clone (actions/checkout fetch-depth=1) has
+    // no historical git objects. The FIRST fallback is the CHECKED-IN
+    // byte-identical Phase-1 fixture (the exact pinned baseline — better than
+    // origin/develop, which is a MOVING target and only works because every
+    // migration below is existence-guarded/idempotent). The older tiers are
+    // kept as additional resilience.
+    const p1FixturePath = path.join(ROOT, 'scripts', 'test-fixtures', 'schema-v1.3.0.prisma')
+    if (existsSync(p1FixturePath)) {
+      const p1Content = readFileSync(p1FixturePath, 'utf-8')
+      if (p1Content.length > 1000) phase1 = { ...phase1, status: 0, stdout: p1Content }
+    }
     if (phase1.status !== 0 || phase1.stdout.length <= 1000) {
-      // shallow CI clone: no git objects at all — the checked-in v1.6.0 fixture
-      const fixturePath = path.join(ROOT, 'scripts', 'test-fixtures', 'schema-v1.6.0.prisma')
-      if (existsSync(fixturePath)) {
-        const content = readFileSync(fixturePath, 'utf-8')
-        if (content.length > 1000) phase1 = { ...phase1, status: 0, stdout: content }
+      // Sandbox fallback: pinned commit may be absent from a rewritten/truncated
+      // git history. origin/develop (v1.6.0) is a NEWER baseline than v1.3.1, but
+      // every migration in the chain below is existence-guarded/idempotent, so
+      // running it from v1.6.0 is a chain of no-ops up to the steps that still
+      // matter (s3 → … → v1.9.2) and converges on the same final shape.
+      const fb = sh('git', ['show', 'origin/develop:prisma/schema.prisma'], {})
+      if (fb.status === 0 && fb.stdout.length > 1000) phase1 = fb
+      if (phase1.status !== 0 || phase1.stdout.length <= 1000) {
+        // shallow CI clone: no git objects at all — the checked-in v1.6.0 fixture
+        const fixturePath = path.join(ROOT, 'scripts', 'test-fixtures', 'schema-v1.6.0.prisma')
+        if (existsSync(fixturePath)) {
+          const content = readFileSync(fixturePath, 'utf-8')
+          if (content.length > 1000) phase1 = { ...phase1, status: 0, stdout: content }
+        }
       }
     }
   }
