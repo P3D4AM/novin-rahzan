@@ -134,7 +134,7 @@ async function main() {
   const { db } = await import('../src/lib/db')
   const { ingestRawPunches, rematchRawPunches, rawFingerprint, quarantineRawPunches, buildPersonnelIndex, resolvePersonnelForEnroll } = await import('../src/lib/raw-import')
   const { runRawSync, SerialMismatchError, retrySyncRunRecalcs } = await import('../src/lib/raw-sync')
-  const { withDeviceSyncLock, SyncBusyError } = await import('../src/lib/sync-mutex')
+  const { withDeviceSyncLock, SyncBusyError, isDeviceSyncing } = await import('../src/lib/sync-mutex')
   const { importNpDeviceLogs } = await import('../src/lib/np-sync')
 
   /* ================================================================
@@ -781,11 +781,27 @@ async function main() {
     }
     check('lock is released after the operation FAILS (finally)', threw && (await db.deviceSyncLock.count({ where: { deviceId: devL.id } })) === 0)
 
-    // concurrent in-process attempts — exactly one wins
-    const results = await Promise.allSettled([
-      withDeviceSyncLock(devL.id, 'دستگاه قفل', async () => { await new Promise((r) => setTimeout(r, 250)); return 'first' }),
-      withDeviceSyncLock(devL.id, 'دستگاه قفل', async () => 'second'),
-    ])
+    // concurrent in-process attempts — exactly one wins.
+    // v1.10.2 hardening: the second attempt previously started on the bare
+    // assumption it would reach the DB within the first holder's 250 ms
+    // window — under scheduler/IO jitter (observed once in a shallow CI-like
+    // clone) the second attempt legitimately started AFTER the first had
+    // already finished and released, making the outcome 2 winners/0 busy
+    // WITHOUT any mutual-exclusion violation. The expectation now waits
+    // until the lock is VISIBLY held before firing the second attempt —
+    // the busy-rejection is then deterministic on every runner, and the
+    // mutual-exclusion property (never two simultaneous holders) is what
+    // the check actually pins.
+    const first = withDeviceSyncLock(devL.id, 'دستگاه قفل', async () => { await new Promise((r) => setTimeout(r, 250)); return 'first' })
+    let lockVisible = false
+    const waitStart = Date.now()
+    while (Date.now() - waitStart < 2000) {
+      lockVisible = await isDeviceSyncing(devL.id)
+      if (lockVisible) break
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    check('first attempt visibly holds the lock before the second attempt fires', lockVisible === true)
+    const results = await Promise.allSettled([first, withDeviceSyncLock(devL.id, 'دستگاه قفل', async () => 'second')])
     const wins = results.filter((r) => r.status === 'fulfilled').length
     const busies = results.filter((r) => r.status === 'rejected' && r.reason instanceof SyncBusyError).length
     check('two concurrent lock attempts → exactly one winner, one busy', wins === 1 && busies === 1)
