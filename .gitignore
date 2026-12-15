@@ -24,6 +24,12 @@ node_modules
 .DS_Store
 *.pem
 
+# v1.10.1: the realtime shared secret (db/.rt-secret) is a runtime local secret — never in git
+db/.rt-secret
+
+# npm lockfile is generated in this dev sandbox only; the repo ships bun.lock
+package-lock.json
+
 # debug
 npm-debug.log*
 yarn-debug.log*

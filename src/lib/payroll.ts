@@ -42,36 +42,42 @@ export interface RuleKeyDef {
   category: 'wage' | 'allowance' | 'overtime' | 'insurance' | 'tax' | 'other'
   /** Short Persian explanation for the admin UI (what this key controls). */
   hint?: string
+  /** v1.10.1 (final-audit §9-R1): POINTER to the OFFICIAL body that publishes
+   *  this figure (وزارت تعاون/سازمان تأمین اجتماعی/سازمان امور مالیاتی) —
+   *  the admin enters and approves the value against the right bulletin; the
+   *  seed's secondary-site sources are explicitly marked DRAFT until then. */
+  officialRef?: string
 }
 
 /** The registry of year-rule keys the engine understands. Extensible: the
  *  admin may store additional keys (they are preserved; the engine ignores
  *  unknown keys it does not consume yet). */
 export const PAYROLL_RULE_KEYS: RuleKeyDef[] = [
-  { key: 'min_daily_wage', fa: 'حداقل مزد روزانه', unit: 'rial_per_day', category: 'wage' },
-  { key: 'min_monthly_wage', fa: 'حداقل مزد ماهانه', unit: 'rial_per_month', category: 'wage' },
-  { key: 'hourly_wage', fa: 'مزد ساعتی', unit: 'rial_per_hour', category: 'wage' },
+  { key: 'min_daily_wage', fa: 'حداقل مزد روزانه', unit: 'rial_per_day', category: 'wage', officialRef: 'بخشنامهٔ مزد حداقل — وزارت تعاون، کار و رفاه اجتماعی (mcls.gov.ir)' },
+  { key: 'min_monthly_wage', fa: 'حداقل مزد ماهانه', unit: 'rial_per_month', category: 'wage', officialRef: 'بخشنامهٔ مزد حداقل — وزارت تعاون، کار و رفاه اجتماعی (mcls.gov.ir)' },
+  { key: 'hourly_wage', fa: 'مزد ساعتی', unit: 'rial_per_hour', category: 'wage', officialRef: 'مزد ساعتی = مزد روزانه ÷ ساعت کار (موضوع ۳۶ قانون کار) — وزارت تعاون، کار و رفاه اجتماعی' },
   { key: 'wage_days_per_month', fa: 'مبنای روزهای ماه برای مزد', unit: 'days', category: 'wage', hint: 'پیش‌فرض ۳۰' },
   { key: 'work_hours_per_day', fa: 'ساعت کار روزانه', unit: 'hours', category: 'wage', hint: 'پیش‌فرض ۷.۳۳ — مزد ساعتی = مزد روزانه ÷ این عدد' },
-  { key: 'base_seniority', fa: 'پایه سنوات', unit: 'rial_per_month', category: 'allowance' },
-  { key: 'housing_allowance', fa: 'حق مسکن', unit: 'rial_per_month', category: 'allowance' },
-  { key: 'food_allowance', fa: 'بن کارگری', unit: 'rial_per_month', category: 'allowance' },
+  { key: 'base_seniority', fa: 'پایه سنوات', unit: 'rial_per_month', category: 'allowance', officialRef: 'جدول پایه سنوات — شورای عالی کار / وزارت تعاون، کار و رفاه اجتماعی' },
+  { key: 'housing_allowance', fa: 'حق مسکن', unit: 'rial_per_month', category: 'allowance', officialRef: 'بخشنامهٔ شورای عالی کار — وزارت تعاون، کار و رفاه اجتماعی (mcls.gov.ir)' },
+  { key: 'food_allowance', fa: 'بن کارگری', unit: 'rial_per_month', category: 'allowance', officialRef: 'بخشنامهٔ شورای عالی کار — وزارت تعاون، کار و رفاه اجتماعی (mcls.gov.ir)' },
   { key: 'child_allowance', fa: 'حق اولاد (هر فرزند)', unit: 'rial_per_month', category: 'allowance' },
   { key: 'marriage_allowance', fa: 'حق تاهل', unit: 'rial_per_month', category: 'allowance' },
-  { key: 'ot_premium_multiplier', fa: 'ضریب قانونی اضافه‌کاری', unit: 'multiplier', category: 'overtime' },
-  { key: 'night_premium_multiplier', fa: 'ضریب قانونی شب‌کاری', unit: 'multiplier', category: 'overtime' },
-  { key: 'holiday_premium_multiplier', fa: 'ضریب قانونی تعطیل‌کاری', unit: 'multiplier', category: 'overtime' },
-  { key: 'eidi_cap', fa: 'سقف عیدی', unit: 'rial', category: 'other' },
-  { key: 'insurance_employee_rate', fa: 'نرخ بیمه سهم کارگر', unit: 'percent', category: 'insurance', hint: 'درصد — مثلاً 7 یعنی ۷٪' },
-  { key: 'insurance_employer_rate', fa: 'نرخ بیمه سهم کارفرما', unit: 'percent', category: 'insurance' },
-  { key: 'insurance_ceiling', fa: 'سقف مشمول بیمه (ماهانه)', unit: 'rial_per_month', category: 'insurance' },
-  { key: 'tax_monthly_exemption', fa: 'معافیت مالیاتی ماهانه', unit: 'rial_per_month', category: 'tax' },
+  { key: 'ot_premium_multiplier', fa: 'ضریب قانونی اضافه‌کاری', unit: 'multiplier', category: 'overtime', officialRef: 'موضوع ۵۹ قانون کار (۴۰٪ اضافه بر مزد هر ساعت) — وزارت تعاون، کار و رفاه اجتماعی' },
+  { key: 'night_premium_multiplier', fa: 'ضریب قانونی شب‌کاری', unit: 'multiplier', category: 'overtime', officialRef: 'موضوع ۵۸ قانون کار (۳۵٪ اضافه بر مزد) — وزارت تعاون، کار و رفاه اجتماعی' },
+  { key: 'holiday_premium_multiplier', fa: 'ضریب قانونی تعطیل‌کاری', unit: 'multiplier', category: 'overtime', officialRef: 'موضوع ۶۲ قانون کار — وزارت تعاون، کار و رفاه اجتماعی' },
+  { key: 'eidi_cap', fa: 'سقف عیدی', unit: 'rial', category: 'other', officialRef: 'سقف معافیت عیدی — سازمان امور مالیاتی / بخشنامه‌های سالانه (intamedia.ir)' },
+  { key: 'insurance_employee_rate', fa: 'نرخ بیمه سهم کارگر', unit: 'percent', category: 'insurance', hint: 'درصد — مثلاً 7 یعنی ۷٪', officialRef: 'سازمان تأمین اجتماعی (tamin.ir) — قانون تأمین اجتماعی، ماده ۱۴۷' },
+  { key: 'insurance_employer_rate', fa: 'نرخ بیمه سهم کارفرما', unit: 'percent', category: 'insurance', officialRef: 'سازمان تأمین اجتماعی (tamin.ir) — قانون تأمین اجتماعی، ماده ۱۴۷' },
+  { key: 'insurance_ceiling', fa: 'سقف مشمول بیمه (ماهانه)', unit: 'rial_per_month', category: 'insurance', officialRef: 'سقف دستمزد مشمول بیمه — سازمان تأمین اجتماعی (tamin.ir)' },
+  { key: 'tax_monthly_exemption', fa: 'معافیت مالیاتی ماهانه', unit: 'rial_per_month', category: 'tax', officialRef: 'لایحهٔ قانونی نرخ صفر/معافیت سالانه — سازمان امور مالیاتی (intamedia.ir)' },
   {
     key: 'tax_brackets',
     fa: 'جدول نرخ‌های مالیات حقوق',
     unit: 'structure',
     category: 'tax',
     hint: 'ساختار JSON: [{"upTo": 100000000, "rate": 10}, ...] — upTo=null یعنی تا بی‌نهایت',
+    officialRef: 'جدول نرخ‌های مالیات سالانهٔ حقوق — سازمان امور مالیاتی (intamedia.ir)',
   },
 ]
 

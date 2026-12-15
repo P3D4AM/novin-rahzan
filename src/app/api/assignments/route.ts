@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
-import { requirePerm } from '@/lib/rbac'
+import { requirePerm, resolveScope, scopeCheckIdList } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { datesBetween } from '@/lib/jalali'
 import { parseDayParam } from '@/lib/time'
@@ -28,11 +28,15 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    (await requirePerm('shifts.edit'))
+    const access = await requirePerm('shifts.edit')
     const b = await req.json()
     // b: { personIds: string[], from: date, to: date, shiftId?: string|null (null=تعطیلی), weekdays?: number[] }
     const personIds: string[] = b.personIds || []
     if (!personIds.length || !b.from || !b.to) throw new ApiError(400, 'انتخاب پرسنل و بازه تاریخ الزامی است')
+    // v1.10.1 (final-audit §6): every requested person must be inside the
+    // acting user's org scope — all-or-nothing (404-never-reveal).
+    const scope = await resolveScope(access)
+    scopeCheckIdList(scope, personIds)
     const from = parseDayParam(String(b.from))
     const to = parseDayParam(String(b.to))
     if (!from || !to || to < from) throw new ApiError(400, 'بازه تاریخ نامعتبر')

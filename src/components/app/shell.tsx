@@ -119,6 +119,20 @@ export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () =
       reconnectionDelay: 1500,
     })
     socketRef.current = socket
+    // v1.10.1 (final-audit §6): the realtime service is AUTHENTICATED — a
+    // socket hears NOTHING until it presents a signed, short-lived room
+    // ticket issued by the app for THIS user's CURRENT permissions + org
+    // scope. On any failure the live feed degrades to silence (never to an
+    // anonymous broadcast); every reconnect re-fetches a fresh ticket.
+    const authenticateSocket = async () => {
+      try {
+        const res = await fetch('/api/realtime/ticket', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json()
+        if (data?.ticket) socket.emit('auth', { ticket: data.ticket })
+      } catch { /* realtime feed degrades silently */ }
+    }
+    socket.on('connect', authenticateSocket)
     socket.on('rt', (msg: { event: string; payload: Record<string, unknown> }) => {
       if (msg.event === 'punch') {
         const time = new Intl.DateTimeFormat('fa-IR', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Tehran' }).format(new Date(msg.payload.timestamp as string))

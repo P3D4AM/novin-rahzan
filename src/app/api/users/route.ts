@@ -13,6 +13,16 @@ import { requirePerm, can, auditSensitive, ALL_PERMISSION_KEYS } from '@/lib/rba
  *   * nobody can deactivate or delete THEMSELVES;
  *   * assigning the SUPER_ADMIN role requires BEING SUPER_ADMIN;
  *   * every create/edit/delete writes an AuditLog row with old→new values.
+ *
+ * v1.10.1 (final-audit §6):
+ *   * the audit log block is now gated by its OWN permission (`audit.view`)
+ *     instead of riding on `users.view` (the registry key finally means
+ *     something server-side);
+ *   * LAST-SUPER-ADMIN PROTECTION extended to demotion: a SUPER_ADMIN can no
+ *     longer switch their own (or the last remaining) SUPER_ADMIN role to a
+ *     lower rank — that path used to leave the system with zero super admins
+ *     and NO way back (system roles are locked; creating/editing a SUPER_ADMIN
+ *     account requires being one).
  */
 const RANKISH = new Set(['SUPER_ADMIN', 'ADMIN', 'APPROVER', 'EMPLOYEE'])
 
@@ -24,6 +34,11 @@ async function roleSlugExists(slug: string): Promise<boolean> {
   return !!(await db.role.findUnique({ where: { slug } }))
 }
 
+/** v1.10.1: number of ACTIVE SUPER_ADMIN accounts (the lockout-guard basis). */
+async function activeSuperCount(): Promise<number> {
+  return db.user.count({ where: { role: 'SUPER_ADMIN', active: true } })
+}
+
 export async function GET() {
   try {
     const ctx = await requirePerm('users.view')
@@ -31,8 +46,12 @@ export async function GET() {
       select: { id: true, username: true, role: true, fullName: true, active: true, personnelId: true, createdAt: true, phone: true },
       orderBy: { username: 'asc' },
     })
-    const logs = await db.auditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 100 })
-    return NextResponse.json({ users, logs, actingRole: ctx.roleSlug })
+    // v1.10.1 (§6): the audit trail rides on its OWN permission — users.view
+    // alone no longer discloses the full sensitive audit history.
+    const logs = can(ctx, 'audit.view')
+      ? await db.auditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 100 })
+      : []
+    return NextResponse.json({ users, logs, canViewAudit: can(ctx, 'audit.view'), actingRole: ctx.roleSlug })
   } catch (err) {
     return fail(err)
   }
@@ -91,6 +110,24 @@ export async function PUT(req: NextRequest) {
     if (b.role && String(b.role) !== target.role && !await roleSlugExists(String(b.role))) {
       throw new ApiError(400, 'نقش انتخاب‌شده وجود ندارد')
     }
+    // v1.10.1 (final-audit §6): LAST-SUPER-ADMIN DEMOTION GUARD — switching
+    // the role of the final active SUPER_ADMIN (including your own) to any
+    // lower rank is rejected; otherwise the system ends with zero super
+    // admins and no way back (system roles are locked; creating/editing a
+    // SUPER_ADMIN account requires being one).
+    if (
+      isSuperRole(target.role) && b.role && !isSuperRole(String(b.role)) &&
+      target.active && (await activeSuperCount()) <= 1
+    ) {
+      throw new ApiError(400, 'آخرین مدیر ارشد فعال نمی‌تواند به نقش پایین‌تر تنزل یابد — ابتدا یک مدیر ارشد دیگر بسازید')
+    }
+    // v1.10.1: deactivating the last active SUPER_ADMIN is equally final.
+    if (
+      isSuperRole(target.role) && b.active === false && target.active &&
+      (await activeSuperCount()) <= 1
+    ) {
+      throw new ApiError(400, 'آخرین مدیر ارشد فعال را نمی‌توان غیرفعال کرد')
+    }
     const data: Record<string, unknown> = {}
     if (b.password) data.passwordHash = hashPassword(b.password)
     if (b.role) data.role = b.role
@@ -124,6 +161,11 @@ export async function DELETE(req: NextRequest) {
     // v1.10.0: deleting a SUPER_ADMIN requires being one
     if (isSuperRole(target.role) && ctx.roleSlug !== 'SUPER_ADMIN') {
       throw new ApiError(403, 'حساب مدیر ارشد فقط توسط مدیر ارشد قابل حذف است')
+    }
+    // v1.10.1 (final-audit §6): deleting the LAST ACTIVE super admin is
+    // rejected — same lockout class as self-demotion.
+    if (isSuperRole(target.role) && target.active && (await activeSuperCount()) <= 1) {
+      throw new ApiError(400, 'آخرین مدیر ارشد فعال حذف نمی‌شود — ابتدا یک مدیر ارشد دیگر بسازید')
     }
     await db.session.deleteMany({ where: { userId: id } })
     await db.user.delete({ where: { id } })

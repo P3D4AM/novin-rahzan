@@ -29,6 +29,22 @@
 import { db } from '@/lib/db'
 import { recalcDayForPerson } from '@/lib/attendance'
 import { tehranDayOf } from '@/lib/jalali'
+import { ApiError } from '@/lib/auth'
+
+/** v1.10.1 (final-audit §6): optional org-scope contract for bulk operations.
+ *  When the route passes the acting user's resolved scope, EVERY loaded row's
+ *  person must be inside it — one out-of-scope row rejects the WHOLE batch
+ *  (all-or-nothing, 404-never-reveal — same rule as the recalc target set). */
+export interface BulkScope {
+  all: boolean
+  ids: Set<string>
+}
+
+function assertScopeRows<T extends { personId: string }>(rows: T[], scope?: BulkScope): void {
+  if (!scope || scope.all) return
+  const outside = rows.filter((r) => !scope.ids.has(r.personId))
+  if (outside.length) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+}
 
 export class BulkBusyError extends Error {
   constructor(entity: string) {
@@ -99,6 +115,7 @@ export function normalizeDailyOverride(b: { status?: unknown; workedMinutes?: un
 /* PunchRecord bulk edit                                               */
 /* ------------------------------------------------------------------ */
 export interface BulkEditPunchesArgs {
+  scope?: BulkScope
   ids: string[]
   /** allowed bulk fields ONLY: direction + a shared provenance note */
   direction?: string
@@ -115,6 +132,7 @@ export async function bulkEditPunches(args: BulkEditPunchesArgs): Promise<{ requ
 
   return withLock('punch', async () => {
     const before = await db.punchRecord.findMany({ where: { id: { in: ids } }, select: { id: true, personId: true, timestamp: true, direction: true, edited: true, editReason: true } })
+    assertScopeRows(before, args.scope)
     const foundIds = before.map((p) => p.id)
     const notFound = ids.filter((id) => !foundIds.includes(id))
     if (!before.length) return { requested: ids.length, updated: 0, notFound, recalc: 0, auditId: '' }
@@ -153,13 +171,14 @@ export async function bulkEditPunches(args: BulkEditPunchesArgs): Promise<{ requ
 /* ------------------------------------------------------------------ */
 /* PunchRecord bulk delete                                             */
 /* ------------------------------------------------------------------ */
-export async function bulkDeletePunches(args: { ids: string[]; reason: string; actor: { id: string; username: string } }): Promise<{ requested: number; deleted: number; notFound: string[]; recalc: number; auditId: string }> {
+export async function bulkDeletePunches(args: { scope?: BulkScope; ids: string[]; reason: string; actor: { id: string; username: string } }): Promise<{ requested: number; deleted: number; notFound: string[]; recalc: number; auditId: string }> {
   const ids = assertIds(args.ids)
   const reason = args.reason?.trim()
   if (!reason) throw new BulkValidationError('برای حذف گروهی، ذکر دلیل الزامی است')
 
   return withLock('punch', async () => {
     const before = await db.punchRecord.findMany({ where: { id: { in: ids } }, select: { id: true, personId: true, timestamp: true, direction: true, source: true, edited: true, editReason: true, rawPayload: true } })
+    assertScopeRows(before, args.scope)
     const foundIds = before.map((p) => p.id)
     const notFound = ids.filter((id) => !foundIds.includes(id))
     if (!before.length) return { requested: ids.length, deleted: 0, notFound, recalc: 0, auditId: '' }
@@ -190,13 +209,18 @@ export async function bulkDeletePunches(args: { ids: string[]; reason: string; a
 /* ------------------------------------------------------------------ */
 /* RawPunch bulk delete = TOMBSTONE + projected punch removal          */
 /* ------------------------------------------------------------------ */
-export async function bulkDeleteRawPunches(args: { ids: string[]; reason: string; actor: { id: string; username: string } }): Promise<{ requested: number; tombstoned: number; projectedDeleted: number; notFound: string[]; recalc: number; auditId: string }> {
+export async function bulkDeleteRawPunches(args: { scope?: BulkScope; ids: string[]; reason: string; actor: { id: string; username: string } }): Promise<{ requested: number; tombstoned: number; projectedDeleted: number; notFound: string[]; recalc: number; auditId: string }> {
   const ids = assertIds(args.ids)
   const reason = args.reason?.trim()
   if (!reason) throw new BulkValidationError('برای حذف گروهی، ذکر دلیل الزامی است')
 
   return withLock('rawpunch', async () => {
     const before = await db.rawPunch.findMany({ where: { id: { in: ids }, deletedAt: null } })
+    // v1.10.1 (§6): raw rows carry their own person link (personnelId)
+    if (args.scope && !args.scope.all) {
+      const outside = before.filter((r) => r.personnelId && !args.scope!.ids.has(r.personnelId))
+      if (outside.length) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+    }
     const foundIds = before.map((r) => r.id)
     const notFound = ids.filter((id) => !foundIds.includes(id))
     if (!before.length) return { requested: ids.length, tombstoned: 0, projectedDeleted: 0, notFound, recalc: 0, auditId: '' }
@@ -248,12 +272,13 @@ export async function bulkDeleteRawPunches(args: { ids: string[]; reason: string
 /* ------------------------------------------------------------------ */
 /* DailyAttendance bulk override / clear                               */
 /* ------------------------------------------------------------------ */
-export async function bulkOverrideDaily(args: { ids: string[]; override: DailyOverridePatch | null; actor: { id: string; username: string } }): Promise<{ requested: number; overridden: number; notFound: string[]; auditId: string }> {
+export async function bulkOverrideDaily(args: { scope?: BulkScope; ids: string[]; override: DailyOverridePatch | null; actor: { id: string; username: string } }): Promise<{ requested: number; overridden: number; notFound: string[]; auditId: string }> {
   const ids = assertIds(args.ids)
   if (args.override === null) {
     // clear: restore computed values by RECALCULATING without the override
     return withLock('daily', async () => {
       const before = await db.dailyAttendance.findMany({ where: { id: { in: ids }, manualOverride: { not: null } }, select: { id: true, personId: true, date: true } })
+      assertScopeRows(before, args.scope)
       const foundIds = before.map((b) => b.id)
       const notFound = ids.filter((id) => !foundIds.includes(id))
       if (!before.length) return { requested: ids.length, overridden: 0, notFound, auditId: '' }
@@ -279,6 +304,7 @@ export async function bulkOverrideDaily(args: { ids: string[]; override: DailyOv
 
   return withLock('daily', async () => {
     const before = await db.dailyAttendance.findMany({ where: { id: { in: ids } }, select: { id: true, personId: true, date: true, status: true, workedMinutes: true, lateMinutes: true, earlyLeaveMinutes: true, note: true, manualOverride: true } })
+    assertScopeRows(before, args.scope)
     const foundIds = before.map((b) => b.id)
     const notFound = ids.filter((id) => !foundIds.includes(id))
     if (!before.length) return { requested: ids.length, overridden: 0, notFound, auditId: '' }
@@ -324,13 +350,14 @@ export async function bulkOverrideDaily(args: { ids: string[]; override: DailyOv
 /* ------------------------------------------------------------------ */
 /* DailyAttendance bulk delete (derived rows — recomputable)            */
 /* ------------------------------------------------------------------ */
-export async function bulkDeleteDaily(args: { ids: string[]; reason: string; actor: { id: string; username: string } }): Promise<{ requested: number; deleted: number; notFound: string[]; auditId: string }> {
+export async function bulkDeleteDaily(args: { scope?: BulkScope; ids: string[]; reason: string; actor: { id: string; username: string } }): Promise<{ requested: number; deleted: number; notFound: string[]; auditId: string }> {
   const ids = assertIds(args.ids)
   const reason = args.reason?.trim()
   if (!reason) throw new BulkValidationError('برای حذف گروهی، ذکر دلیل الزامی است')
 
   return withLock('daily', async () => {
     const before = await db.dailyAttendance.findMany({ where: { id: { in: ids } }, select: { id: true, personId: true, date: true, status: true, workedMinutes: true, note: true, manualOverride: true } })
+    assertScopeRows(before, args.scope)
     const foundIds = before.map((b) => b.id)
     const notFound = ids.filter((id) => !foundIds.includes(id))
     if (!before.length) return { requested: ids.length, deleted: 0, notFound, auditId: '' }

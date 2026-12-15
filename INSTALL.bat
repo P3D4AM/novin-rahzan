@@ -425,6 +425,21 @@ if errorlevel 1 (
 )
 
 REM ================== done ==================
+REM v1.10.1 (final-audit S12-item16): DESKTOP SHORTCUT - a .lnk pointing at
+REM START.bat on the PUBLIC desktop, created via PowerShell WScript.Shell
+REM (works on every Windows 10/11; %ROOT% may contain spaces, parentheses and
+REM even '!' - the value is passed as a single quoted argument, and delayed
+REM expansion is OFF for the whole file, so nothing re-parses it). Failure is
+REM NON-FATAL (an isolated desktop must never fail the install) but reported.
+set "LNKNAME=HozorPlus.lnk"
+set "LNKPATH=%PUBLIC%\Desktop\%LNKNAME%"
+if not defined PUBLIC set "LNKPATH=%USERPROFILE%\Desktop\%LNKNAME%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[Environment]::GetFolderPath('Desktop'); $l=Join-Path $d 'HozorPlus.lnk'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($l); $s.TargetPath='%ROOT%\START.bat'; $s.WorkingDirectory='%ROOT%'; $s.Description='HozorPlus - v%APPVER%'; $s.Save(); if (Test-Path $l) { exit 0 } else { exit 1 }" >nul 2>&1
+if errorlevel 1 (
+    echo   [NOTE] Could not create the desktop shortcut - start via START.bat.
+) else (
+    echo   Desktop shortcut created:  %LNKPATH%
+)
 echo.
 echo ==========================================================
 echo   INSTALLATION COMPLETE  -  HozorPlus v%APPVER%

@@ -114,6 +114,12 @@ export async function calendarStatus(): Promise<{
   const jYears = new Set<number>()
   for (const r of yearRows) if (r.jYear) jYears.add(r.jYear)
   for (const r of occasionYears) jYears.add(r.jYear)
+  // v1.10.1 (final-audit §4-item9): a year whose sync was ATTEMPTED but never
+  // succeeded (zero data rows — e.g. a fresh install during an outage) still
+  // appears in the management list with its FAILED log + error text, so the
+  // admin sees WHY a year is empty instead of the year silently missing.
+  const logYears = await db.calendarSyncLog.findMany({ select: { jYear: true } })
+  for (const r of logYears) if (r.jYear) jYears.add(r.jYear) // the Set dedupes
 
   const years: CalendarYearStatus[] = []
   for (const jYear of [...jYears].sort((a, b) => a - b)) {

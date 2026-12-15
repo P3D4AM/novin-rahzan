@@ -1021,6 +1021,30 @@ async function main() {
       check('R7 a 06:05 punch (past the exact end) keeps the OUT_OF_WINDOW fallback: Sat keeps its open session, Sun gets the stray punch',
         sat3 !== null && sun3 !== null && sat3.lastOut === null && sun3.firstIn !== null && (sun3.note ?? '').includes('OUT_OF_WINDOW'),
         JSON.stringify({ sat3: sat3 && { lastOut: sat3.lastOut }, sun3: sun3 && { note: sun3.note } }))
+    // v1.10.1 (final-audit §8-item14): a manager's RESOLVED review SURVIVES a
+    // recalc — the engine re-derives NEEDED from current data but must NEVER
+    // flip a reviewed day back (the documented contract; previously untested
+    // at DB level).
+    await section('S. v1.10.1 review durability: RESOLVED survives a re-run recalcRange', async () => {
+      const pS = await db.personnel.create({ data: { personnelCode: 'P3-S', pin: '9515', firstName: 'بازبینی', lastName: 'پایدار', defaultShiftId: dayShift.id } })
+      // contradictory punches (two INs) → anomaly → reviewStatus NEEDED
+      await db.punchRecord.createMany({ data: [
+        { personId: pS.id, timestamp: TEHRAN(2026, 11, 25, 8, 0), direction: 'IN', source: 'KIOSK' },
+        { personId: pS.id, timestamp: TEHRAN(2026, 11, 25, 12, 0), direction: 'IN', source: 'KIOSK' },
+      ] })
+      await recalcRange([pS.id], MK(2026, 11, 25), MK(2026, 11, 26))
+      const rowS = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pS.id, date: MK(2026, 11, 25) } } })
+      check('day with contradictory punches is review NEEDED', rowS?.reviewStatus === 'NEEDED', rowS?.reviewStatus ?? '')
+      // the manager resolves it (exactly what PUT /api/attendance writes)
+      await db.dailyAttendance.update({
+        where: { id: rowS!.id },
+        data: { reviewStatus: 'RESOLVED', reviewNote: rowS!.note, reviewOutcome: 'RE_REGISTER', reviewedBy: 'tester', reviewedAt: new Date() },
+      })
+      await recalcRange([pS.id], MK(2026, 11, 25), MK(2026, 11, 26))
+      const after = await db.dailyAttendance.findUnique({ where: { id: rowS!.id } })
+      check('re-run never flips RESOLVED back to NEEDED', after?.reviewStatus === 'RESOLVED', after?.reviewStatus ?? '')
+      check('reviewer identity + outcome preserved', after?.reviewedBy === 'tester' && after?.reviewOutcome === 'RE_REGISTER', JSON.stringify({ reviewedBy: after?.reviewedBy, outcome: after?.reviewOutcome }))
+    })
     })
 
     await db.$disconnect()

@@ -3,7 +3,7 @@ import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
 import { requirePerm, auditSensitive } from '@/lib/rbac'
-import { parsgreenSendSms, readSmsApiKey } from '@/lib/sms'
+import { parsgreenSendSms, readSmsApiKey, SMS_SETTING_DEFAULTS } from '@/lib/sms'
 import { encryptSecret, isEncryptedSecret, secretUnreadable } from '@/lib/secret-box'
 
 /**
@@ -29,6 +29,13 @@ export async function GET() {
     const map: Record<string, string> = {}
     for (const k of [...EDITABLE_KEYS, 'sms_provider']) map[k] = ''
     for (const r of rows) map[r.id] = r.id === 'sms_api_key' && r.value ? '•••' : r.value
+    // v1.10.1 (final-audit §5-item2): the entry/exit templates arrive PRE-FILLED
+    // with the real Persian defaults on a FRESH INSTALL (previously the UI
+    // showed empty textareas and saving them stored '' — blank SMS). A missing
+    // or EMPTY stored row falls back to the default; the masked key never does.
+    for (const k of ['sms_template_in', 'sms_template_out'] as const) {
+      if (!String(map[k] ?? '').trim()) map[k] = SMS_SETTING_DEFAULTS[k]
+    }
     const storedKey = rows.find((r) => r.id === 'sms_api_key')?.value
     if (storedKey && secretUnreadable(storedKey)) map['sms_key_unreadable'] = '1'
     return NextResponse.json({ settings: map })
@@ -57,6 +64,12 @@ export async function PUT(req: NextRequest) {
       }
       if (id === 'sms_enabled' && String(value) !== 'true' && String(value) !== 'false') {
         throw new ApiError(400, 'وضعیت پیامک باید true یا false باشد')
+      }
+      // v1.10.1 (final-audit §5-item2): an EMPTY template is never stored — the
+      // admin UI pre-fills the real Persian default; clearing the field is a
+      // mistake (blank SMS), not a feature.
+      if ((id === 'sms_template_in' || id === 'sms_template_out') && !String(value ?? '').trim()) {
+        throw new ApiError(400, 'متن قالب نمی‌تواند خالی باشد — قالب پیش‌فرض از قبل پر شده است')
       }
       if (id === 'sms_max_attempts') {
         const n = Number(String(value).trim())

@@ -74,8 +74,21 @@ jobs:
           if (Test-Path '.build-lock.stale-*.json') { $fail += 'stale lock left behind' }
           if (-not (Test-Path 'db\custom.db')) { $fail += 'database file missing' }
           if ((Get-Content install-run.log -Raw) -notmatch 'INSTALLATION COMPLETE') { $fail += 'success banner missing' }
+          # v1.10.1 (final-audit S12-item16): the installer creates the DESKTOP
+          # SHORTCUT (HozorPlus.lnk -> START.bat in the install root) — assert
+          # the .lnk exists on the public desktop and points INTO this install.
+          $desk = [Environment]::GetFolderPath('Desktop')
+          $lnk = Join-Path $desk 'HozorPlus.lnk'
+          if (-not (Test-Path $lnk)) { $fail += 'desktop shortcut HozorPlus.lnk missing' }
+          else {
+            $sh = New-Object -ComObject WScript.Shell
+            $t = ($sh.CreateShortcut($lnk)).TargetPath
+            $resolved = if ($dir) { (Resolve-Path $dir).Path } else { (Get-Location).Path }
+            if (-not $t -or -not $t.StartsWith($resolved, [System.StringComparison]::OrdinalIgnoreCase)) { $fail += "shortcut target not inside the install: $t" }
+            if (-not (Test-Path $t)) { $fail += "shortcut target does not exist: $t" }
+          }
           if ($fail.Count) { Write-Error ($fail -join '; '); exit 1 }
-          Write-Host 'S1/S9 OK: standalone build, lock released, db created'
+          Write-Host 'S1/S9 OK: standalone build, lock released, db created, desktop shortcut verified'
           exit 0
 
       # ---------- S6/S7: re-install over DATA preserves rows + .env ----------

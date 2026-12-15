@@ -74,6 +74,53 @@ jobs:
       - name: Attendance DB suite (upgrade chain incl. migrate-v1.9.3 — §1.2/§13)
         run: npx tsx scripts/test-attendance-db.ts
 
+      # v1.10.1 (final-audit §11-D2): the remaining suites are wired into CI too —
+      # ~15 suites previously ran only in the dev sandbox ("green locally");
+      # nothing important stays out of the pipeline anymore.
+      - name: Time suite (tz-independence + Jalali day math)
+        run: npx tsx scripts/test-time.ts
+
+      - name: Calendar suite (offline logic + fallback — the live tier runs in calendar-tests.yml)
+        run: npx tsx scripts/test-calendar.ts
+
+      - name: Raw-import suite (RawPunch immutability + dedupe fingerprints)
+        run: npx tsx scripts/test-raw-import.ts
+
+      - name: DB-admin suite (backup/wipe/seed tooling)
+        run: npx tsx scripts/test-db-admin.ts
+
+      - name: Historical-download suite (device re-download safety)
+        run: npx tsx scripts/test-historical-download.ts
+
+      - name: Bridge-supervisor suite (FKAttend sidecar supervision)
+        run: npx tsx scripts/test-bridge-supervisor.ts
+
+      - name: Device-config suite
+        run: npx tsx scripts/test-device-config.ts
+
+      - name: Scheduler suite (calendar + SMS + notifications ticks)
+        run: npx tsx scripts/test-scheduler.ts
+
+      - name: Bulk-ops suite (transactional bulk edit/delete + scope contract)
+        run: npx tsx scripts/test-bulk-ops.ts
+
+      - name: Shift CRUD + shift-time + shift-form suites
+        run: |
+          npx tsx scripts/test-shift-crud.ts
+          npx tsx scripts/test-shift-time.ts
+          npx tsx scripts/test-shift-form.ts
+
+      - name: RT-poll + live-notif suites (realtime pipeline at server level)
+        run: |
+          npx tsx scripts/test-rt-poll.ts
+          npx tsx scripts/test-live-notif.ts
+
+      - name: Installer-bat + verify-native + build-lock suites
+        run: |
+          npx tsx scripts/test-installer-bat.ts
+          npx tsx scripts/test-verify-native.ts
+          npx tsx scripts/test-build-lock.ts
+
       - name: Production build (standalone)
         run: npm run build
 

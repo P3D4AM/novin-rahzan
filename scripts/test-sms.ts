@@ -293,6 +293,55 @@ async function main() {
       check('متغیر ناشناخته عیناً باقی می‌ماند (بی‌صدا حذف نمی‌شود)', renderSmsTemplate('{{unknown}}', {}) === '{{unknown}}')
       check('پیش‌فرض قالب ورود متغیرهای استاندارد را دارد', (await import('../src/lib/sms')).SMS_SETTING_DEFAULTS.sms_template_in.includes('{{firstName}}') && (await import('../src/lib/sms')).SMS_SETTING_DEFAULTS.sms_template_in.includes('{{time}}'))
     })
+
+    // v1.10.1 (final-audit §5-item2): an EMPTY/whitespace stored template falls
+    // back to the real Persian default — a fresh install (or a legacy cleared
+    // row) must never render blank SMS; the fallback is in readSettings (the
+    // same helper the settings GET and the enqueue path use).
+    await runSection('۱۰. قالب خالی در DB → قالب پیش‌فرض واقعی (هرگز پیامک سفید)', async () => {
+      await db.setting.update({ where: { id: 'sms_enabled' }, data: { value: 'true' } })
+      // whitespace-only legacy rows for BOTH templates
+      await db.setting.update({ where: { id: 'sms_template_in' }, data: { value: '   ' } })
+      await db.setting.update({ where: { id: 'sms_template_out' }, data: { value: '' } })
+      const person10 = await db.personnel.create({ data: { personnelCode: 'S500', firstName: 'قالب', lastName: 'پیش‌فرض', pin: '9961', qrToken: 'q-s10' } })
+      await db.smsRecipient.create({ data: { phonesJson: JSON.stringify(['09121110010']), onIn: true, onOut: true, watchMode: 'PERSONS', watchJson: JSON.stringify([person10.id]) } })
+      await db.punchRecord.create({ data: { personId: person10.id, timestamp: TEHRAN(2026, 12, 11, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      await db.punchRecord.create({ data: { personId: person10.id, timestamp: TEHRAN(2026, 12, 11, 17), direction: 'AUTO', effectiveDirection: 'OUT', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const r = await enqueuePunchSmsCatchUp({ personId: person10.id, since: TEHRAN(2026, 12, 11, 0) })
+      check('قالب خالی مانع صف‌شدن نشد (پیش‌فرض جایگزین شد)', r.enqueued === 2, JSON.stringify(r))
+      const rows = await db.smsOutbox.findMany({ where: { phone: '09121110010' } })
+      check('بدنهٔ پیامک از قالب پیش‌فرض واقعی رندر شد (نه سفید)', rows.length === 2 && rows.every((x) => x.body.includes('کارمند') && x.body.includes('قالب پیش‌فرض') && x.body.trim().length > 10), JSON.stringify(rows.map((x) => x.body)))
+      check('skippedBlank فقط برای بدنهٔ واقعاً خالی است (اینجا صفر)', r.skippedBlank === 0, JSON.stringify(r))
+      // and a DIRECT blank guard: a template of only-unknown whitespace-vars —
+      // the render of the DEFAULT can never be empty, so nothing to queue blank
+      await db.setting.update({ where: { id: 'sms_template_in' }, data: { value: '{{firstName}} {{lastName}}' } })
+      await db.setting.update({ where: { id: 'sms_template_out' }, data: { value: 'خروج {{firstName}}' } })
+    })
+
+    // v1.10.1 (final-audit §5-item10): RE-INTERLOCK AT ENQUEUE — the watch set
+    // is checked against the recipient user's CURRENT org scope on every pass;
+    // a manager whose scope shrank after the row was saved stops receiving
+    // out-of-scope SMS immediately (the write-time interlock alone went stale).
+    await runSection('۱۱. بازرسی دامنه هنگام صف‌شدن (scope کوچک‌شده → توقف فوری)', async () => {
+      const deptX = await db.department.create({ data: { name: 'بخش ایکس (پیامک)' } })
+      const deptY = await db.department.create({ data: { name: 'بخش وای (پیامک)' } })
+      await db.role.create({ data: { slug: 'sms-mgr-scoped', name: 'مدیر دامنه‌دار پیامک', permissionsJson: JSON.stringify(['attendance.view']), scopeType: 'DEPARTMENTS', scopeDepartmentIds: JSON.stringify([deptX.id]) } })
+      const personIn = await db.personnel.create({ data: { personnelCode: 'S601', firstName: 'داخل', lastName: 'دامنه', pin: '9962', departmentId: deptX.id } })
+      const personOut = await db.personnel.create({ data: { personnelCode: 'S602', firstName: 'خارج', lastName: 'دامنه', pin: '9963', departmentId: deptY.id } })
+      const mgr = await db.user.create({ data: { username: 'smsmgr', passwordHash: 'x', role: 'sms-mgr-scoped', fullName: 'مدیر پیامک' } })
+      // the STALE row: watch set names the OUT-OF-SCOPE person (saved when the
+      // manager's role still covered deptY — the write-time interlock passed
+      // back then; the scope has since shrunk)
+      await db.smsRecipient.create({ data: { userId: mgr.id, phonesJson: JSON.stringify(['09121110011']), onIn: true, onOut: true, watchMode: 'PERSONS', watchJson: JSON.stringify([personOut.id, personIn.id]) } })
+      await db.punchRecord.create({ data: { personId: personOut.id, timestamp: TEHRAN(2026, 12, 12, 8), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      await db.punchRecord.create({ data: { personId: personIn.id, timestamp: TEHRAN(2026, 12, 12, 9), direction: 'AUTO', effectiveDirection: 'IN', directionSource: 'SEQUENCE', source: 'DEVICE' } })
+      const rOut = await enqueuePunchSmsCatchUp({ personId: personOut.id, since: TEHRAN(2026, 12, 12, 0) })
+      check('تردد خارج از دامنهٔ فعلی مدیر صف نمی‌شود', rOut.enqueued === 0 && rOut.skippedOutOfScope >= 1, JSON.stringify(rOut))
+      const rIn = await enqueuePunchSmsCatchUp({ personId: personIn.id, since: TEHRAN(2026, 12, 12, 0) })
+      check('تردد داخل دامنه همچنان صف می‌شود', rIn.enqueued === 1, JSON.stringify(rIn))
+      const outboxOut = await db.smsOutbox.count({ where: { personId: personOut.id } })
+      check('هیچ ردیف صف برای شخص خارج از دامنه ساخته نشد', outboxOut === 0, String(outboxOut))
+    })
   } finally {
     await new Promise<void>((resolve) => mockServer.close(() => resolve()))
     await db.$disconnect()

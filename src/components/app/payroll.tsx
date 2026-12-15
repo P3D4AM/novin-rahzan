@@ -57,7 +57,7 @@ const TAX_FA: Record<string, string> = { TAXABLE: 'مشمول', EXEMPT: 'معا�
 const PAYMENT_FA: Record<string, string> = { BANK: 'بانکی', CASH: 'نقدی', CHEQUE: 'چک' }
 const OT_METHOD_FA: Record<string, string> = { FIXED_HOURLY: 'مبلغ ثابت ساعتی', WAGE_MULTIPLIER: 'ضریب مزد ساعتی', LEGAL: 'نرخ قانونی' }
 
-interface RuleRegistryDef { key: string; fa: string; unit: string; category: string; hint?: string }
+interface RuleRegistryDef { key: string; fa: string; unit: string; category: string; hint?: string; officialRef?: string }
 interface YearRuleRow {
   id: string; jYear: number; key: string; value: number | null; unit: string
   valueJson?: string | null; source?: string | null; status: string; note?: string | null
@@ -213,6 +213,10 @@ function RulesTab() {
                     <TableCell className="text-sm font-medium">
                       <span title={def.hint ?? def.key}>{def.fa}</span>
                       {def.hint && <div className="text-[10px] text-muted-foreground mt-0.5 max-w-48 truncate">{def.hint}</div>}
+                      {/* v1.10.1 (final-audit §9-R1): the OFFICIAL body/bulletin this figure
+                          must be verified against — the admin approves against the right
+                          source, never a second-hand figure. */}
+                      {def.officialRef && <div className="text-[10px] text-sky-700 dark:text-sky-300 mt-0.5 max-w-48 truncate" title={def.officialRef}>مرجع رسمی: {def.officialRef}</div>}
                     </TableCell>
                     <TableCell className="text-sm whitespace-nowrap">
                       {rule == null || rule.value == null ? (
@@ -1182,13 +1186,27 @@ function RunsTab({ access }: { access: AccessT }) {
       {/* ---- payslip dialog ---- */}
       <Dialog open={!!slip} onOpenChange={(o) => !o && setSlip(null)}>
         <DialogContent dir="rtl" className="max-w-2xl max-h-[90vh] overflow-y-auto">
+          {/* v1.10.1 (final-audit §3-item4/12): the payslip has its OWN print
+              area — «چاپ فیش» prints ONLY this dialog's content at A4 with the
+              colors kept exact (previously the whole app chrome printed). */}
+          <style>{`
+@media print {
+  @page { size: A4; margin: 14mm; }
+  body * { visibility: hidden; }
+  .hozor-payslip-print, .hozor-payslip-print * { visibility: visible; }
+  .hozor-payslip-print { position: absolute; inset: 0; width: 100%; overflow: visible !important; max-height: none !important; }
+  .hozor-payslip-print, .hozor-payslip-print * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  .hozor-payslip-print tr { break-inside: avoid; page-break-inside: avoid; }
+  .no-print { display: none !important; }
+}
+`}</style>
           {slip && (() => {
             const earnings = parseLineItems(slip.earningsJson)
             const deductions = parseLineItems(slip.deductionsJson)
             const warns = lineWarnings(slip)
             const slipAmends = amendmentsForLine(slip.id)
             return (
-              <>
+              <div className="hozor-payslip-print">
                 <DialogHeader>
                   <DialogTitle className="flex flex-wrap items-center gap-2">
                     فیش حقوقی — {full_name(slip.personnel)}
@@ -1273,7 +1291,7 @@ function RunsTab({ access }: { access: AccessT }) {
                     </div>
                   )}
                 </div>
-                <DialogFooter className="flex-wrap gap-2">
+                <DialogFooter className="flex-wrap gap-2 no-print">
                   <Button variant="outline" onClick={() => window.print()} className="gap-1.5"><Printer className="h-4 w-4" /> چاپ فیش</Button>
                   {/* v1.10.0: direct adjust only on DRAFT runs (server rejects FINALIZED with 400) */}
                   {canAdjust && run?.status !== 'FINALIZED' && (
@@ -1286,7 +1304,7 @@ function RunsTab({ access }: { access: AccessT }) {
                     <Button onClick={() => openAmendDialog(slip)} className="gap-1.5"><FileSpreadsheet className="h-4 w-4" /> ثبت اصلاحیه</Button>
                   )}
                 </DialogFooter>
-              </>
+              </div>
             )
           })()}
         </DialogContent>

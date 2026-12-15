@@ -22,7 +22,10 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    (await requirePerm('shifts.edit'))
+    // v1.10.1 (final-audit §6): the registry's shifts.create finally gates
+    // creation server-side (was blanket shifts.edit — a role granted only
+    // shifts.create could not create, and a shifts.edit-only role could).
+    (await requirePerm('shifts.create'))
     const b = await req.json()
     const shift = await createShift(db, {
       name: b.name,
@@ -83,7 +86,8 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    (await requirePerm('shifts.edit'))
+    // v1.10.1 (final-audit §6): deletion rides on its OWN key too.
+    (await requirePerm('shifts.delete'))
     const id = req.nextUrl.searchParams.get('id') || ''
     await deleteShift(db, id)
     return NextResponse.json({ ok: true })

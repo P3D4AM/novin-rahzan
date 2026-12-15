@@ -104,7 +104,7 @@ const db = new PrismaClient()
 async function main() {
   const ids = (await db.personnel.findMany({ select: { id: true } })).map((p) => p.id)
   const end = new Date(); end.setUTCHours(0,0,0,0)
-  const start = new Date(end.getTime() - 6 * 86400000)
+  const start = new Date(end.getTime() - 13 * 86400000)
   const { recalcRange } = require('./src/lib/attendance')
   await recalcRange(ids, start, end)
   await db.\$disconnect()
@@ -227,6 +227,29 @@ async function main() {
     await db.notificationRule.create({ data: { type: 'ABSENT', enabled: true, thresholdMin: 0, scope: 'ALL', notifyRole: 'APPROVER' } })
   }
 
+  // v1.10.1 (final-audit §11-item5): pagination + combination-filter
+  // fixtures — 9 extra people × 14 days of varied punches (clean / late /
+  // early-leave) so the daily table genuinely spans >1 page (168 person-days)
+  // and the تعجیل filter has real rows to bite on.
+  const deptB = await db.department.findFirst({ where: { name: 'بخش دوم (آزمون دامنه)' } })
+  const moreP = []
+  for (let i = 1; i <= 24; i++) {
+    const px = await db.personnel.create({ data: { personnelCode: '21' + String(i).padStart(3, '0'), pin: '21' + String(i).padStart(3, '0'), firstName: 'صفحه', lastName: 'بندی ' + i, defaultShiftId: dayShift?.id ?? null, departmentId: deptB?.id ?? null } }).catch(() => null)
+    if (px) moreP.push(px)
+  }
+  // Tehran wall-clock times (today is a UTC-midnight marker: subtract 3.5h)
+  const dayAt = (off, h, m) => new Date(today.getTime() - off * 86400000 + (h * 60 + m) * 60000 - 3.5 * 3600 * 1000)
+  for (let off = 6; off >= 0; off--) {
+    for (let i = 0; i < moreP.length; i++) {
+      const lateDay = (off + i) % 4 === 0
+      const earlyDay = (off + i) % 3 === 0
+      const pinH = lateDay ? 9 : 8, pinM = lateDay ? 20 : 5
+      const outH = earlyDay ? 14 : 16, outM = earlyDay ? 30 : 25
+      await db.punchRecord.create({ data: { personId: moreP[i].id, timestamp: dayAt(off, pinH, pinM), direction: 'IN', source: 'KIOSK' } }).catch(() => {})
+      await db.punchRecord.create({ data: { personId: moreP[i].id, timestamp: dayAt(off, outH, outM), direction: 'OUT', source: 'KIOSK' } }).catch(() => {})
+    }
+  }
+
   await db.idealSetting.upsert({ where: { id: 'ideal' }, create: { id: 'ideal', enabled: false }, update: {} })
   // v1.10.0-audit (§5): a stored (legacy plaintext) SMS key — the settings
   // surface must ALWAYS mask it, for admins too (checked in the SEC section)
@@ -238,6 +261,13 @@ async function main() {
     { mode: 'MANUAL', status: 'NOT_CONFIGURED', finishedAt: D(-9), error: 'مرخصی: پیکربندی ناقص', opsJson: JSON.stringify({ personnel: { status: 'NOT_CONFIGURED' }, leave: { status: 'NOT_CONFIGURED' }, mission: { status: 'NOT_CONFIGURED' } }) },
   ] })
   await db.idealPersonMap.create({ data: { personnelId: p1.id, idealGuid: 'fx-guid-1', idealCode: 'FX1', idealName: 'نگاشت آزمون', status: 'ACTIVE', mappedBy: 'fixture' } })
+  // v1.10.1 (final-audit §10-item16): a CONFLICTED personnel mapping + open
+  // override — the resolve scenario ({ personId, decision, note }) acts on it.
+  await db.idealPersonMap.updateMany({ where: { personnelId: p2.id }, data: {} }).catch(() => {})
+  const mapConflict = await db.idealPersonMap.create({ data: { personnelId: p2.id, idealGuid: 'fx-guid-2', idealCode: 'FX2', idealName: 'مقدار ایده‌آل آزمون', status: 'CONFLICT', mappedBy: 'fixture', lastSeenAt: D(-1) } })
+  await db.idealOverrideLog.create({ data: { personnelId: p2.id, entity: 'PERSONNEL', localId: p2.id, idealValue: JSON.stringify({ note: 'آخرین مقدار ایده‌آل در دسترس نیست — با همگام‌سازی بعدی تکمیل می‌شود' }), localValue: JSON.stringify({ firstName: p2.firstName, lastName: p2.lastName }), reason: 'ویرایش محلی پروندهٔ پرسنل توسط fixture', changedBy: 'fixture' } })
+  void mapConflict
+
   const leaveFx = await db.leaveRequest.findFirst({ where: { reason: { contains: 'تأییدشده' } } })
   await db.idealLeaveLink.create({ data: { kind: 'LEAVE', externalId: 'FX-LV-1', personnelId: p1.id, leaveRequestId: leaveFx?.id ?? null, idealValueJson: JSON.stringify({ kind: 'LEAVE', externalId: 'FX-LV-1', status: 'APPROVED', start: D(-10).toISOString(), end: D(-8).toISOString(), reason: 'مرخصی آزمون - تأییدشده' }), lastIdealStatus: 'APPROVED', status: 'ACTIVE', lastSeenAt: D(-8) } })
   if (leaveFx) {
@@ -299,7 +329,7 @@ main()
           worstDw = Math.max(worstDw, Math.abs(hs[i].width - bs[i].width))
         }
       }
-      out.push({ headers, headCells: thead ? thead.children.length : 0, dataRows: dataRows.length, emptyState: rows.length > 0 && dataRows.length === 0, worstDx: Math.round(worstDx), worstDw: Math.round(worstDw) })
+      out.push({ headers, headCells: thead ? thead.children.length : 0, bodyCells: tbodyRow ? tbodyRow.children.length : 0, dataRows: dataRows.length, emptyState: rows.length > 0 && dataRows.length === 0, worstDx: Math.round(worstDx), worstDw: Math.round(worstDw) })
     }
     return out
   })()`
@@ -404,7 +434,11 @@ main()
           }
           for (const t of dataTables) {
             assertionsHere++
-            if (t.headCells !== t.headers.length) { ok = false; reasons.push('ناسازگاری تعداد ستون هدر/بدنه') }
+            // v1.10.1 (final-audit §11-item2/D5): the REAL column-equality check —
+            // the previous form compared two values derived from the SAME thead
+            // (vacuously true, a lost v1.9.x assertion). headCells vs bodyCells
+            // is the meaningful contract: a drifting body column count fails.
+            if (t.headCells !== t.bodyCells) { ok = false; reasons.push('ناسازگاری تعداد ستون هدر/بدنه') }
           }
           assertionsHere += dataTables.length
           const alignBad = dataTables.filter((t) => t.worstDx > 1 || t.worstDw > 2)
@@ -446,6 +480,99 @@ main()
         check(`[${label}] راهنمای رنگ فقط در تب کارکرد روزانه است`, legendGone === 0, `count=${legendGone}`)
         const srcBadges = await page.locator('span:has-text("الگوریتم ترتیبی"), span:has-text("دستگاه")').count()
         check(`[${label}] برچسب منبع جهت در جدول ترددها`, srcBadges >= 1, `badges=${srcBadges}`)
+      }
+      // ================================================================
+      // v1.10.1 (final-audit §11): FULL SORT SWEEP + 3-CLICK RESET +
+      // PAGINATION + FILTER COMBINATION + PRINT MEDIA — all on the REAL app
+      // ================================================================
+      if (label === '1366x768') {
+        await openNav('ترددها و کارکرد')
+        // the visual block above leaves the PUNCHES tab active — switch back to
+        // the DAILY tab this block tests (sorting/pagination/filters live there)
+        await page.getByRole('tab', { name: 'کارکرد روزانه' }).click().catch(() => {})
+        await page.waitForTimeout(1600)
+        // (a) EVERY sortable head: click once → the ACTIVE direction indicator appears
+        const sortHeadLoc = page.locator('thead th button[title="مرتب‌سازی"]')
+        const headCount = await sortHeadLoc.count()
+        const sweepNotes = []
+        for (let i = 0; i < headCount; i++) {
+          const head = sortHeadLoc.nth(i)
+          const headName = ((await head.locator('span').first().textContent().catch(() => '')) ?? '').trim()
+          await head.click()
+          await page.waitForTimeout(300)
+          const active = await head.locator('svg').first().evaluate((el) => String(el.className?.baseVal ?? el.className).includes('text-primary')).catch(() => false)
+          if (!active) sweepNotes.push(headName || `#${i}`)
+        }
+        check(`[${label}] مرتب‌سازی: تک‌تک ${headCount} ستونِ مرتب‌سازی‌پذیر فعال می‌شوند (نشانگر جهت)`, headCount >= 9 && sweepNotes.length === 0, sweepNotes.join('، ') || `${headCount} heads`)
+        // (b) the 3-stage cycle on تاریخ: asc → desc → RESET to the default order
+        const firstDateCell = async () => ((await page.locator('tbody tr td:nth-child(2)').first().textContent().catch(() => '')) ?? '').trim()
+        const resetToDefault = async () => {
+          const dateHead2 = page.locator('thead th button[title="مرتب‌سازی"]').first()
+          // click until neutral (max 3) — guarantees a known state
+          await dateHead2.click(); await page.waitForTimeout(250)
+          await dateHead2.click(); await page.waitForTimeout(250)
+          await dateHead2.click(); await page.waitForTimeout(400)
+        }
+        await resetToDefault()
+        const defaultTop = await firstDateCell()
+        const dateHead = page.locator('thead th button[title="مرتب‌سازی"]').first()
+        await dateHead.click(); await page.waitForTimeout(400) // asc → oldest date on top
+        const ascTop = await firstDateCell()
+        await dateHead.click(); await page.waitForTimeout(400) // desc → newest date on top
+        const descTop = await firstDateCell()
+        await dateHead.click(); await page.waitForTimeout(500) // 3rd click → default (date desc)
+        const afterReset = await firstDateCell()
+        check(`[${label}] چرخهٔ سه‌مرحله‌ای: صعودی ≠ نزولی`, ascTop !== descTop, `${ascTop} vs ${descTop}`)
+        check(`[${label}] کلیک سوم = بازنشانی به ترتیب پیش‌فرض جدول`, afterReset === descTop && afterReset === defaultTop, `${defaultTop} → ${afterReset}`)
+        // (c) pagination: >100 fixture rows → 2 real pages
+        await page.waitForTimeout(400)
+        const nextPage = page.locator('button:has-text("بعدی")').first()
+        const nextVisible = await nextPage.count()
+        const pageIndBefore = await page.locator('text=/صفحه ۱ از/').first().textContent().catch(() => '')
+        await nextPage.click().catch(() => {})
+        await page.waitForTimeout(500)
+        const page2Rows = await page.locator('tbody tr').count()
+        check(`[${label}] صفحه‌بندی: دکمهٔ بعدی فعال است (${(pageIndBefore ?? '').trim()})`, nextVisible >= 1, String(pageIndBefore))
+        check(`[${label}] صفحهٔ دوم ردیف‌های واقعی دارد (نه خالی)`, page2Rows > 0, `rows=${page2Rows}`)
+        await page.locator('button:has-text("قبلی")').first().click().catch(() => {})
+        await page.waitForTimeout(400)
+        // (d) FILTER + PAGINATION + SORT combination: «دارای تعجیل» → all rows
+        // have تعجیل AND the page indicator resets to page 1 of the FILTERED set
+        const earlySelect = page.locator('[role="combobox"]').filter({ hasText: 'تعجیل: همه' }).first()
+        await earlySelect.click().catch(() => {})
+        await page.getByRole('option', { name: 'دارای تعجیل' }).click().catch(() => {})
+        await page.waitForTimeout(1000)
+        const earlyCells = await page.locator('tbody tr td:nth-child(9)').allTextContents()
+        check(`[${label}] فیلتر تعجیل: همهٔ ردیف‌های باقی‌مانده تعجیل دارند (${earlyCells.length} ردیف)`, earlyCells.length > 0 && earlyCells.every((t) => !t.includes('—')), earlyCells.slice(0, 3).join('|'))
+        const indAfter = (await page.locator('text=/صفحه ۱ از/').first().textContent().catch(() => '')).trim()
+        check(`[${label}] فیلتر صفحه را به ۱ از مجموعهٔ فیلترشده بازگرداند (ترکیب فیلتر+صفحه‌بندی)`, indAfter.includes('از ۱') || !indAfter.includes('از ۲'), indAfter)
+        // reset the filter (the selected trigger shows the item's own label)
+        const earlyNow = page.locator('[role="combobox"]').filter({ hasText: 'دارای تعجیل' }).first()
+        if (await earlyNow.count()) {
+          await earlyNow.click().catch(() => {})
+          await page.getByRole('option', { name: 'تعجیل: همه' }).click().catch(() => {})
+          await page.waitForTimeout(800)
+        }
+        // (e) PRINT MEDIA: the print area prints alone, chrome hides, legend rides along
+        await openNav('گزارش‌ها')
+        await page.getByRole('tab', { name: 'گزارش تردد' }).click().catch(() => {})
+        await page.waitForTimeout(1500)
+        await page.emulateMedia({ media: 'print' })
+        const printProbe = await page.evaluate(() => {
+          const area = document.querySelector('.hozor-print')
+          if (!area) return { area: false }
+          const areaVis = getComputedStyle(area).visibility
+          const np = document.querySelector('.no-print')
+          const npDisplay = np ? getComputedStyle(np).display : 'none'
+          const outside = document.querySelector('aside, nav, [data-slot="sidebar"]')
+          const outsideVis = outside && !area.contains(outside) ? getComputedStyle(outside).visibility : null
+          return { area: true, areaVis, npDisplay, outsideVis, legendIn: !!area.textContent?.includes('راهنمای رنگ') }
+        })
+        await page.emulateMedia({ media: 'screen' })
+        check(`[${label}] چاپ: ناحیهٔ چاپ در حالت چاپ مرئی است`, !!printProbe.area && printProbe.areaVis === 'visible', JSON.stringify(printProbe))
+        check(`[${label}] چاپ: عناصر no-print در چاپ حذف می‌شوند`, printProbe.npDisplay === 'none', String(printProbe.npDisplay))
+        check(`[${label}] چاپ: محیط بیرونِ ناحیهٔ چاپ مخفی است`, printProbe.outsideVis === null || printProbe.outsideVis === 'hidden', String(printProbe.outsideVis))
+        check(`[${label}] چاپ: راهنمای رنگ وضعیت‌ها داخل خروجی چاپ است`, !!printProbe.legendIn, JSON.stringify(printProbe))
       }
 
       await ctx.close()
@@ -587,6 +714,149 @@ main()
     check('SEC: تغییرات نقش/کاربر در دفتر حسابرسی ثبت شده‌اند', logActions.has('ROLE_CREATE') && logActions.has('USER_CREATE') && logActions.has('ROLE_UPDATE'), JSON.stringify([...logActions]).slice(0, 200))
     check('SEC: حسابداری حسابرسی دلیل دارد (reason)', (logsAfter?.body?.logs || []).some((l) => l.action === 'ROLE_UPDATE' && l.reason))
     await adminCtx.close(); await mgrCtx.close(); await a2.close()
+    /* ================================================================
+     * v1.10.1 — FINAL-AUDIT LIVE SECURITY + BEHAVIOR scenarios (real HTTP)
+     * ================================================================ */
+    console.log('\n== v1.10.1 FINAL-AUDIT live scenarios ==')
+    {
+      const superCtx = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+      let lr = await login(superCtx, 'admin', 'admin123')
+      check('v1101: مدیر ارشد وارد شد', lr.status === 200, String(lr.status))
+      const fullDir1 = await api(superCtx, '/api/personnel?all=1')
+      const everyone1 = fullDir1?.body?.personnel || []
+      const depts1 = await api(superCtx, '/api/org?type=dept')
+      const deptA = (depts1?.body?.items || []).find((d) => d.name !== 'بخش دوم (آزمون دامنه)')?.id
+      const outPerson1 = everyone1.find((x) => x.departmentId && x.departmentId !== deptA)
+      const inPerson1 = everyone1.find((x) => x.departmentId === deptA)
+      // 1) personnel PUT/DELETE scope: a DEPARTMENTS-scoped editor gets 404 on an out-of-scope person
+      const roleEditScope = await api(superCtx, '/api/roles', { method: 'POST', data: { name: 'ویرایشگر بخشی (آزمون)', slug: 'scoped-editor-test', permissions: ['personnel.view', 'personnel.edit', 'personnel.delete', 'attendance.view', 'attendance.edit', 'reports.view', 'payroll.view'], scopeType: 'DEPARTMENTS', scopeDepartmentIds: [deptA] } })
+      check('v1101-SEC: نقش ویرایشگر دامنه‌دار ساخته شد', roleEditScope.status === 200, String(roleEditScope.status))
+      const uEdit = await api(superCtx, '/api/users', { method: 'POST', data: { username: 'scopededitor', password: 'se-pass-1', role: 'scoped-editor-test', fullName: 'ویرایشگر بخشی' } })
+      check('v1101-SEC: کاربر ویرایشگر دامنه‌دار ساخته شد', uEdit.status === 200, String(uEdit.status))
+      const editCtx = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+      lr = await login(editCtx, 'scopededitor', 'se-pass-1')
+      check('v1101-SEC: ویرایشگر وارد شد', lr.status === 200, String(lr.status))
+      if (outPerson1 && inPerson1) {
+        const putForeign = await api(editCtx, `/api/personnel/${outPerson1.id}`, { method: 'PUT', data: { firstName: outPerson1.firstName, lastName: 'نباید-تغییر-کند' } })
+        check('v1101-SEC: ویرایش پرسنل خارج از دامنه ۴۰۴ شد (شکاف بسته شد)', putForeign.status === 404, String(putForeign.status))
+        const delForeign = await api(editCtx, `/api/personnel/${outPerson1.id}`, { method: 'DELETE' })
+        check('v1101-SEC: حذف پرسنل خارج از دامنه ۴۰۴ شد', delForeign.status === 404, String(delForeign.status))
+        const putInside = await api(editCtx, `/api/personnel/${inPerson1.id}`, { method: 'PUT', data: { firstName: inPerson1.firstName, lastName: inPerson1.lastName } })
+        check('v1101-SEC: ویرایش پرسنل داخل دامنه مجاز ماند', putInside.status === 200, String(putInside.status))
+      }
+      // 2) payroll scope: the scoped viewer sees ONLY their subset's lines
+      const runsScoped = await api(editCtx, '/api/payroll/runs')
+      const scopedRuns = runsScoped?.body?.runs || []
+      check('v1101-SEC: فهرست دوره‌های حقوق برای دامنه‌دار محدود و صادق است', runsScoped.status === 200 && runsScoped.body.scopeLimited === true && scopedRuns.length >= 1, JSON.stringify({ status: runsScoped.status, n: scopedRuns.length }).slice(0, 120))
+      const finRun = scopedRuns.find((r) => r.status === 'FINALIZED') || scopedRuns[0]
+      const runDetailScoped = await api(editCtx, `/api/payroll/runs?id=${finRun?.id}`)
+      const scopedLines = runDetailScoped?.body?.run?.lines || []
+      // PayrollLine's column is personnelId (the reports route remaps it to
+      // personId — the reports check below uses THAT name)
+      const scopedLineIds = new Set(scopedLines.map((l) => l.personnelId))
+      const leakedPay = [...scopedLineIds].some((pid) => everyone1.find((x) => x.id === pid)?.departmentId !== deptA)
+      check('v1101-SEC: خطوط حقوق خارج از دامنه در جزئیات دوره نیستند', runDetailScoped.status === 200 && !leakedPay, `lines=${scopedLines.length}`)
+      const payReportScoped = await api(editCtx, '/api/reports?type=payroll&runId=' + (finRun?.id ?? ''))
+      const repLines = payReportScoped?.body?.lines || []
+      const repLeak = repLines.some((l) => everyone1.find((x) => x.id === l.personId)?.departmentId !== deptA)
+      check('v1101-SEC: گزارش حقوق دامنه‌دار فقط خطوط داخل دامنه را می‌دهد', payReportScoped.status === 200 && !repLeak && payReportScoped.body.scopeLimited === true, `lines=${repLines.length}`)
+      // 3) bulk-ops scope: editing an out-of-scope punch is 404, all-or-nothing
+      const punchesAll = await api(superCtx, '/api/punches?from=2026-12-01&to=2026-12-31&pageSize=100')
+      const foreignPunch = (punchesAll?.body?.items || punchesAll?.body?.records || []).find((x) => everyone1.find((y) => y.id === x.personId)?.departmentId !== deptA)
+      if (foreignPunch) {
+        const bulkForeign = await api(editCtx, '/api/bulk-ops', { method: 'POST', data: { entity: 'punch', action: 'edit', ids: [foreignPunch.id], direction: 'IN', editReason: 'آزمون دامنه' } })
+        check('v1101-SEC: عملیات گروهی روی تردد خارج از دامنه ۴۰۴ شد', bulkForeign.status === 404, String(bulkForeign.status))
+      }
+      // 4) payroll amendment: ONE open DRAFT per line + approve re-anchors the before-value
+      const finDetail = await api(superCtx, '/api/payroll/runs?id=' + finRun.id)
+      const lineFin = (finDetail?.body?.run?.lines || [])[0]
+      if (lineFin) {
+        const openDraftsBefore = (finDetail?.body?.run?.amendments || []).filter((a) => a.status === 'DRAFT' && a.sourceLineId === lineFin.id).length
+        const amend1 = await api(superCtx, '/api/payroll/runs', { method: 'PUT', data: { action: 'amend', lineId: lineFin.id, adjustments: [{ kind: 'earning', key: 'audit-test', label: 'آزمون', amount: 100000 }], reason: 'آزمون اصلاحیهٔ نهایی' } })
+        const amend2 = await api(superCtx, '/api/payroll/runs', { method: 'PUT', data: { action: 'amend', lineId: lineFin.id, adjustments: [{ kind: 'earning', key: 'audit-test-2', label: 'آزمون دوم', amount: 50000 }], reason: 'آزمون اصلاحیهٔ دوم' } })
+        check('v1101-PAY: اصلاحیهٔ اول ثبت شد (یا از قبل پیش‌نویس باز بود)', openDraftsBefore > 0 || amend1.status === 200, `${openDraftsBefore}/${amend1.status}`)
+        check('v1101-PAY: پیش‌نویس باز دوم برای همان فیش رد شد (شمارش دوتایی بسته شد)', amend2.status === 400, String(amend2.status))
+        const draft = openDraftsBefore > 0
+          ? (finDetail.body.run.amendments || []).find((a) => a.status === 'DRAFT' && a.sourceLineId === lineFin.id)
+          : amend1?.body?.amendment
+        const appr = await api(superCtx, '/api/payroll/runs', { method: 'PUT', data: { action: 'amend-approve', amendmentId: draft.id } })
+        check('v1101-PAY: تأیید اصلاحیه موفق', appr.status === 200, String(appr.status))
+        const frozenNet = lineFin.netPay
+        const approvedDeltaBefore = (finDetail.body.run.amendments || []).filter((a) => a.status === 'APPROVED' && a.sourceLineId === lineFin.id).reduce((sm, a) => sm + (a.newNetPay - a.oldNetPay), 0)
+        const expectedOld = frozenNet + approvedDeltaBefore
+        check('v1101-PAY: مقدار «قبل» در لحظهٔ تأیید بازلنگر شد (زنجیرهٔ صادقانه)', appr?.body?.amendment?.oldNetPay === expectedOld, `${appr?.body?.amendment?.oldNetPay} vs ${expectedOld}`)
+      }
+      // 5) Role.active=false bites on the NEXT request (live)
+      const roleActive = await api(superCtx, '/api/roles', { method: 'POST', data: { name: 'نقش موقت فعال', slug: 'tmp-active-test', permissions: ['users.view'], scopeType: 'ALL', scopeDepartmentIds: [] } })
+      const uTmp = await api(superCtx, '/api/users', { method: 'POST', data: { username: 'tmpuser', password: 'tmp-pass-1', role: 'tmp-active-test', fullName: 'موقت' } })
+      const tmpCtx = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+      lr = await login(tmpCtx, 'tmpuser', 'tmp-pass-1')
+      const beforeOff = await api(tmpCtx, '/api/users')
+      check('v1101-SEC: کاربر نقش فعال پیش از غیرفعال‌سازی ۲۰۰ می‌گیرد', roleActive.status === 200 && uTmp.status === 200 && lr.status === 200 && beforeOff.status === 200, `${roleActive.status}/${uTmp.status}/${lr.status}/${beforeOff.status}`)
+      const deact = await api(superCtx, '/api/roles', { method: 'PUT', data: { id: roleActive.body.role.id, active: false } })
+      const afterOff = await api(tmpCtx, '/api/users')
+      check('v1101-SEC: نقش غیرفعال همان درخواست بعدی را ۴۰۳ کرد (بدون خروج/ورود مجدد)', deact.status === 200 && afterOff.status === 403, `${deact.status}/${afterOff.status}`)
+      await api(superCtx, '/api/roles', { method: 'PUT', data: { id: roleActive.body.role.id, active: true } }).catch(() => {})
+      // 6) LAST-SUPER-ADMIN demotion guard: the final active super cannot step down
+      const usersAll = await api(superCtx, '/api/users')
+      const meRow = (usersAll?.body?.users || []).find((x) => x.username === 'admin')
+      const stepDown = await api(superCtx, '/api/users', { method: 'PUT', data: { id: meRow?.id, role: 'ADMIN' } })
+      check('v1101-SEC: تنزل آخرین مدیر ارشد فعال رد شد (۴۰۰)', stepDown.status === 400 && String(stepDown.body?.error ?? '').includes('آخرین'), `${stepDown.status} ${JSON.stringify(stepDown.body).slice(0, 80)}`)
+      const selfOff2 = await api(superCtx, '/api/users', { method: 'PUT', data: { id: meRow?.id, active: false } })
+      check('v1101-SEC: غیرفعال‌سازی آخرین مدیر ارشد فعال رد شد (۴۰۰)', selfOff2.status === 400, String(selfOff2.status))
+      // 7) AI tools: an ai.use holder WITHOUT attendance.view is refused; a
+      //    scoped holder cannot look up out-of-scope people
+      const aiNoAtt = await api(superCtx, '/api/roles', { method: 'POST', data: { name: 'دستیار بدون تردد', slug: 'ai-no-att-test', permissions: ['ai.use'], scopeType: 'ALL', scopeDepartmentIds: [] } })
+      await api(superCtx, '/api/users', { method: 'POST', data: { username: 'ainoatt', password: 'ai-pass-1', role: 'ai-no-att-test', fullName: 'دستیار' } })
+      const aiCtx = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+      lr = await login(aiCtx, 'ainoatt', 'ai-pass-1')
+      const aiReply = await api(aiCtx, '/api/ai', { method: 'POST', data: { message: 'آمار امروز' } })
+      check('v1101-SEC: ابزار دستیار بدون مجوز تردد، داده نمی‌دهد', aiReply.status === 200 && String(aiReply.body?.reply ?? '').includes('دسترسی'), JSON.stringify(aiReply.body).slice(0, 100))
+      // v1.10.1: every AI tool is an attendance-data read at minimum — the
+      // scoped holder needs ai.use + attendance.view; the lookup itself is then
+      // bounded by the scope (out-of-scope name → «پیدا نشد», like a stranger)
+      const aiScoped = await api(superCtx, '/api/roles', { method: 'POST', data: { name: 'دستیار دامنه‌دار', slug: 'ai-scoped-test', permissions: ['ai.use', 'attendance.view'], scopeType: 'DEPARTMENTS', scopeDepartmentIds: [deptA] } })
+      await api(superCtx, '/api/users', { method: 'POST', data: { username: 'aiscoped', password: 'ai-pass-2', role: 'ai-scoped-test', fullName: 'دستیار دامنه' } })
+      const aiCtx2 = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+      lr = await login(aiCtx2, 'aiscoped', 'ai-pass-2')
+      const aiForeign = await api(aiCtx2, '/api/ai', { method: 'POST', data: { message: `گزارش ${outPerson1?.firstName ?? ''} ${outPerson1?.lastName ?? ''}` } })
+      check('v1101-SEC: دستیارِ دامنه‌دار نام خارج از دامنه را «پیدا نشد» می‌گیرد (بدون افشای وجود)', aiForeign.status === 200 && String(aiForeign.body?.reply ?? '').includes('پیدا نشد'), JSON.stringify(aiForeign.body).slice(0, 100))
+      void aiScoped
+      // 8) SMS: empty template rejected; role-based recipients expand honestly
+      const emptyTpl = await api(superCtx, '/api/sms/settings', { method: 'PUT', data: { settings: { sms_template_in: '' } } })
+      check('v1101-SMS: قالب خالی در تنظیمات رد می‌شود (۴۰۰)', emptyTpl.status === 400, String(emptyTpl.status))
+      const roleRecips = await api(superCtx, '/api/sms/recipients', { method: 'POST', data: { roleSlug: 'ADMIN', onIn: true, onOut: true, watchMode: 'SELF', watchIds: [], note: 'آزمون نقش' } })
+      check('v1101-SMS: گیرندگان بر پایهٔ نقش ساخته شدند (گسترش نقش)', roleRecips.status === 200 && (roleRecips.body?.created ?? 0) >= 1, JSON.stringify(roleRecips.body).slice(0, 100))
+      // 9) Ideal: PERSONNEL conflict resolution via the resolve API (audited)
+      const idealBefore = await api(superCtx, '/api/ideal')
+      const pConf = (idealBefore?.body?.personConflicts || [])[0]
+      if (pConf) {
+        const resolve = await api(superCtx, '/api/ideal/resolve', { method: 'POST', data: { personId: pConf.personId, decision: 'KEEP_LOCAL', note: 'تصمیم آزمون نهایی' } })
+        check('v1101-IDEAL: حل مغایرت پروندهٔ پرسنل موفق (KEEP_LOCAL)', resolve.status === 200 && resolve.body?.entity === 'PERSONNEL', `${resolve.status} ${JSON.stringify(resolve.body).slice(0, 80)}`)
+        const idealAfter = await api(superCtx, '/api/ideal')
+        check('v1101-IDEAL: مغایرت پرسنل پس از تصمیم بسته شد', (idealAfter?.body?.personConflicts || []).length === 0, String((idealAfter?.body?.personConflicts || []).length))
+        const logsV1101 = await api(superCtx, '/api/users')
+        const hasResolveAudit = (logsV1101?.body?.logs || []).some((l) => l.action === 'IDEAL_PERSONNEL_CONFLICT_RESOLVE')
+        check('v1101-IDEAL: تصمیم مدیر در دفتر حسابرسی ثبت شد', hasResolveAudit, 'audit row missing')
+      } else {
+        check('v1101-IDEAL: مغایرت پرسنل برای آزمون پیدا شد', false, 'no personConflict in fixture')
+      }
+      // 10) realtime ticket endpoint: an authenticated user gets a signed ticket
+      const ticket = await api(superCtx, '/api/realtime/ticket')
+      check('v1101-RT: کاربر واردشده بلیت اتاق‌های زمان-واقع امضا‌شده می‌گیرد', ticket.status === 200 && typeof ticket.body?.ticket === 'string' && ticket.body.ticket.length > 40 && (ticket.body.rooms ?? 0) >= 2, JSON.stringify(ticket.body).slice(0, 100))
+      const ticketAnon = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+      const anonTicket = await api(ticketAnon, '/api/realtime/ticket')
+      check('v1101-RT: کاربر ناشناس بلیت نمی‌گیرد (۴۰۱)', anonTicket.status === 401, String(anonTicket.status))
+      await ticketAnon.close()
+      // 11) attendance GET: total + truncated fields + leaveType include + anyFlag filter
+      const attAll = await api(editCtx, '/api/attendance?from=2026-12-01&to=2026-12-31')
+      const hasLeaveType = (attAll?.body?.records || []).some((x) => x.leaveType !== undefined)
+      check('v1101-API: کارکرد total/truncated برمی‌گرداند و leaveType همراه است', attAll.status === 200 && typeof attAll.body?.total === 'number' && typeof attAll.body?.truncated === 'boolean' && hasLeaveType, JSON.stringify({ total: attAll.body?.total, n: attAll.body?.records?.length }).slice(0, 80))
+      const attAny = await api(superCtx, '/api/attendance?from=2026-12-01&to=2026-12-31&anyFlag=1')
+      check('v1101-API: فیلتر «تأخیر یا تعجیل» فقط ردیف‌های دارای هرکدام', attAny.status === 200 && (attAny.body?.records || []).every((x) => (x.lateMinutes ?? 0) > 0 || (x.earlyLeaveMinutes ?? 0) > 0) && (attAny.body?.records || []).length > 0, `n=${(attAny.body?.records || []).length}`)
+      await superCtx.close(); await editCtx.close(); await tmpCtx.close(); await aiCtx.close(); await aiCtx2.close()
+    }
+
 
     /* ---------------- the COVERAGE MATRIX (§4 output) ---------------- */
     writeFileSync(`${OUT}/coverage-matrix.json`, JSON.stringify({ passed, failed, matrix, matrixAssertions }, null, 2))

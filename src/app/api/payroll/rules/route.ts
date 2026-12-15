@@ -92,6 +92,10 @@ export async function POST(req: NextRequest) {
         note: b.note !== undefined ? (b.note ? String(b.note) : null) : undefined,
         // an edit after approval puts the row back to DRAFT (re-review)
         status: 'DRAFT',
+        // v1.10.1 (final-audit §9-R2): a RE-ENTERED value gets a fresh
+        // retrieval date — "fetchedAt" must not go stale relative to the
+        // data it describes.
+        fetchedAt: new Date(),
         editedBy: user.username,
         editedAt: new Date(),
       },
@@ -114,6 +118,13 @@ export async function PUT(req: NextRequest) {
     if (!row) throw new ApiError(404, 'قانون یافت نشد')
 
     if (b.action === 'approve' || b.action === 'reject' || b.action === 'revert') {
+      // v1.10.1 (final-audit §9-R1): an APPROVE requires a NON-EMPTY source —
+      // the mission demands every annual figure be traceable to an official
+      // source (وزارت تعاون/تأمین اجتماعی/مالیاتی); an unsourced number can be
+      // REJECTED or kept DRAFT, but never becomes a "legal" APPROVED value.
+      if (b.action === 'approve' && !(row.source ?? '').trim()) {
+        throw new ApiError(400, 'تأیید قانون بدون ذکر منبع مجاز نیست — نشانی منبع رسمی را در فیلد «منبع» وارد کنید')
+      }
       const status = b.action === 'approve' ? 'APPROVED' : b.action === 'reject' ? 'REJECTED' : 'DRAFT'
       const updated = await db.payrollYearRule.update({
         where: { id: b.id },

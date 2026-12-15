@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { requirePerm } from '@/lib/rbac'
+import { requirePerm, can, resolveScope, auditSensitive, type AccessContext, type ScopeFilter } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { durationText, faDigits } from '@/lib/jalali'
 import { tehranTodayMarker, addDaysMarker, formatJalaliMarker, parseDayParam } from '@/lib/time'
@@ -10,8 +10,38 @@ interface ToolResult {
   summary: string
 }
 
+/** v1.10.1 (final-audit §6): the assistant's tools are DATA QUERIES/WITES like
+ * any other API — the acting user's ORG SCOPE + the relevant permission is
+ * enforced server-side per tool:
+ *   * read tools (absent_list, present_now, today_stats, person_report,
+ *     overtime_report, late_report) → ai.use + attendance.view, scope-bounded.
+ *   * leave_register (writes an APPROVED leave for another person) → ai.use +
+ *     leave.create_any + leave.approve, target person inside the scope,
+ *     fully audited. A scoped manager asking about an out-of-scope person gets
+ *     the same "پیدا نشد" as for a nonexistent one (no existence leak).
+ */
+interface ToolContext {
+  ctx: AccessContext
+  scope: ScopeFilter
+  userName: string
+}
+
+/** Person-id visibility filter for the assistant's queries. */
+function toolPersonWhere(scope: ScopeFilter): Record<string, unknown> {
+  if (scope.all) return {}
+  if (!scope.ids.size) return { id: '___NONE___' } // visibly empty, never a leak
+  return { id: { in: [...scope.ids] } }
+}
+
 /** Execute structured action from assistant */
-async function runAction(name: string, args: Record<string, unknown>, userName: string): Promise<ToolResult> {
+async function runAction(name: string, args: Record<string, unknown>, tc: ToolContext): Promise<ToolResult> {
+  const { ctx, scope, userName } = tc
+  if (ctx.roleSlug === undefined && !ctx.user) return { action: name, summary: 'ابتدا وارد شوید' } // unreachable guard
+  // v1.10.1: EVERY tool is an attendance-data read at minimum — ai.use alone
+  // (the old gate) leaked org-wide data to any custom role holding it.
+  if (!can(ctx, 'attendance.view')) {
+    return { action: name, summary: 'دسترسی مشاهدهٔ تردد لازم را ندارید' }
+  }
   // v1.6.0 (phase 1 stage 3): central module — tz-robust "today"/markers
   const today = tehranTodayMarker()
   const yesterday = addDaysMarker(today, -1)
@@ -32,7 +62,7 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
     const day = dayArg(yesterday)
     if (!day) return { action: 'absent_list', summary: 'قالب تاریخ نامعتبر است — YYYY-MM-DD یا ISO کامل با منطقهٔ زمانی' }
     const records = await db.dailyAttendance.findMany({
-      where: { date: day, status: 'ABSENT' },
+      where: { date: day, status: 'ABSENT', person: toolPersonWhere(scope) },
       include: { person: { select: { firstName: true, lastName: true } } },
     })
     const names = records.map((r) => `${r.person.firstName} ${r.person.lastName}`).join('، ')
@@ -41,7 +71,7 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
 
   if (name === 'present_now') {
     const records = await db.dailyAttendance.findMany({
-      where: { date: today, status: { in: ['PRESENT', 'INCOMPLETE'] } },
+      where: { date: today, status: { in: ['PRESENT', 'INCOMPLETE'] }, person: toolPersonWhere(scope) },
       include: { person: { select: { firstName: true, lastName: true } } },
     })
     const names = records.map((r) => `${r.person.firstName} ${r.person.lastName}`).join('، ')
@@ -49,12 +79,13 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
   }
 
   if (name === 'today_stats') {
+    const personWhere = toolPersonWhere(scope)
     const [present, absent, late, leave, ot] = await Promise.all([
-      db.dailyAttendance.count({ where: { date: today, status: 'PRESENT' } }),
-      db.dailyAttendance.count({ where: { date: today, status: 'ABSENT' } }),
-      db.dailyAttendance.count({ where: { date: today, lateMinutes: { gt: 0 } } }),
-      db.dailyAttendance.count({ where: { date: today, status: 'LEAVE' } }),
-      db.dailyAttendance.aggregate({ where: { date: today }, _sum: { overtimeMinutes: true } }),
+      db.dailyAttendance.count({ where: { date: today, status: 'PRESENT', person: personWhere } }),
+      db.dailyAttendance.count({ where: { date: today, status: 'ABSENT', person: personWhere } }),
+      db.dailyAttendance.count({ where: { date: today, lateMinutes: { gt: 0 }, person: personWhere } }),
+      db.dailyAttendance.count({ where: { date: today, status: 'LEAVE', person: personWhere } }),
+      db.dailyAttendance.aggregate({ where: { date: today, person: personWhere }, _sum: { overtimeMinutes: true } }),
     ])
     return {
       action: 'today_stats',
@@ -65,7 +96,7 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
   if (name === 'person_report') {
     const q = String(args.name || '')
     const persons = await db.personnel.findMany({
-      where: { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { personnelCode: { contains: q } }] },
+      where: { AND: [toolPersonWhere(scope), { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { personnelCode: { contains: q } }] }] },
       take: 1,
     })
     if (!persons.length) return { action: 'person_report', summary: `شخصی به نام «${q}» پیدا نشد` }
@@ -82,9 +113,15 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
   }
 
   if (name === 'leave_register') {
+    // v1.10.1 (final-audit §6): this tool WRITES an APPROVED leave for another
+    // person — it now needs the SAME permissions the leave API needs and the
+    // target person must be inside the acting user's scope. Fully audited.
+    if (!can(ctx, 'leave.create_any') || !can(ctx, 'leave.approve')) {
+      return { action: 'leave_register', summary: 'دسترسی ثبت/تأیید مرخصی برای دیگران را ندارید' }
+    }
     const q = String(args.name || '')
     const persons = await db.personnel.findMany({
-      where: { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { personnelCode: { contains: q } }] },
+      where: { AND: [toolPersonWhere(scope), { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { personnelCode: { contains: q } }] }] },
       take: 1,
     })
     if (!persons.length) return { action: 'leave_register', summary: `شخصی به نام «${q}» پیدا نشد` }
@@ -104,14 +141,20 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
         approverId: 'assistant', decidedAt: new Date(),
       },
     })
-    return { action: 'leave_register', summary: `مرخصی ${days} روزه برای ${p.firstName} ${p.lastName} از ${jFa(startDay)} ثبت شد.` }
+    await auditSensitive({
+      userId: ctx.user.id, action: 'LEAVE_CREATE', entity: 'LeaveRequest', entityId: req.id,
+      new: { personId: p.id, days, leaveType: lt.name, status: 'APPROVED' },
+      reason: `ثبت مرخصی از طریق دستیار هوشمند توسط ${userName}`,
+      source: 'AI',
+    })
+    return { action: 'leave_register', summary: `مرخصی ${faDigits(days)} روزه برای ${p.firstName} ${p.lastName} از ${jFa(startDay)} ثبت شد.` }
   }
 
   if (name === 'overtime_report') {
     const day = dayArg(yesterday)
     if (!day) return { action: 'overtime_report', summary: 'قالب تاریخ نامعتبر است — YYYY-MM-DD یا ISO کامل با منطقهٔ زمانی' }
     const records = await db.dailyAttendance.findMany({
-      where: { date: day, overtimeMinutes: { gt: 0 } },
+      where: { date: day, overtimeMinutes: { gt: 0 }, person: toolPersonWhere(scope) },
       include: { person: { select: { firstName: true, lastName: true } } },
       orderBy: { overtimeMinutes: 'desc' },
       take: 10,
@@ -124,7 +167,7 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
     const day = dayArg(yesterday)
     if (!day) return { action: 'late_report', summary: 'قالب تاریخ نامعتبر است — YYYY-MM-DD یا ISO کامل با منطقهٔ زمانی' }
     const records = await db.dailyAttendance.findMany({
-      where: { date: day, lateMinutes: { gt: 0 } },
+      where: { date: day, lateMinutes: { gt: 0 }, person: toolPersonWhere(scope) },
       include: { person: { select: { firstName: true, lastName: true } } },
       orderBy: { lateMinutes: 'desc' },
       take: 10,
@@ -137,43 +180,43 @@ async function runAction(name: string, args: Record<string, unknown>, userName: 
 }
 
 /** Rule-based Persian command parsing fallback */
-async function ruleBasedReply(message: string, userName: string): Promise<{ reply: string; result?: ToolResult }> {
+async function ruleBasedReply(message: string, tc: ToolContext): Promise<{ reply: string; result?: ToolResult }> {
   const msg = message.replace(/\u200c/g, ' ').trim()
   const numMatch = msg.match(/(\d+)\s*(روز|ساعت)/)
   const num = numMatch ? Number(numMatch[1]) : 1
 
   if (/غایب|غیبت/.test(msg)) {
-    const r = await runAction('absent_list', {}, userName)
+    const r = await runAction('absent_list', {}, tc)
     return { reply: r.summary, result: r }
   }
   if (/حاضر/.test(msg) && /الان|امروز|کنون/.test(msg)) {
-    const r = await runAction('present_now', {}, userName)
+    const r = await runAction('present_now', {}, tc)
     return { reply: r.summary, result: r }
   }
   if (/آمار|خلاصه|وضعیت امروز/.test(msg)) {
-    const r = await runAction('today_stats', {}, userName)
+    const r = await runAction('today_stats', {}, tc)
     return { reply: r.summary, result: r }
   }
   if (/اضافه.?کاری/.test(msg)) {
-    const r = await runAction('overtime_report', {}, userName)
+    const r = await runAction('overtime_report', {}, tc)
     return { reply: r.summary, result: r }
   }
   if (/تاخیر|تأخیر/.test(msg)) {
-    const r = await runAction('late_report', {}, userName)
+    const r = await runAction('late_report', {}, tc)
     return { reply: r.summary, result: r }
   }
   if (/مرخصی/.test(msg)) {
     const nameMatch = msg.match(/برای\s+(.+?)(\s+از|\s*$)/)
     const name = nameMatch ? nameMatch[1] : ''
     if (name) {
-      const r = await runAction('leave_register', { name, days: num }, userName)
+      const r = await runAction('leave_register', { name, days: num }, tc)
       return { reply: r.summary, result: r }
     }
     return { reply: 'برای ثبت مرخصی بنویسید: «مرخصی ۲ روز برای [نام پرسنل]»' }
   }
   const personMatch = msg.match(/^(?:گزارش|وضعیت)\s+(.+?)(?:\s+(?:دیروز|امروز))?$/)
   if (personMatch) {
-    const r = await runAction('person_report', { name: personMatch[1] }, userName)
+    const r = await runAction('person_report', { name: personMatch[1] }, tc)
     return { reply: r.summary, result: r }
   }
   return {
@@ -197,7 +240,9 @@ const SYSTEM_PROMPT = `شما «دستیار حضور+» هستید؛ دستیا
 
 export async function POST(req: NextRequest) {
   try {
-    const user = (await requirePerm('ai.use')).user
+    const ctx = await requirePerm('ai.use')
+    const scope = await resolveScope(ctx)
+    const tc: ToolContext = { ctx, scope, userName: ctx.user.fullName }
     const { message } = await req.json()
     if (!message?.trim()) return NextResponse.json({ error: 'پیام خالی است' }, { status: 400 })
 
@@ -220,7 +265,7 @@ export async function POST(req: NextRequest) {
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0])
         if (parsed.action && parsed.action !== 'none') {
-          result = await runAction(parsed.action, parsed.args ?? {}, user.fullName)
+          result = await runAction(parsed.action, parsed.args ?? {}, tc)
         }
         const narrative = String(parsed.narrative || '').trim()
         if (result?.summary && (!narrative || narrative.length < 8 || narrative.includes('در حال') || narrative.includes('...'))) {
@@ -232,12 +277,12 @@ export async function POST(req: NextRequest) {
         }
         engine = 'ai'
       } else {
-        const rb = await ruleBasedReply(String(message), user.fullName)
+        const rb = await ruleBasedReply(String(message), tc)
         reply = rb.reply
         result = rb.result
       }
     } catch {
-      const rb = await ruleBasedReply(String(message), user.fullName)
+      const rb = await ruleBasedReply(String(message), tc)
       reply = rb.reply
       result = rb.result
       engine = 'rules'

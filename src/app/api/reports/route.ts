@@ -6,6 +6,7 @@ import { requirePerm, can, resolveScope } from '@/lib/rbac'
 import { parseDayParam, tehranDayRangeInstantWindow, markerKey, formatJalaliMarker } from '@/lib/time'
 import { dayDisplayStatus, ENGINE_STATUS_FA, DIRECTION_FA, type DayDisplayStatus } from '@/lib/day-status'
 import { buildReportWorkbook, jalaliRangeLabel, xlsxResponse } from '@/lib/report-export'
+import { faDigits } from '@/lib/jalali'
 
 /**
  * v1.10.0 (§2 + §5 + §8) — reports.
@@ -55,21 +56,29 @@ export async function GET(req: NextRequest) {
 
     // v1.9.3 (8): PAYROLL report — per-run lines + comparison with the
     // previous period. payroll.view permission (salary data).
+    // v1.10.1 (final-audit §6): ORG SCOPE enforced — a scoped viewer sees ONLY
+    // their subset's lines/amendments/totals (salary data never leaves the
+    // authorized circle; a run with nothing visible is indistinguishable
+    // from "no run").
     if (type === 'payroll') {
       await requirePerm('payroll.view')
       const runId = sp.get('runId') || ''
       const run = runId
         ? await db.payrollRun.findUnique({ where: { id: runId } })
         : await db.payrollRun.findFirst({ orderBy: [{ jYear: 'desc' }, { jMonth: 'desc' }] })
-      if (!run) return NextResponse.json({ type, run: null, lines: [], previous: null })
-      const lines = await db.payrollLine.findMany({
-        where: { runId: run.id },
+      if (!run) return NextResponse.json({ type, run: null, lines: [], previous: null, scopeLimited: !scope.all })
+      const payScopeWhere = scope.all ? {} : (!scope.ids.size ? { id: '___NONE___' } : { id: { in: [...scope.ids] } })
+      const lines = (await db.payrollLine.findMany({
+        where: { runId: run.id, personnel: payScopeWhere },
         include: { personnel: { select: { personnelCode: true, firstName: true, lastName: true, department: { select: { name: true } } } } },
         orderBy: { personnel: { personnelCode: 'asc' } },
-      })
+      }))
+      if (!scope.all && !lines.length) {
+        return NextResponse.json({ type, run: null, lines: [], previous: null, scopeLimited: true })
+      }
       // v1.10.0 (§3): amendments are visible rows — never silently merged
       const amendments = await db.payrollAmendment.findMany({
-        where: { runId: run.id },
+        where: { runId: run.id, personnel: payScopeWhere },
         include: { personnel: { select: { personnelCode: true } } },
         orderBy: { createdAt: 'asc' },
       })
@@ -110,15 +119,21 @@ export async function GET(req: NextRequest) {
           delta: prev ? l.netPay - prev.netPay : null,
         }
       })
+      // v1.10.1 (§6): previous-period comparison is scope-bounded too — an
+      // out-of-scope person's old salary must not appear in ANY aggregate.
+      const prevTotals = prevRun
+        ? prevLines.filter((l) => scope.all || scope.ids.has(l.personnelId)).reduce((s, l) => s + l.netPay, 0)
+        : null
       return NextResponse.json({
         type, run: { id: run.id, jYear: run.jYear, jMonth: run.jMonth, status: run.status, finalizedAt: run.finalizedAt },
+        scopeLimited: !scope.all,
         lines: rows,
         totals: {
           gross: rows.reduce((s, r) => s + r.grossEarnings, 0),
           deductions: rows.reduce((s, r) => s + r.totalDeductions, 0),
           net: rows.reduce((s, r) => s + r.netPay, 0),
           effectiveNet: rows.reduce((s, r) => s + r.effectiveNetPay, 0),
-          prevNet: prevRun ? prevLines.reduce((s, l) => s + l.netPay, 0) : null,
+          prevNet: prevTotals,
         },
       })
     }
@@ -331,8 +346,10 @@ function exportAttendanceXlsx(
         department: r.department,
         shift: r.shift,
         status: DAY_DISPLAY_FA[displayStatus],
-        firstIn: r.firstIn ? formatTehranTime(new Date(r.firstIn as string)) : '—',
-        lastOut: r.lastOut ? formatTehranTime(new Date(r.lastOut as string)) : '—',
+        // v1.10.1 (§3): Persian digits for times too (the date column already
+        // was fa — the times leaked Latin digits "08:32")
+        firstIn: r.firstIn ? faDigits(formatTehranTime(new Date(r.firstIn as string))) : '—',
+        lastOut: r.lastOut ? faDigits(formatTehranTime(new Date(r.lastOut as string))) : '—',
         workedHours: Math.round(Number(r.workedMinutes ?? 0) / 6) / 10,
         lateMinutes: Number(r.lateMinutes ?? 0),
         earlyLeaveMinutes: Number(r.earlyLeaveMinutes ?? 0),
@@ -373,10 +390,11 @@ function exportAttendanceXlsx(
       rows: body,
       statusOf: (r) => String(r.__status ?? ''),
       summaryRows: [
-        { label: 'مجموع ساعت کارکرد', value: String(Math.round(body.reduce((s, r) => s + Number(r.workedHours), 0) * 10) / 10) },
-        { label: 'مجموع دقایق تأخیر', value: String(body.reduce((s, r) => s + Number(r.lateMinutes), 0)) },
-        { label: 'مجموع دقایق تعجیل', value: String(body.reduce((s, r) => s + Number(r.earlyLeaveMinutes), 0)) },
-        { label: 'مجموع ساعت اضافه‌کاری', value: String(Math.round(body.reduce((s, r) => s + Number(r.overtimeHours), 0) * 10) / 10) },
+        // v1.10.1 (§3): Persian digits in every visible summary value
+        { label: 'مجموع ساعت کارکرد', value: faDigits(String(Math.round(body.reduce((s, r) => s + Number(r.workedHours), 0) * 10) / 10)) },
+        { label: 'مجموع دقایق تأخیر', value: faDigits(String(body.reduce((s, r) => s + Number(r.lateMinutes), 0))) },
+        { label: 'مجموع دقایق تعجیل', value: faDigits(String(body.reduce((s, r) => s + Number(r.earlyLeaveMinutes), 0))) },
+        { label: 'مجموع ساعت اضافه‌کاری', value: faDigits(String(Math.round(body.reduce((s, r) => s + Number(r.overtimeHours), 0) * 10) / 10)) },
       ],
       notes: [
         'زمان‌ها بر پایهٔ منطقهٔ زمانی تهران است.',
@@ -437,9 +455,17 @@ function exportXlsx(
       ],
       rows: summaryRows,
       statusOf: () => null,
+      // v1.10.1 (§3): the summary report paints its meaningful cell — a person
+      // with absence days gets the UI's ABSENT red on the غیبت cell, so the
+      // legend sheet's colors actually appear in this workbook too.
+      cellFill: (r, key) => (key === 'absentDays' && Number(r.absentDays) > 0 ? 'FFFDE5E5' : null),
       summaryRows: [
-        { label: 'تعداد پرسنل', value: String(persons.length) },
-        { label: 'مجموع ساعت کارکرد', value: String(Math.round(summaryRows.reduce((s, r) => s + r.workedHours, 0) * 10) / 10) },
+        // v1.10.1 (§3): Persian digits in every visible summary value
+        { label: 'تعداد پرسنل', value: faDigits(String(persons.length)) },
+        { label: 'مجموع ساعت کارکرد', value: faDigits(String(Math.round(summaryRows.reduce((s, r) => s + r.workedHours, 0) * 10) / 10)) },
+      ],
+      notes: [
+        'سلول «روزهای غیبت» برای افراد دارای غیبت با رنگ قرمزِ وضعیت غیبت رنگ می‌شود (مطابق راهنمای رنگ‌ها).',
       ],
     })
     return xlsxResponse(buf, `hozorplus-report-${type}.xlsx`)

@@ -1,6 +1,6 @@
 {
   "name": "hozorplus",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "description": "حضور+ — سیستم جامع مدیریت حضور و غیاب (HozorPlus web attendance management system)",
   "private": true,
   "scripts": {
@@ -14,7 +14,7 @@
     "test:raw": "tsx scripts/test-raw-import.ts",
     "test:raw:concurrency-worker": "tsx scripts/test-concurrent-import-worker.ts",
     "secrets:protect": "tsx scripts/protect-device-secrets.ts",
-    "db:push": "prisma db push --accept-data-loss",
+    "db:push": "prisma db push",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:reset": "prisma migrate reset",

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -162,6 +162,17 @@ interface IdealStatusRes {
     externalId: string
     personName: string
     idealValue: { status?: string; start?: string; end?: string; reason?: string | null }
+    /** v1.10.1 (final-audit §10-item14): the LOCAL side rides along — the
+     *  decision is made with both values on screen. */
+    localValue?: { status?: string; startDateTime?: string; endDateTime?: string; durationMinutes?: number; leaveType?: string | null; deleted?: boolean; note?: string } | null
+  }>
+  /** v1.10.1 (final-audit §10-item16): open PERSONNEL mapping conflicts. */
+  personConflicts?: Array<{
+    id: string
+    personId: string
+    personName: string
+    localValue: { firstName: string; lastName: string }
+    idealValue: { name: string }
   }>
 }
 
@@ -459,6 +470,8 @@ function HistoryTab() {
   const [read, setRead] = useState('') // '' | '1' | '0'
   const [from, setFrom] = useState('') // Gregorian day key (JalaliDatePicker contract)
   const [to, setTo] = useState('')
+  // v1.10.1 (final-audit §7-item5): RECIPIENT filter (username — wide mode only)
+  const [recipient, setRecipient] = useState('')
   const [page, setPage] = useState(1)
   const pageSize = 25
   const [items, setItems] = useState<HistoryRow[]>([])
@@ -479,6 +492,8 @@ function HistoryTab() {
       if (read) params.set('read', read)
       if (from) params.set('from', from)
       if (to) params.set('to', to)
+      // v1.10.1 (§7-item5): the recipient filter rides on the same request
+      if (wide && recipient.trim()) params.set('username', recipient.trim())
       params.set('page', String(page))
       params.set('pageSize', String(pageSize))
       const r = await api<{ items: HistoryRow[]; total: number; page: number; pageSize: number; wide: boolean }>(`/api/notifications/history?${params.toString()}`)
@@ -494,15 +509,15 @@ function HistoryTab() {
 
   // text search debounced; filters & pagination reload (almost) immediately
   useEffect(() => {
-    const t = setTimeout(load, q ? 350 : 0)
+    const t = setTimeout(load, q || recipient ? 350 : 0)
     return () => clearTimeout(t)
-  }, [q, type, source, read, from, to, page])
+  }, [q, type, source, read, from, to, recipient, page])
 
   const pages = Math.max(1, Math.ceil(total / pageSize))
-  const hasFilter = !!(q || type || source || read || from || to)
+  const hasFilter = !!(q || type || source || read || from || to || recipient)
 
   const resetFilters = () => {
-    setQ(''); setType(''); setSource(''); setRead(''); setFrom(''); setTo('')
+    setQ(''); setType(''); setSource(''); setRead(''); setFrom(''); setTo(''); setRecipient('')
     setPage(1)
   }
 
@@ -551,6 +566,15 @@ function HistoryTab() {
               </SelectContent>
             </Select>
           </div>
+          {/* v1.10.1 (final-audit §7-item5): RECIPIENT filter — required by the
+              mission (filter by recipient), rendered in wide mode (the personal
+              view is by definition only the viewer's own rows). */}
+          {wide && (
+            <div className="space-y-1.5 w-40">
+              <Label className="text-xs">گیرنده (نام کاربری)</Label>
+              <Input value={recipient} onChange={(e) => changeFilter(() => setRecipient(e.target.value))} placeholder="مثلاً admin" />
+            </div>
+          )}
           <div className="space-y-1.5 w-40">
             <Label className="text-xs">از تاریخ</Label>
             <JalaliDatePicker value={from} onChange={(v) => changeFilter(() => setFrom(v))} />
@@ -1481,10 +1505,15 @@ function CalendarTab() {
   useEffect(() => { loadStatus() }, [])
   useEffect(() => { if (year) loadYear(year) }, [year])
 
-  const runSync = async () => {
+  const runSync = async (onlyYear?: number) => {
+    // guard: the main button calls runSync() with no argument — anything that
+    // is not a real year number (a stray event object) is ignored.
+    const yearNum = typeof onlyYear === 'number' && Number.isFinite(onlyYear) ? onlyYear : undefined
     setSyncing(true)
     try {
-      const r = await api<{ ok: boolean; results: Array<{ jYear: number; holidays: { status: string; added: number; updated: number; removed: number; skippedManual: number; changed: boolean; error?: string }; occasions: { status: string; failedMonths: number; failedMonthNumbers?: number[]; error?: string } }> }>('/api/calendar/sync', { method: 'POST', body: JSON.stringify({}) })
+      // v1.10.1 (§4-item8): no argument = current+next year (the documented
+      // default); a year argument re-fetches EXACTLY that year on demand.
+      const r = await api<{ ok: boolean; results: Array<{ jYear: number; holidays: { status: string; added: number; updated: number; removed: number; skippedManual: number; changed: boolean; error?: string }; occasions: { status: string; failedMonths: number; failedMonthNumbers?: number[]; error?: string } }> }>('/api/calendar/sync', { method: 'POST', body: JSON.stringify(yearNum ? { years: [yearNum] } : {}) })
       const parts = r.results.map((res) => {
         const h = res.holidays.status === 'SUCCESS'
           ? `سال ${res.jYear}: تعطیلات ${SYNC_STATUS_FA[res.holidays.status]} (${faDigits(res.holidays.added)} جدید، ${faDigits(res.holidays.updated)} تغییر)${res.holidays.skippedManual ? `، ${faDigits(res.holidays.skippedManual)} ردیف دستی محافظت‌شده` : ''}`
@@ -1591,7 +1620,7 @@ function CalendarTab() {
                   <Switch checked={st.autoRefresh} onCheckedChange={toggleAuto} />
                   <span>به‌روزرسانی دوره‌ای (هر هفته، سال جاری و بعد)</span>
                 </div>
-                <Button variant="outline" size="sm" onClick={runSync} disabled={syncing} className="gap-1.5">
+                <Button variant="outline" size="sm" onClick={() => runSync()} disabled={syncing} className="gap-1.5">
                   {syncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} دریافت دستی / به‌روزرسانی
                 </Button>
               </div>
@@ -1601,14 +1630,14 @@ function CalendarTab() {
                 <div className="border-t pt-3 space-y-2">
                   <div className="text-sm font-medium">سال‌های موجود</div>
                   <Table>
-                    <TableHeader><TableRow><TableHead>سال</TableHead><TableHead>تعطیلات</TableHead><TableHead>مناسبت‌ها</TableHead><TableHead>آخرین به‌روزرسانی</TableHead><TableHead>وضعیت</TableHead></TableRow></TableHeader>
+                    <TableHeader><TableRow><TableHead>سال</TableHead><TableHead>تعطیلات</TableHead><TableHead>مناسبت‌ها</TableHead><TableHead>آخرین به‌روزرسانی</TableHead><TableHead>وضعیت تعطیلات</TableHead><TableHead>وضعیت مناسبت‌ها</TableHead><TableHead>دریافت این سال</TableHead></TableRow></TableHeader>
                     <TableBody>
                       {st.years.map((y) => (
                         <TableRow key={y.jYear}>
                           <TableCell className="font-medium text-sm">{faDigits(y.jYear)}</TableCell>
                           <TableCell className="text-xs">{faDigits(y.holidayCount)} روز</TableCell>
                           <TableCell className="text-xs">{faDigits(y.occasionCount)}</TableCell>
-                          <TableCell className="text-xs" dir="ltr">{fmtSyncTime(y.holidaysSync?.finishedAt ?? null)}</TableCell>
+                          <TableCell className="text-xs" dir="ltr">{fmtSyncTime(y.holidaysSync?.finishedAt ?? y.occasionsSync?.finishedAt ?? null)}</TableCell>
                           <TableCell>
                             <span className={`px-2 py-0.5 rounded-full text-[11px] ${y.holidaysSync?.status === 'SUCCESS' ? 'bg-emerald-100 text-emerald-800' : y.holidaysSync?.status === 'PARTIAL' ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>
                               {SYNC_STATUS_FA[y.holidaysSync?.status ?? ''] ?? '—'}
@@ -1616,13 +1645,34 @@ function CalendarTab() {
                             {y.holidaysSync?.changed && <span className="text-[10px] text-amber-600 block mt-0.5">دادهٔ منبع تغییر کرده</span>}
                             {y.holidaysSync?.skippedManual ? <span className="text-[10px] text-muted-foreground block mt-0.5">{faDigits(y.holidaysSync.skippedManual)} ردیف دستی محافظت شده</span> : null}
                           </TableCell>
+                          {/* v1.10.1 (final-audit §4-item9): the occasions sync
+                              status/error is RENDERED — a PARTIAL/FAILED occasions
+                              sync is no longer invisible in the persistent view. */}
+                          <TableCell>
+                            {y.occasionsSync ? (
+                              <>
+                                <span className={`px-2 py-0.5 rounded-full text-[11px] ${y.occasionsSync.status === 'SUCCESS' ? 'bg-emerald-100 text-emerald-800' : y.occasionsSync.status === 'PARTIAL' ? 'bg-amber-100 text-amber-800' : 'bg-red-100 text-red-800'}`}>
+                                  {SYNC_STATUS_FA[y.occasionsSync.status] ?? y.occasionsSync.status}
+                                </span>
+                                {y.occasionsSync.error && <span className="text-[10px] text-red-600 block mt-0.5" title={y.occasionsSync.error}>{y.occasionsSync.error.slice(0, 60)}</span>}
+                              </>
+                            ) : <span className="text-xs text-muted-foreground">—</span>}
+                          </TableCell>
+                          {/* v1.10.1 (final-audit §4-item8): per-year MANUAL FETCH — the
+                              API always supported {years:[…]}; now the admin can
+                              re-fetch exactly the SELECTED year (e.g. after a source
+                              correction) instead of only current+next. */}
+                          <TableCell>
+                            <Button variant="outline" size="sm" className="h-7 text-[11px]" disabled={syncing} onClick={() => runSync(y.jYear)}>دریافت</Button>
+                          </TableCell>
                         </TableRow>
                       ))}
                     </TableBody>
                   </Table>
-                  {st.years.some((y) => y.holidaysSync?.error) && (
+                  {(st.years.some((y) => y.holidaysSync?.error) || st.years.some((y) => y.occasionsSync?.error)) && (
                     <div className="text-[11px] text-muted-foreground leading-5">
-                      {st.years.filter((y) => y.holidaysSync?.error).map((y) => <div key={y.jYear}>سال {faDigits(y.jYear)}: {y.holidaysSync?.error}</div>)}
+                      {st.years.filter((y) => y.holidaysSync?.error).map((y) => <div key={`h${y.jYear}`}>سال {faDigits(y.jYear)} (تعطیلات): {y.holidaysSync?.error}</div>)}
+                      {st.years.filter((y) => y.occasionsSync?.error).map((y) => <div key={`o${y.jYear}`}>سال {faDigits(y.jYear)} (مناسبت‌ها): {y.occasionsSync?.error}</div>)}
                     </div>
                   )}
                 </div>
@@ -1767,6 +1817,9 @@ interface SmsOutboxRow {
   id: string; phone: string; body: string; direction: string; status: string
   attempts: number; maxAttempts: number; nextAttemptAt?: string | null
   providerMessageId?: string | null; error?: string | null; createdAt: string; sentAt?: string | null
+  /** v1.10.1 (final-audit §5-item18): the SUBJECT person (who the punch was
+   *  about) — the API already returned it; the UI simply dropped it. */
+  person?: { firstName: string; lastName: string; personnelCode: string } | null
 }
 
 const SMS_STATUS_FA: Record<string, string> = { PENDING: 'در صف', SENT: 'ارسال‌شده', FAILED: 'ناموفق', SKIPPED: 'ردشده' }
@@ -1892,11 +1945,23 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
   }
 
   /* ---- recipients CRUD ---- */
+  // v1.10.1 (final-audit §5-item7): role-based creation — one recipient row
+  // per ACTIVE user of the chosen role (server expands; each user maintains
+  // their own phone numbers afterwards).
+  const [rRoleMode, setRRoleMode] = useState(false)
+  const [rRole, setRRole] = useState('')
+  const bootRoles = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const u of boot.users) m.set(u.role, (m.get(u.role) ?? 0) + 1)
+    return [...m.entries()].map(([slug, n]) => ({ slug, n }))
+  }, [boot.users])
 
   const openRecipientNew = () => {
     setREditing(null)
     setRForm({ userId: '', phones: [], onIn: true, onOut: true, watchMode: 'SELF', watchIds: [], note: '' })
     setPhoneDraft('')
+    setRRoleMode(false)
+    setRRole('')
     setROpen(true)
   }
 
@@ -1929,12 +1994,40 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
   }
 
   const saveRecipient = async () => {
-    if (!rForm.phones.length) { toast({ title: 'حداقل یک شمارهٔ موبایل معتبر لازم است (09xxxxxxxxx)', variant: 'destructive' }); return }
+    // v1.10.1 (§5-item7): phones are NOT required in role mode (each expanded
+    // user fills their own numbers on their row) — the guard below only
+    // applies to the single-user/legacy path.
+    const roleModeActive = rRoleMode && !rEditing && !!rRole
+    if (!roleModeActive && !rForm.phones.length) { toast({ title: 'حداقل یک شمارهٔ موبایل معتبر لازم است (09xxxxxxxxx)', variant: 'destructive' }); return }
+    if (roleModeActive && !rRole) { toast({ title: 'نقش را انتخاب کنید', variant: 'destructive' }); return }
     if (!rForm.onIn && !rForm.onOut) { toast({ title: 'حداقل یکی از رویدادهای ورود یا خروج باید انتخاب شود', variant: 'destructive' }); return }
     if (rForm.watchMode === 'DEPARTMENTS' && !rForm.watchIds.length) { toast({ title: 'برای دامنهٔ بخش‌ها باید دست‌کم یک بخش انتخاب شود', variant: 'destructive' }); return }
     if (rForm.watchMode === 'PERSONS' && !rForm.watchIds.length) { toast({ title: 'برای دامنهٔ اشخاص باید دست‌کم یک پرسنل انتخاب شود', variant: 'destructive' }); return }
     setRBusy(true)
     try {
+      // v1.10.1 (§5-item7): ROLE mode — the server expands the role to one row
+      // per active user; phones are NOT required here (each user fills their
+      // own numbers on their row).
+      if (rRoleMode && !rEditing && rRole) {
+        const r = await api<{ ok: boolean; created: number; skippedExisting: number; skippedScope: number }>('/api/sms/recipients', {
+          method: 'POST',
+          body: JSON.stringify({
+            roleSlug: rRole,
+            onIn: rForm.onIn,
+            onOut: rForm.onOut,
+            watchMode: rForm.watchMode,
+            watchIds: rForm.watchIds,
+            note: rForm.note.trim() || null,
+          }),
+        })
+        setROpen(false)
+        loadRecipients()
+        toast({
+          title: 'گیرندگان نقش ساخته شدند',
+          description: `${faDigits(r.created)} کاربر اضافه شد${r.skippedExisting ? `، ${faDigits(r.skippedExisting)} از قبل گیرنده بودند` : ''}${r.skippedScope ? `، ${faDigits(r.skippedScope)} به‌دلیل دامنهٔ سازمانی محدود رد شدند` : ''} — هر کاربر شمارهٔ خودش را در ردیفش وارد می‌کند.`,
+        })
+        return
+      }
       const payload = {
         userId: rForm.userId || null,
         phones: rForm.phones,
@@ -2184,6 +2277,26 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
         <DialogContent dir="rtl" className="max-w-lg max-h-[85vh] overflow-y-auto">
           <DialogHeader><DialogTitle>{rEditing ? 'ویرایش دریافت‌کننده' : 'دریافت‌کنندهٔ جدید'}</DialogTitle></DialogHeader>
           <div className="space-y-3">
+            {/* v1.10.1 (final-audit §5-item7): recipient = a USER *or a whole
+                ROLE* (expanded server-side, interlocked with each user's scope). */}
+            {!rEditing && (
+              <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 p-2 text-xs">
+                <label className="flex items-center gap-1.5 cursor-pointer font-medium">
+                  <Checkbox checked={rRoleMode} onCheckedChange={(v) => { setRRoleMode(!!v); if (!v) setRRole('') }} />
+                  ایجاد برای همهٔ کاربران یک نقش
+                </label>
+                {rRoleMode && (
+                  <Select value={rRole} onValueChange={setRRole}>
+                    <SelectTrigger className="w-48"><SelectValue placeholder="انتخاب نقش…" /></SelectTrigger>
+                    <SelectContent>
+                      {bootRoles.map(({ slug, n }) => <SelectItem key={slug} value={slug}>{`${slug} (${faDigits(n)} کاربر)`}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                )}
+                {rRoleMode && <span className="text-[10px] text-muted-foreground">به‌جای یک کاربر، برای همهٔ کاربران فعال این نقش یک ردیف گیرنده ساخته می‌شود؛ هر کاربر شمارهٔ خودش را وارد می‌کند.</span>}
+              </div>
+            )}
+            {!rRoleMode && (
             <div className="space-y-1.5">
               <Label>کاربر گیرنده</Label>
               <Select value={rForm.userId || 'none'} onValueChange={(v) => setRForm({ ...rForm, userId: v === 'none' ? '' : v })}>
@@ -2195,8 +2308,9 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
               </Select>
               {boot.users.length === 0 && <p className="text-[10px] text-muted-foreground">فهرست کامل کاربران نیازمند مجوز users.view است — می‌توانید بدون کاربر هم ذخیره کنید.</p>}
             </div>
+            )}
             <div className="space-y-1.5">
-              <Label>شماره‌های موبایل *</Label>
+              <Label>{rRoleMode ? 'شماره‌های موبایل (برای نقش لازم نیست — هر کاربر شمارهٔ خودش را وارد می‌کند)' : 'شماره‌های موبایل *'}</Label>
               <div className="flex gap-2">
                 <Input dir="ltr" value={phoneDraft} onChange={(e) => setPhoneDraft(e.target.value.replace(/[^\d]/g, ''))} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addPhone() } }} placeholder="09xxxxxxxxx" />
                 <Button type="button" variant="outline" onClick={addPhone} className="gap-1 shrink-0"><Plus className="h-4 w-4" /> افزودن</Button>
@@ -2302,13 +2416,20 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
           <div className="max-h-96 overflow-auto">
             <Table>
               <TableHeader className="sticky top-0 bg-background z-10">
-                <TableRow><TableHead>تاریخ</TableHead><TableHead>شماره</TableHead><TableHead>جهت</TableHead><TableHead>متن</TableHead><TableHead>وضعیت</TableHead><TableHead>تلاش‌ها</TableHead><TableHead className="hidden md:table-cell">خطا</TableHead><TableHead /></TableRow>
+                <TableRow><TableHead>تاریخ</TableHead><TableHead>شماره</TableHead><TableHead>گیرنده</TableHead><TableHead>جهت</TableHead><TableHead>متن</TableHead><TableHead>وضعیت</TableHead><TableHead>تلاش‌ها</TableHead><TableHead className="hidden md:table-cell">خطا</TableHead><TableHead /></TableRow>
               </TableHeader>
               <TableBody>
                 {outbox.map((m) => (
                   <TableRow key={m.id}>
                     <TableCell className="text-xs whitespace-nowrap" dir="ltr">{faTime(m.createdAt)}</TableCell>
                     <TableCell dir="ltr" className="text-xs font-mono">{m.phone}</TableCell>
+                    {/* v1.10.1 (final-audit §5-item18): the SUBJECT person —
+                        "دربارهٔ کیست" — rides in the history table (the API
+                        already returned it; the column was simply dropped). */}
+                    <TableCell className="text-xs whitespace-nowrap">
+                      {m.person ? `${m.person.firstName} ${m.person.lastName}` : '—'}
+                      {m.person && <span className="text-[10px] text-muted-foreground" dir="ltr"> ({m.person.personnelCode})</span>}
+                    </TableCell>
                     <TableCell>
                       <span className={`px-2 py-0.5 rounded-full text-[10px] ${m.direction === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-200'}`}>
                         {m.direction === 'IN' ? 'ورود' : 'خروج'}
@@ -2325,7 +2446,7 @@ function SmsTab({ boot }: { boot: Bootstrap }) {
                     </TableCell>
                   </TableRow>
                 ))}
-                {outbox.length === 0 && <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-6">پیامکی ثبت نشده</TableCell></TableRow>}
+                {outbox.length === 0 && <TableRow><TableCell colSpan={9} className="text-center text-muted-foreground py-6">پیامکی ثبت نشده</TableCell></TableRow>}
               </TableBody>
             </Table>
           </div>
@@ -2481,6 +2602,25 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
     try {
       await api('/api/ideal/resolve', { method: 'POST', body: JSON.stringify({ linkId, decision, note }) })
       toast({ title: decision === 'ACCEPT_IDEAL' ? 'مقدار ایده‌آل پذیرفته و اعمال شد' : 'مقدار محلی حفظ شد' })
+      await load(false)
+    } catch (err) {
+      toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setResolving(null) }
+  }
+
+  // v1.10.1 (final-audit §10-item16): PERSONNEL conflict resolution — same
+  // endpoint, personId payload; ACCEPT_IDEAL re-applies the mapping's
+  // last-seen Ideal name, KEEP_LOCAL keeps the local profile.
+  const resolvePersonConflict = async (personId: string, decision: 'ACCEPT_IDEAL' | 'KEEP_LOCAL') => {
+    const note = (resolveNotes[`p:${personId}`] ?? '').trim()
+    if (!note) {
+      toast({ title: 'دلیل تصمیم الزامی است', variant: 'destructive' })
+      return
+    }
+    setResolving(`p:${personId}`)
+    try {
+      await api('/api/ideal/resolve', { method: 'POST', body: JSON.stringify({ personId, decision, note }) })
+      toast({ title: decision === 'ACCEPT_IDEAL' ? 'پروندهٔ پرسنل بر اساس ایده‌آل به‌روزرسانی شد' : 'پروندهٔ محلی حفظ شد' })
       await load(false)
     } catch (err) {
       toast({ title: 'خطا', description: err instanceof Error ? err.message : '', variant: 'destructive' })
@@ -2669,6 +2809,7 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
                     <TableHead>پرسنل</TableHead>
                     <TableHead>شناسهٔ ایده‌آل</TableHead>
                     <TableHead>مقدار ایده‌آل</TableHead>
+                    <TableHead>مقدار محلی</TableHead>
                     <TableHead>تصمیم</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -2679,6 +2820,13 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
                       <TableCell className="text-xs">{c.personName}</TableCell>
                       <TableCell className="text-xs" dir="ltr">{c.externalId}</TableCell>
                       <TableCell className="text-xs" dir="rtl">{c.idealValue?.status ? `وضعیت: ${c.idealValue.status}` : ''} {c.idealValue?.start ? `از ${faDateTime(c.idealValue.start)}` : ''} {c.idealValue?.end ? `تا ${faDateTime(c.idealValue.end)}` : ''}</TableCell>
+                      {/* v1.10.1 (§10-item14): the LOCAL value column — both
+                          sides visible at decision time. */}
+                      <TableCell className="text-xs" dir="rtl">
+                        {c.localValue?.deleted
+                          ? (c.localValue?.note ?? 'ردیف محلی حذف شده')
+                          : c.localValue?.status ? `وضعیت: ${c.localValue.status}${c.localValue.startDateTime ? ` از ${faDateTime(c.localValue.startDateTime)}` : ''}${c.localValue.endDateTime ? ` تا ${faDateTime(c.localValue.endDateTime)}` : ''}` : '—'}
+                      </TableCell>
                       <TableCell>
                         <div className="flex flex-col gap-1.5 min-w-40">
                           <Input dir="rtl" placeholder="دلیل تصمیم (الزامی)" value={resolveNotes[c.id] ?? ''} onChange={(e) => setResolveNotes({ ...resolveNotes, [c.id]: e.target.value })} />
@@ -2694,6 +2842,46 @@ function IdealTab({ boot }: { boot: Bootstrap }) {
               </Table>
             </div>
             <p className="text-[11px] text-muted-foreground">«پذیرش ایده‌آل» مقدار منبع را فوراً اعمال و بازهٔ کارکرد را بازمحاسبه می‌کند؛ «حفظ مقدار محلی» تصمیم شما را ماندگار می‌کند — هر دو با ثبت دفتر حسابرسی. تغییر واقعیِ بعدیِ ایده‌آل در هر دو حالت دوباره اعمال می‌شود.</p>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* ---- 2c) PERSONNEL conflicts (v1.10.1 §10-item16) — profile data, both sides, resolvable ---- */}
+      {(st?.personConflicts ?? []).length > 0 && (
+        <Card>
+          <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><AlertTriangle className="h-4 w-4 text-amber-500" /> مغایرت‌های پروندهٔ پرسنل ({faDigits(st?.personConflicts?.length ?? 0)})</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            <div className="max-h-72 overflow-auto rounded-lg border">
+              <Table>
+                <TableHeader className="sticky top-0 bg-background z-10">
+                  <TableRow>
+                    <TableHead>پرسنل</TableHead>
+                    <TableHead>مقدار محلی (پروندهٔ فعلی)</TableHead>
+                    <TableHead>مقدار ایده‌آل</TableHead>
+                    <TableHead>تصمیم</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(st?.personConflicts ?? []).map((c) => (
+                    <TableRow key={c.id}>
+                      <TableCell className="text-xs">{c.personName}</TableCell>
+                      <TableCell className="text-xs" dir="rtl">{`${c.localValue.firstName} ${c.localValue.lastName}`}</TableCell>
+                      <TableCell className="text-xs" dir="rtl">{c.idealValue.name}</TableCell>
+                      <TableCell>
+                        <div className="flex flex-col gap-1.5 min-w-40">
+                          <Input dir="rtl" placeholder="دلیل تصمیم (الزامی)" value={resolveNotes[`p:${c.personId}`] ?? ''} onChange={(e) => setResolveNotes({ ...resolveNotes, [`p:${c.personId}`]: e.target.value })} />
+                          <div className="flex gap-1.5">
+                            <Button size="sm" variant="default" disabled={resolving === `p:${c.personId}`} onClick={() => resolvePersonConflict(c.personId, 'ACCEPT_IDEAL')}>پذیرش ایده‌آل</Button>
+                            <Button size="sm" variant="outline" disabled={resolving === `p:${c.personId}`} onClick={() => resolvePersonConflict(c.personId, 'KEEP_LOCAL')}>حفظ مقدار محلی</Button>
+                          </div>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+            <p className="text-[11px] text-muted-foreground">این مغایرت‌ها از «ویرایش محلی پروندهٔ پرسنلیِ نگاشت‌شده» پیش آمده‌اند. «پذیرش ایده‌آل» نامِ آخرین مقدار دریافتی از ایده‌آل را اعمال می‌کند؛ «حفظ مقدار محلی» پروندهٔ فعلی را نگه می‌دارد. هر تصمیم با دلیل اجباری در دفتر حسابرسی ثبت می‌شود.</p>
           </CardContent>
         </Card>
       )}

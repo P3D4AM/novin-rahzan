@@ -334,6 +334,36 @@ async function main() {
     check('ADMIN creating SUPER_ADMIN must be refused by the route rule', ruleSuperCreate === false)
   })
 
+  // v1.10.1 (final-audit §6-item13): a DEACTIVATED role has NO effective
+  // powers — getAccess falls back to the EMPLOYEE-equivalent set (the same
+  // fallback as an unknown slug), and the change bites on the NEXT request
+  // because the role row is re-read every time (docs/GUIDE-roles-permissions).
+  await section('[I] Role.active=false → EMPLOYEE-equivalent fallback, immediately', async () => {
+    // a privileged custom role with a broad permission the fallback lacks
+    const roleTmp = await db.role.create({
+      data: {
+        slug: 'temp-auditor', name: 'حسابدار موقت', active: true,
+        permissionsJson: JSON.stringify(['users.view', 'payroll.view', 'reports.view', 'attendance.view']),
+        scopeType: 'ALL', scopeDepartmentIds: '[]',
+      },
+    })
+    const auditor = await mkUser('aud1100', 'temp-auditor')
+    const before = await rbac.getAccess(fakeSession(auditor))
+    check('نقش فعال مجوزهای کامل دارد', before.allPermissions === false && before.permissions.has('users.view') && before.scopeType === 'ALL')
+    // DEACTIVATE — the very next getAccess (a fresh request) must lose the powers
+    await db.role.update({ where: { id: roleTmp.id }, data: { active: false } })
+    const after = await rbac.getAccess(fakeSession(auditor))
+    check('نقش غیرفعال = بدون مجوز مؤثر (users.view از دست رفت)', !after.permissions.has('users.view'))
+    check('fallback به مجموعهٔ EMPLOYEE رسید (attendance.view باقی است)', after.permissions.has('attendance.view') && !after.permissions.has('payroll.view'))
+    check('دامنه به SELF فروکاست', after.scopeType === 'SELF')
+    const permDenied = await rbac.requirePerm('users.view', fakeSession(auditor)).then(() => false, (e: { status?: number }) => e?.status === 403)
+    check('requirePerm همان درخواست بعدی ۴۰۳ می‌دهد', permDenied === true)
+    // re-activating restores the powers (revocation is reversible)
+    await db.role.update({ where: { id: roleTmp.id }, data: { active: true } })
+    const restored = await rbac.getAccess(fakeSession(auditor))
+    check('فعال‌سازی مجدد قدرت‌ها را برمی‌گرداند', restored.permissions.has('users.view') && restored.scopeType === 'ALL')
+  })
+
   // ---- summary (repo convention: assertions + sections counted separately) ----
   console.log('')
   console.log('════ RBAC suite summary ════')

@@ -24,12 +24,20 @@ export async function GET() {
     await requirePerm('ideal.view')
     const settings = await readIdealSettings()
     const row = await db.idealSetting.findUnique({ where: { id: 'ideal' } })
-    const [maps, runs, overrides, leaveTypes, conflicts] = await Promise.all([
+    const [maps, runs, overrides, leaveTypes, conflicts, mapConflicts] = await Promise.all([
       db.idealPersonMap.groupBy({ by: ['status'], _count: { _all: true } }),
       db.idealSyncRun.findMany({ orderBy: { startedAt: 'desc' }, take: 10 }),
       db.idealOverrideLog.count({ where: { resolvedAt: null } }),
       db.leaveType.findMany({ select: { id: true, name: true, isMission: true }, orderBy: { name: 'asc' } }),
       db.idealLeaveLink.findMany({
+        where: { status: 'CONFLICT' },
+        include: { personnel: { select: { personnelCode: true, firstName: true, lastName: true } } },
+        orderBy: { lastSeenAt: 'desc' },
+        take: 50,
+      }),
+      // v1.10.1 (final-audit §10-item16): PERSONNEL mapping conflicts now ride
+      // along too (they became resolvable via /api/ideal/resolve { personId }).
+      db.idealPersonMap.findMany({
         where: { status: 'CONFLICT' },
         include: { personnel: { select: { personnelCode: true, firstName: true, lastName: true } } },
         orderBy: { lastSeenAt: 'desc' },
@@ -63,12 +71,42 @@ export async function GET() {
       // the admin's choice list for the type selectors (real rows only)
       leaveTypes: leaveTypes.map((t) => ({ id: t.id, name: t.name, isMission: t.isMission })),
       // OPEN link conflicts — both sides visible for the admin decision
-      linkConflicts: conflicts.map((c) => ({
-        id: c.id,
-        kind: c.kind,
-        externalId: c.externalId,
-        personName: `${c.personnel.firstName} ${c.personnel.lastName} (${c.personnel.personnelCode})`,
-        idealValue: JSON.parse(c.idealValueJson),
+      // v1.10.1 (§10-item14): the LOCAL side is included too (dates + status of
+      // the local leave/mission row) — the decision is now made with both
+      // values on screen, not only the Ideal side.
+      linkConflicts: await Promise.all(conflicts.map(async (c) => {
+        const localRow = c.leaveRequestId
+          ? await db.leaveRequest.findUnique({
+              where: { id: c.leaveRequestId },
+              include: { leaveType: { select: { name: true } } },
+            })
+          : null
+        return {
+          id: c.id,
+          kind: c.kind,
+          externalId: c.externalId,
+          personName: `${c.personnel.firstName} ${c.personnel.lastName} (${c.personnel.personnelCode})`,
+          idealValue: JSON.parse(c.idealValueJson),
+          localValue: localRow
+            ? {
+                status: localRow.status,
+                startDateTime: localRow.startDateTime,
+                endDateTime: localRow.endDateTime,
+                durationMinutes: localRow.durationMinutes,
+                leaveType: localRow.leaveType?.name ?? null,
+                deleted: false,
+              }
+            : { deleted: true, note: 'ردیف محلی حذف شده است (override حذف ثبت شده)' },
+        }
+      })),
+      // v1.10.1 (§10-item16): open PERSONNEL conflicts (resolvable with
+      // { personId, decision, note } on the same /api/ideal/resolve endpoint).
+      personConflicts: mapConflicts.map((m) => ({
+        id: m.id,
+        personId: m.personnelId,
+        personName: `${m.personnel.firstName} ${m.personnel.lastName} (${m.personnel.personnelCode})`,
+        localValue: { firstName: m.personnel.firstName, lastName: m.personnel.lastName },
+        idealValue: { name: m.idealName ?? '—' },
       })),
       mapStats,
       runs,

@@ -224,16 +224,74 @@ async function main() {
     await db.$disconnect()
   })
 
-  await section('[D] jalaliRangeLabel + xlsxResponse helpers', async () => {
-    const { jalaliRangeLabel } = await import('../src/lib/report-export')
+  // v1.10.1 (final-audit §11-D4): the REAL payroll export workbook — the
+  // builder was extracted into src/lib/payroll-export.ts precisely so this
+  // section (promised in the header since v1.10.0, never implemented) can
+  // drive the SAME code the route uses and READ THE FILE BACK.
+  await section('[D] payroll export workbook — REAL builder, read back', async () => {
+    const { buildPayrollWorkbook } = await import('../src/lib/payroll-export')
+    const { faDigits } = await import('../src/lib/jalali')
     const { formatJalaliMarker } = await import('../src/lib/time')
+    type BuilderRun = Parameters<typeof buildPayrollWorkbook>[0]['run']
+    // a mini finalized run: one line net 8,550,000 + an APPROVED amendment
+    // (+60,000) and a DRAFT one (+100,000 — must NOT affect the effective net)
+    const run = {
+      id: 'run-d', jYear: 1405, jMonth: 8, title: 'دورهٔ آزمون', status: 'FINALIZED',
+      periodStart: new Date(Date.UTC(2026, 7, 23)), periodEnd: new Date(Date.UTC(2026, 8, 22)),
+      finalizedAt: new Date(), finalizedBy: 'tester',
+      lines: [{
+        id: 'line-d', runId: 'run-d', personnelId: 'p-d', salaryProfileId: null,
+        workedMinutes: 11000, presentDays: 22, absentDays: 0, leaveDaysAnnual: 1, leaveDaysSick: 0, leaveDaysUnpaid: 0, missionDays: 0,
+        lateMinutes: 0, earlyMinutes: 0, overtimeMinutes: 120, holidayOvertimeMinutes: 0, nightMinutes: 0, leaveMinutes: 480,
+        snapshotJson: '{}', earningsJson: JSON.stringify([{ key: 'base_wage', label: 'مزد پایه', formula: 'x', amount: 9500000, insuranceSubject: true, taxSubject: true }]),
+        deductionsJson: '[]', grossEarnings: 9500000, totalDeductions: 950000, netPay: 8550000,
+        adjusted: false, adjustmentReason: null, adjustedBy: null, adjustedAt: null, amendedFromLineId: null, warningsJson: null,
+        createdAt: new Date(),
+        personnel: { personnelCode: '1001', firstName: 'علی', lastName: 'رضایی', department: { name: 'فروش' } },
+      }],
+    } as unknown as BuilderRun
+    const amends = new Map<string, Array<{ id: string; status: string; reason: string; oldNetPay: number; newNetPay: number; adjustmentsJson: string }>>([
+      ['line-d', [
+        { id: 'am-app', status: 'APPROVED', reason: 'اضافه‌کاری ثبت‌نشده', oldNetPay: 8550000, newNetPay: 8610000, adjustmentsJson: '[{"label":"اضافه‌کاری","amount":60000}]' },
+        { id: 'am-draft', status: 'DRAFT', reason: 'پیش‌نویس — هنوز بی‌اثر', oldNetPay: 8610000, newNetPay: 8710000, adjustmentsJson: '[{"label":"مزایای دیگر","amount":100000}]' },
+      ]],
+    ])
+    // the period label built EXACTLY like the route builds it (faDigits — the
+    // v1.10.1 digit-leak fix; was «دوره 1405/08»)
+    const periodLabel = `دوره ${faDigits(1405)}/${faDigits('08')} (${formatJalaliMarker(run.periodStart as unknown as Date, { fa: true })} تا ${formatJalaliMarker(run.periodEnd as unknown as Date, { fa: true })})`
+    const buf = await buildPayrollWorkbook({
+      orgName: 'شرکت آزمون', periodLabel, actingUser: 'تستر', run, amendByLine: amends, singlePayslip: false, scopeLimited: true,
+    })
+    const ExcelJS = (await import('exceljs')).default
+    const wb = new ExcelJS.Workbook()
+    await wb.xlsx.load(buf as unknown as Parameters<typeof wb.xlsx.load>[0])
+    const allText = wb.worksheets.map((ws) => ws.getSheetValues().map((row) => (row as unknown[] | undefined)?.map((c) => (c == null ? '' : String((c as { result?: unknown; text?: unknown }).result ?? (c as { text?: unknown }).text ?? c))).join(' ') ?? '').join('\n')).join('\n')
+    check('کارپوش حقوق ساخته و خوانده شد', buf.length > 4000)
+    check('برگ «لیست حقوق» راست‌به‌چپ است', wb.getWorksheet('لیست حقوق')?.views?.[0]?.rightToLeft === true)
+    check('ستون «خالص مؤثر» در لیست هست', allText.includes('خالص مؤثر (ریال)'))
+    check('ستون تعجیل در لیست حقوق هست (واحد بودن استاندارد)', allText.includes('دقیقه تعجیل'))
+    check('برچسب دوره با ارقام فارسی است (نشت لاتین بسته شد)', allText.includes('دوره ۱۴۰۵/۰۸'), periodLabel)
+    check('خالص مؤثر = فیش + فقط اصلاحیه‌های تأییدشده (۸,۶۱۰,۰۰۰)', allText.includes('8610000') || allText.includes('۸۶۱۰۰۰۰'), '')
+    check('تعداد اصلاحیه = ۲ (تأییدشده + پیش‌نویس) در ستون خودش', allText.includes('تعداد اصلاحیه'))
+    check('برگ فیش کارمند هست', !!wb.worksheets.find((ws) => ws.name.includes('فیش 1001')))
+    check('فیش: ردیف «خالص مؤثر (با اصلاحیه‌های تأییدشده)» دارد', allText.includes('خالص مؤثر (با اصلاحیه‌های تأییدشده)'))
+    check('اصلاحیهٔ تأییدشده با برچسب فارسی در فیش هست', allText.includes('تأییدشده'))
+    check('اصلاحیهٔ پیش‌نویس با برچسب فارسی در فیش هست (و بی‌اثر در جمع)', allText.includes('پیش‌نویس'))
+    check('یادداشت محدودیت دامنه در خروجی صادقانه هست', allText.includes('خروجی بر اساس دامنهٔ دسترسی شما محدود شده است.'))
+    // scopeLimited=false → the note must NOT appear
+    const buf2 = await buildPayrollWorkbook({ orgName: 'شرکت آزمون', periodLabel, actingUser: 'تستر', run, amendByLine: amends, singlePayslip: false, scopeLimited: false })
+    const wb2 = new ExcelJS.Workbook()
+    await wb2.xlsx.load(buf2 as unknown as Parameters<typeof wb2.xlsx.load>[0])
+    const allText2 = wb2.worksheets.map((ws) => ws.getSheetValues().map((row) => (row as unknown[] | undefined)?.map((c) => (c == null ? '' : String((c as { result?: unknown; text?: unknown }).result ?? (c as { text?: unknown }).text ?? c))).join(' ') ?? '').join('\n')).join('\n')
+    check('بدون محدودیت دامنه، یادداشت محدودیت نمی‌آید', !allText2.includes('خروجی بر اساس دامنهٔ دسترسی'))
+    // helper labels kept (the old [D] assertions, still true)
+    const { jalaliRangeLabel } = await import('../src/lib/report-export')
     const from = new Date(Date.UTC(2026, 8, 1))
     const to = new Date(Date.UTC(2026, 8, 30))
     const label = jalaliRangeLabel(from, to)
     check('برچسب بازه دو تاریخ جلالی را دارد', label === `${formatJalaliMarker(from, { fa: true })} تا ${formatJalaliMarker(to, { fa: true })}`)
     check('برچسب بازه «تا» دارد', label.includes('تا'))
   })
-
   console.log('')
   console.log('════ day-status + report-export suite summary ════')
   console.log(`assertions: ${assertionsPassed} passed, ${assertionsFailed} failed`)

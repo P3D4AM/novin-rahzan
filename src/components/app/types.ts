@@ -50,6 +50,9 @@ export interface Person {
   deviceUserId?: number | null
   annualLeaveDays?: number
   defaultShiftId?: string | null
+  // v1.10.1 (final-audit §6-item6): the manager chain is selectable in the
+  // personnel form — the scalar rides on every personnel API response.
+  directManagerId?: string | null
   notes?: string | null
   department?: { name: string } | null
   jobTitle?: { name: string } | null

@@ -6,6 +6,36 @@ import { onPunchRecorded } from '@/lib/notify'
 import { recalcDayForPerson } from '@/lib/attendance'
 import { tehranTodayWindow } from '@/lib/time'
 
+/**
+ * v1.10.1 (final-audit §6): PIN brute-force guard for the SHARED-DEVICE kiosk.
+ * The endpoint stays unauthenticated BY DESIGN (a wall terminal has no login),
+ * but wrong code+PIN pairs are rate-limited: after 5 consecutive failures on
+ * the same personnel code the code is locked out for 5 minutes (in-memory,
+ * per-process — a single-process Windows install). Correct attempts reset the
+ * counter. The error wording is IDENTICAL for locked and wrong (no oracle).
+ */
+const PIN_MAX_FAILURES = 5
+const PIN_LOCKOUT_MS = 5 * 60 * 1000
+const pinFailures = new Map<string, { count: number; lockedUntil: number }>()
+
+function pinLocked(code: string): boolean {
+  const rec = pinFailures.get(code)
+  if (!rec) return false
+  if (rec.lockedUntil > Date.now()) return true
+  if (rec.lockedUntil && rec.lockedUntil <= Date.now()) pinFailures.delete(code)
+  return false
+}
+
+function recordPinFailure(code: string): void {
+  const rec = pinFailures.get(code) ?? { count: 0, lockedUntil: 0 }
+  rec.count += 1
+  if (rec.count >= PIN_MAX_FAILURES) {
+    rec.lockedUntil = Date.now() + PIN_LOCKOUT_MS
+    rec.count = 0
+  }
+  pinFailures.set(code, rec)
+}
+
 /** Kiosk punch: POST { mode: "pin" | "qr", code?, pin?, token? } — no auth needed (shared device) */
 export async function POST(req: NextRequest) {
   try {
@@ -13,8 +43,16 @@ export async function POST(req: NextRequest) {
     let person: Personnel | null = null
     if (b.mode === 'pin') {
       if (!b.code || !b.pin) return NextResponse.json({ error: 'کد پرسنلی و پین الزامی است' }, { status: 400 })
-      person = await db.personnel.findFirst({ where: { personnelCode: String(b.code).trim(), pin: String(b.pin).trim() } })
-      if (!person) return NextResponse.json({ error: 'کد پرسنلی یا پین اشتباه است' }, { status: 404 })
+      const codeKey = String(b.code).trim()
+      if (pinLocked(codeKey)) {
+        return NextResponse.json({ error: 'کد پرسنلی یا پین اشتباه است' }, { status: 404 })
+      }
+      person = await db.personnel.findFirst({ where: { personnelCode: codeKey, pin: String(b.pin).trim() } })
+      if (!person) {
+        recordPinFailure(codeKey)
+        return NextResponse.json({ error: 'کد پرسنلی یا پین اشتباه است' }, { status: 404 })
+      }
+      pinFailures.delete(codeKey) // success clears the slate
     } else if (b.mode === 'qr') {
       if (!b.token) return NextResponse.json({ error: 'توکن QR نامعتبر است' }, { status: 400 })
       person = await db.personnel.findFirst({ where: { qrToken: String(b.token).trim() } })

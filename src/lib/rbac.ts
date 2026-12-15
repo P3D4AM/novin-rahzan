@@ -305,20 +305,27 @@ export async function getAccess(user?: SessionUser): Promise<AccessContext> {
   const acting = user ?? (await (await import('@/lib/auth')).getSessionUser())
   if (!acting) throw new ApiError(401, 'ابتدا وارد شوید')
   const row = await roleRowFor(acting.role).catch(() => null)
-  const perms = parseJsonArray(row?.permissionsJson)
+  // v1.10.1 (final-audit §6/13): a DEACTIVATED role has NO effective powers —
+  // the user falls back to the same EMPLOYEE-equivalent set as an unknown
+  // slug. Revocation takes effect on the NEXT request (role re-read every
+  // time), matching docs/GUIDE-roles-permissions.md ("نقش غیرفعال = بدون
+  // مجوز مؤثر؛ همان درخواست بعدی محدود می‌شود").
+  const effective = row && row.active === false ? null : row
+  const perms = parseJsonArray(effective?.permissionsJson)
   const allPermissions = perms.includes('*') || acting.role === 'SUPER_ADMIN'
-  let scopeType = (row?.scopeType as ScopeType) || 'SELF'
-  const scopeDepartmentIds = new Set(parseJsonArray(row?.scopeDepartmentIds))
+  let scopeType = (effective?.scopeType as ScopeType) || 'SELF'
+  const scopeDepartmentIds = new Set(parseJsonArray(effective?.scopeDepartmentIds))
   if (acting.role === 'SUPER_ADMIN') scopeType = 'ALL'
-  if (!row) {
-    // No Role row (unmigrated DB / unknown custom slug): the SAME fallback the
-    // migration (S2) materializes — the EMPLOYEE permission set + SELF scope.
-    // Custom roles and unknown slugs are never given a bigger reach than that.
+  if (!effective) {
+    // No Role row, or the role is DEACTIVATED (unmigrated DB / unknown custom
+    // slug / disabled role): the SAME fallback the migration (S2) materializes
+    // — the EMPLOYEE permission set + SELF scope. Custom roles, unknown
+    // slugs and disabled roles are never given a bigger reach than that.
     const employeePerms = SYSTEM_ROLES.find((r) => r.slug === 'EMPLOYEE')?.permissions ?? []
     return {
       user: acting,
       roleSlug: acting.role,
-      roleName: acting.role, // no Role row (unmigrated DB / unknown slug)
+      roleName: acting.role, // no effective Role row (unmigrated / unknown / disabled)
       permissions: new Set(acting.role === 'SUPER_ADMIN' ? ALL_PERMISSION_KEYS : employeePerms),
       allPermissions: acting.role === 'SUPER_ADMIN',
       scopeType: acting.role === 'SUPER_ADMIN' ? 'ALL' : 'SELF',
@@ -328,7 +335,7 @@ export async function getAccess(user?: SessionUser): Promise<AccessContext> {
   return {
     user: acting,
     roleSlug: acting.role,
-    roleName: row?.name ?? acting.role,
+    roleName: effective?.name ?? acting.role,
     permissions: new Set(allPermissions ? ALL_PERMISSION_KEYS : perms),
     allPermissions,
     scopeType,
@@ -420,6 +427,34 @@ export function scopePersonWhere(scope: ScopeFilter, requestedDepartmentId?: str
   if (scope.all) return requestedDepartmentId ? { departmentId: requestedDepartmentId } : {}
   if (!scope.ids.size) return { id: '___NONE___' } // visibly empty, never a leak
   return { id: { in: [...scope.ids] }, ...(requestedDepartmentId ? { departmentId: requestedDepartmentId } : {}) }
+}
+
+/**
+ * v1.10.1 (final-audit §6): ORG-WIDE mutations (payroll compute/finalize,
+ * bulk import, …) are only valid with an UNRESTRICTED scope — a scoped
+ * operator must never trigger computations that touch people outside their
+ * reach. Server-side, every time; throwing 403 with a clear Persian reason.
+ */
+export async function requireAllScope(ctx: AccessContext): Promise<ScopeFilter> {
+  const scope = await resolveScope(ctx)
+  if (!scope.all) throw new ApiError(403, 'این عملیات سراسری است و با دامنهٔ دسترسی محدود مجاز نیست')
+  return scope
+}
+
+/**
+ * v1.10.1 (final-audit §6): enforce the scope against a list of requested
+ * personIds for BULK-ish mutations (assignments, rotations, bulk-ops). Every
+ * ID must be inside the scope, ALL-or-NOTHING (mixed → 404 like the recalc
+ * path — never a partial application, never an existence leak).
+ */
+export function scopeCheckIdList(scope: ScopeFilter, ids: string[]): string[] {
+  if (!Array.isArray(ids) || !ids.length) throw new ApiError(400, 'فهرست پرسنل خالی است')
+  const unique = [...new Set(ids.map(String))]
+  if (!scope.all) {
+    const outside = unique.filter((id) => !scope.ids.has(id))
+    if (outside.length) throw new ApiError(404, 'موردی برای نمایش یافت نشد')
+  }
+  return unique
 }
 
 /* ------------------------------------------------------------------ */

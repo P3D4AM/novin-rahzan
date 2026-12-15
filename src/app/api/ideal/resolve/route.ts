@@ -20,19 +20,65 @@ import { recalcRange } from '@/lib/attendance'
  *                  (a different canonical) still applies — and both values
  *                  stay comparable in the override history.
  *
+ * v1.10.1 (final-audit §10-item16): PERSONNEL conflicts are resolvable too —
+ * POST { personId, decision, note } closes the mapping's open overrides;
+ *   ACCEPT_IDEAL re-applies the mapping's last-seen Ideal name NOW,
+ *   KEEP_LOCAL keeps the local profile, and the mapping returns to ACTIVE.
  * Permission: ideal.sync (the admin operating the integration decides).
  */
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requirePerm('ideal.sync')
     const b = await req.json()
-    if (!b.linkId) throw new ApiError(400, 'شناسهٔ رکورد الزامی است')
     if (!['ACCEPT_IDEAL', 'KEEP_LOCAL'].includes(b.decision)) throw new ApiError(400, 'تصمیم نامعتبر است (ACCEPT_IDEAL | KEEP_LOCAL)')
+    const note = typeof b.note === 'string' && b.note.trim() ? b.note.trim() : null
+    if (!note) throw new ApiError(400, 'دلیل تصمیم الزامی است')
+
+    // ---- v1.10.1: PERSONNEL conflict resolution --------------------------
+    if (b.personId) {
+      const map = await db.idealPersonMap.findFirst({ where: { personnelId: String(b.personId) } })
+      if (!map) throw new ApiError(404, 'نگاشت پرسنل یافت نشد')
+      if (map.status !== 'CONFLICT') throw new ApiError(400, 'این نگاشت در وضعیت مغایرت نیست')
+      const person = await db.personnel.findUnique({ where: { id: map.personnelId } })
+      if (!person) throw new ApiError(404, 'پرسنل یافت نشد')
+      const closed = await db.idealOverrideLog.updateMany({
+        where: { personnelId: map.personnelId, entity: 'PERSONNEL', localId: map.personnelId, resolvedAt: null },
+        data: { resolvedAt: new Date(), resolvedBy: ctx.user.username },
+      })
+      if (b.decision === 'ACCEPT_IDEAL' && map.idealName) {
+        // re-apply the last-seen Ideal master data (the mapping's recorded
+        // value) — first token = first name, the rest = last name
+        const parts = String(map.idealName).trim().split(/\s+/)
+        const firstName = parts.shift() ?? person.firstName
+        const lastName = parts.join(' ') || person.lastName
+        await db.personnel.update({ where: { id: person.id }, data: { firstName, lastName } })
+        await auditSensitive({
+          userId: ctx.user.id, action: 'IDEAL_PERSON_APPLY', entity: 'Personnel', entityId: person.id,
+          old: { name: `${person.firstName} ${person.lastName}`.trim() },
+          new: { name: String(map.idealName), source: 'accept-ideal' },
+          reason: `پذیرش مقدار ایده‌آل توسط مدیر: ${note}`,
+          source: 'IDEAL',
+        })
+      }
+      await db.idealPersonMap.update({ where: { id: map.id }, data: { status: 'ACTIVE', lastSeenAt: new Date() } })
+      await auditSensitive({
+        userId: ctx.user.id,
+        action: 'IDEAL_PERSONNEL_CONFLICT_RESOLVE',
+        entity: 'IdealPersonMap',
+        entityId: map.id,
+        old: { status: 'CONFLICT', overridesClosed: closed.count, localName: `${person.firstName} ${person.lastName}`.trim() },
+        new: { decision: b.decision, status: 'ACTIVE', idealName: map.idealName },
+        reason: note,
+        source: 'IDEAL',
+      })
+      return NextResponse.json({ ok: true, closedOverrides: closed.count, entity: 'PERSONNEL' })
+    }
+
+    // ---- leave/mission link resolution (unchanged behavior) --------------
+    if (!b.linkId) throw new ApiError(400, 'شناسهٔ رکورد الزامی است')
     const link = await db.idealLeaveLink.findUnique({ where: { id: String(b.linkId) } })
     if (!link) throw new ApiError(404, 'رکورد نگاشت یافت نشد')
     if (link.status !== 'CONFLICT') throw new ApiError(400, 'این رکورد در وضعیت مغایرت نیست')
-    const note = typeof b.note === 'string' && b.note.trim() ? b.note.trim() : null
-    if (!note) throw new ApiError(400, 'دلیل تصمیم الزامی است')
 
     // close the OPEN overrides of this link's local row (history preserved)
     const closed = await db.idealOverrideLog.updateMany({

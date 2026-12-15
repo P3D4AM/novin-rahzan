@@ -70,15 +70,54 @@ export async function GET(req: NextRequest) {
     const status = sp.get('status') || ''
     if (!from || !to) throw new ApiError(400, 'بازه تاریخ نامعتبر')
 
+    // ---- v1.10.1 (final-audit §4-item14/15): demand-driven backfill ----------------
+    // Work-record rows for no-punch days are AUTO-CREATED for the REQUESTED
+    // range (≤ 62 days) so the ترددها view never depends on a manual recalc or
+    // an unrelated event trigger: missing (person × day) rows inside the scope
+    // are materialized by the same engine recalcRange uses, idempotently
+    // (ABSENT/PENDING/HOLIDAY/OFF/LEAVE per policy). The write is bounded to
+    // the visible scope and best-effort — a failure never breaks the read.
+    const spanDays = Math.round((to.getTime() - from.getTime()) / 86400000) + 1
+    if (spanDays >= 1 && spanDays <= 62) {
+      try {
+        const scopePersons = await db.personnel.findMany({
+          where: { status: 'ACTIVE', ...(scope.all ? {} : { id: { in: [...scope.ids] } }) },
+          select: { id: true },
+          take: 2000,
+        })
+        if (scopePersons.length) {
+          const existing = await db.dailyAttendance.findMany({
+            where: { personId: { in: scopePersons.map((p) => p.id) }, date: { gte: from, lte: to } },
+            select: { personId: true, date: true },
+          })
+          const have = new Set(existing.map((r) => `${r.personId}|${r.date.getTime()}`))
+          const missingPersons = new Set<string>()
+          for (const p of scopePersons) {
+            for (let d = new Date(from.getTime()); d <= to; d = new Date(d.getTime() + 86400000)) {
+              if (!have.has(`${p.id}|${d.getTime()}`)) { missingPersons.add(p.id); break }
+            }
+          }
+          if (missingPersons.size) {
+            await recalcRange([...missingPersons], from, addDays(to, 1))
+          }
+        }
+      } catch {
+        /* best-effort — the read below still answers honestly */
+      }
+    }
+
     // ---- v1.10.0 (§5): server-side late/early-leave filters (full data, not page) ----
     const late = sp.get('late') // '1' = only days with late; '0' = only days without
     const early = sp.get('early') // '1' = only days with تعجیل; '0' = only days without
     const review = sp.get('review') // '1' = only review-needed days
+    // v1.10.1 (final-audit §8-item5): OR combination — «دارای تأخیر یا تعجیل»
+    const anyFlag = sp.get('anyFlag') // '1' = days with late OR early
     const where: Record<string, unknown> = {
       date: { gte: from, lte: to },
       ...(late === '1' ? { lateMinutes: { gt: 0 } } : late === '0' ? { lateMinutes: 0 } : {}),
       ...(early === '1' ? { earlyLeaveMinutes: { gt: 0 } } : early === '0' ? { earlyLeaveMinutes: 0 } : {}),
       ...(review === '1' ? { reviewStatus: 'NEEDED' } : {}),
+      ...(anyFlag === '1' ? { OR: [{ lateMinutes: { gt: 0 } }, { earlyLeaveMinutes: { gt: 0 } }] } : {}),
     }
     if (status) where.status = status
 
@@ -109,12 +148,20 @@ export async function GET(req: NextRequest) {
           },
         },
         shift: { select: { id: true, name: true, color: true } },
+        // v1.10.1 (final-audit §8-item9): the leave TYPE rides along so a sick
+        // leave renders «مرخصی استعلاجی» in the ترددها tab too (exactly the
+        // include /api/reports already had — the mislabel was a v1.10.0 gap).
+        leaveType: { select: { id: true, name: true, isSick: true, isMission: true } },
       },
       // v1.9.3 (task 2): default order = NEWEST first (dates descend).
       orderBy: [{ date: 'desc' }, { person: { personnelCode: 'asc' } }],
       take: 5000,
     })
-    return NextResponse.json({ records })
+    // v1.10.1 (final-audit §8-item7): the TRUE total for the requested filter
+    // (independent of the 5000-row read bound) so the UI can say honestly
+    // that the view is truncated instead of silently paging a subset.
+    const total = await db.dailyAttendance.count({ where })
+    return NextResponse.json({ records, total, truncated: records.length < total })
   } catch (err) {
     return fail(err)
   }

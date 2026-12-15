@@ -23,6 +23,9 @@ const emptyPerson = {
   personnelCode: '', firstName: '', lastName: '', nationalId: '', fatherName: '', gender: 'MALE',
   birthDate: '', phone: '', email: '', departmentId: '', jobTitleId: '', employmentTypeId: '',
   hireDate: '', status: 'ACTIVE', pin: '', annualLeaveDays: 26, defaultShiftId: '', deviceUserId: null as number | null,
+  // v1.10.1 (final-audit §6-item6): مدیر مستقیم selectable in the form (API
+  // supported it since v1.10.0; the UI simply never offered it).
+  directManagerId: '',
 }
 
 export function PersonnelView({ user, boot, reloadBoot }: Props) {
@@ -64,6 +67,7 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
       departmentId: p.departmentId ?? '', jobTitleId: p.jobTitleId ?? '', employmentTypeId: p.employmentTypeId ?? '',
       hireDate: p.hireDate ?? '', status: p.status, pin: p.pin ?? '', annualLeaveDays: p.annualLeaveDays ?? 26,
       defaultShiftId: p.defaultShiftId ?? '', deviceUserId: p.deviceUserId ?? null,
+      directManagerId: p.directManagerId ?? '',
     })
     setDialogOpen(true)
   }
@@ -139,16 +143,30 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
   }
 
   const exportExcel = async () => {
-    const XLSX = await import('xlsx')
-    const rows = persons.map((p) => ({
-      'کد پرسنلی': p.personnelCode, 'نام': p.firstName, 'نام خانوادگی': p.lastName,
-      'کد ملی': p.nationalId ?? '', 'موبایل': p.phone ?? '', 'دپارتمان': p.department?.name ?? '',
-      'عنوان شغلی': p.jobTitle?.name ?? '', 'نوع استخدام': p.employmentType?.name ?? '',
-      'شیفت': p.defaultShift?.name ?? '', 'تاریخ استخدام': p.hireDate ?? '', 'وضعیت': p.status === 'ACTIVE' ? 'فعال' : 'غیرفعال',
-    }))
-    const wb = XLSX.utils.book_new()
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'پرسنل')
-    XLSX.writeFile(wb, 'personnel.xlsx')
+    // v1.10.1 (final-audit §3-item2): the personnel export now goes through
+    // the UNIFIED server-side standard (RTL, Vazirmatn, Persian digits,
+    // legend sheet, ORG-SCOPE bounded, sensitive fields masked without the
+    // permission) — the old client-side SheetJS file had none of that.
+    try {
+      const res = await fetch(`/api/personnel/export?export=xlsx&departmentId=${dept === 'all' ? '' : dept}`, {
+        credentials: 'include',
+      })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || 'خطا در تهیهٔ خروجی')
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'hozorplus-personnel.xlsx'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      toast({ title: 'خطا در خروجی اکسل', description: err instanceof Error ? err.message : 'خطا', variant: 'destructive' })
+    }
   }
 
   const deptCounts = useMemo(() => {
@@ -336,6 +354,21 @@ export function PersonnelView({ user, boot, reloadBoot }: Props) {
               </Select>
             </div>
             <div className="space-y-1.5"><Label>تاریخ استخدام (شمسی)</Label><JalaliDateInput value={form.hireDate} onChange={(v) => setForm({ ...form, hireDate: v })} /></div>
+            {/* v1.10.1 (final-audit §6-item6): مدیر مستقیم — selectable in the
+                personnel form (cycle-safe server-side; the manager structure feeds
+                the MANAGED scope). Never offers the person themselves. */}
+            <div className="space-y-1.5">
+              <Label>مدیر مستقیم</Label>
+              <Select value={form.directManagerId || 'none'} onValueChange={(v) => setForm({ ...form, directManagerId: v === 'none' ? '' : v })}>
+                <SelectTrigger><SelectValue placeholder="—" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">—</SelectItem>
+                  {persons.filter((m) => m.id !== editing?.id && m.status === 'ACTIVE').map((m) => (
+                    <SelectItem key={m.id} value={m.id}>{`${m.firstName} ${m.lastName} (${m.personnelCode})`}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
             <div className="space-y-1.5"><Label>سنوات مرخصی سالانه (روز)</Label><Input type="number" dir="ltr" value={form.annualLeaveDays} onChange={(e) => setForm({ ...form, annualLeaveDays: Number(e.target.value) })} /></div>
             <div className="space-y-1.5"><Label>شناسه روی دستگاه (اختیاری)</Label><Input type="number" dir="ltr" value={form.deviceUserId ?? ''} onChange={(e) => setForm({ ...form, deviceUserId: e.target.value ? Number(e.target.value) : null })} placeholder="مثلاً 1001" /></div>
             <div className="space-y-1.5">

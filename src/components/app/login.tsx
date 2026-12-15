@@ -78,16 +78,12 @@ export function LoginView({ onLogin, onKiosk }: { onLogin: (user: SessionUser) =
                 <QrCode className="h-5 w-5" />
                 حالت کیشی (ثبت حضور بدون ورود)
               </Button>
-              <div className="text-xs text-muted-foreground text-center leading-6 bg-muted rounded-lg p-3">
-                <div className="font-semibold mb-1">حساب‌های نمونه:</div>
-                مدیر ارشد: <span dir="ltr">admin / admin123</span>
-                <br />
-                منابع انسانی: <span dir="ltr">hr / hr123</span>
-                <br />
-                تأییدکننده: <span dir="ltr">manager / manager123</span>
-                <br />
-                کارمند: <span dir="ltr">ali / ali123</span>
-              </div>
+              {/* v1.10.1 (final-audit §6/16): the demo accounts' credentials are
+                  NO LONGER advertised on the public login screen — anyone who
+                  ran the demo seed and did not change passwords was handing
+                  the door keys to every visitor. The credentials remain in
+                  FIRST-LOGIN.txt (printed by the installer) and in the README,
+                  where they belong. */}
             </div>
           </CardContent>
         </Card>

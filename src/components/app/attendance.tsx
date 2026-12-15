@@ -117,8 +117,15 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   // display-only; the page resets to 1 on change).
   const [late, setLate] = useState('all')
   const [early, setEarly] = useState('all')
+  // v1.10.1 (final-audit §8-item5/9): OR-combined problem-days filter + review filter
+  const [anyFlag, setAnyFlag] = useState('all')
+  const [review, setReview] = useState('all')
   const [q, setQ] = useState('')
   const [records, setRecords] = useState<DailyRecordT[]>([])
+  // v1.10.1 (final-audit §8-item7): the API's TRUE totals — the honest
+  // truncation notice instead of silently paging a subset of the data.
+  const [resultTotal, setResultTotal] = useState<number | null>(null)
+  const [truncated, setTruncated] = useState(false)
   const [loading, setLoading] = useState(false)
   const [recalcOpen, setRecalcOpen] = useState(false)
   const [recalcBusy, setRecalcBusy] = useState(false)
@@ -204,11 +211,13 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   const load = async () => {
     setLoading(true)
     try {
-      const res = await api<{ records: DailyRecordT[] }>(`/api/attendance?from=${from}&to=${to}&departmentId=${dept === 'all' ? '' : dept}&status=${status === 'all' ? '' : status}&late=${late === 'all' ? '' : late}&early=${early === 'all' ? '' : early}`)
+      const res = await api<{ records: DailyRecordT[]; total?: number; truncated?: boolean }>(`/api/attendance?from=${from}&to=${to}&departmentId=${dept === 'all' ? '' : dept}&status=${status === 'all' ? '' : status}&late=${late === 'all' ? '' : late}&early=${early === 'all' ? '' : early}&anyFlag=${anyFlag === '1' ? '1' : ''}&review=${review === '1' ? '1' : ''}`)
       setRecords(res.records)
+      setResultTotal(typeof res.total === 'number' ? res.total : null)
+      setTruncated(!!res.truncated)
     } finally { setLoading(false) }
   }
-  useEffect(() => { load()   }, [from, to, dept, status, late, early])
+  useEffect(() => { load()   }, [from, to, dept, status, late, early, anyFlag, review])
   // v1.4.3 (addendum P4): device-sync events refetch the report WITHOUT a
   // manual page refresh (role-scoped data comes from the API — no names are
   // broadcast over the socket)
@@ -220,6 +229,19 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
       if (!name.includes(q) && !(r.person?.personnelCode ?? '').includes(q)) return false
     }
     return true
+  })
+  // v1.10.1 (final-audit §8-item9): one display-status resolver for the whole
+  // tab — a materialized Friday shows «جمعه (تعطیل هفتگی)» (not the generic
+  // «تعطیلی»), a sick leave shows «مرخصی استعلاجی» (the leaveType relation now
+  // rides along in /api/attendance), and the sort key uses the SAME label the
+  // user sees (no hidden-enum ordering).
+  const displayStatusOf = (r: DailyRecordT) => dayDisplayStatus({
+    status: r.status,
+    lateMinutes: r.lateMinutes,
+    earlyLeaveMinutes: r.earlyLeaveMinutes,
+    leaveTypeSick: (r.leaveType as { isSick?: boolean } | null)?.isSick,
+    // markers are UTC midnights of Tehran days; Tehran Friday = UTC weekday 5
+    fridayOnly: r.status === 'OFF' && new Date(r.date).getUTCDay() === 5,
   })
   // v1.9.3 (§2): smart sorting over the WHOLE filtered dataset (dates by
   // temporal value, names with the Persian locale, empties always last),
@@ -233,7 +255,9 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
     late: (r) => r.lateMinutes,
     early: (r) => r.earlyLeaveMinutes,
     ot: (r) => r.overtimeMinutes,
-    status: (r) => r.status,
+    shift: (r) => r.shift?.name ?? '',
+    // v1.10.1 (§8-item10): sort by the PERSIAN label the user actually sees
+    status: (r) => DAY_DISPLAY_FA[displayStatusOf(r)],
   }, 'date', 'desc')
   const paged = sorted.slice((page - 1) * pageSize, page * pageSize)
   const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
@@ -286,11 +310,31 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
             <SelectItem value="0">بدون تعجیل</SelectItem>
           </SelectContent>
         </Select>
+        {/* v1.10.1 (§8-item5): OR combination — «دارای تأخیر یا تعجیل» in one
+            server-side filter (the task's "show employees with late OR early
+            in the selected range" requirement). */}
+        <Select value={anyFlag} onValueChange={(v) => { setAnyFlag(v); setPage(1) }}>
+          <SelectTrigger className="w-36"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">تأخیر/تعجیل: همه</SelectItem>
+            <SelectItem value="1">دارای تأخیر یا تعجیل</SelectItem>
+          </SelectContent>
+        </Select>
+        {/* v1.10.1 (§8-item9): review-needed filter in the daily tab too */}
+        <Select value={review} onValueChange={(v) => { setReview(v); setPage(1) }}>
+          <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">بازبینی: همه</SelectItem>
+            <SelectItem value="1">نیازمند بازبینی</SelectItem>
+          </SelectContent>
+        </Select>
         <div className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">از</span>
-          <div className="w-32"><JalaliDatePicker value={from} onChange={setFrom} /></div>
+          {/* v1.10.1 (§8-item12): a range change resets the page — page 3 of the
+              old range must never land on an empty page of the new one */}
+          <div className="w-32"><JalaliDatePicker value={from} onChange={(v) => { setFrom(v); setPage(1) }} /></div>
           <span className="text-muted-foreground">تا</span>
-          <div className="w-32"><JalaliDatePicker value={to} onChange={setTo} /></div>
+          <div className="w-32"><JalaliDatePicker value={to} onChange={(v) => { setTo(v); setPage(1) }} /></div>
         </div>
         {canRecalc && (
           <Button variant="outline" size="sm" onClick={() => setRecalcOpen(true)} className="gap-1.5" title="بازمحاسبهٔ همهٔ روزهای بازه برای همهٔ پرسنل فعال — روزهای بدون تردد هم با وضعیت مناسب (غیبت/تعطیلی/مرخصی) ساخته می‌شوند">
@@ -374,6 +418,13 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
         <Badge variant="secondary">جمع تأخیر: {durationFa(totals.late)}</Badge>
         <Badge variant="secondary">جمع تعجیل: {durationFa(totals.early)}</Badge>
         <Badge variant="secondary">روزهای غیبت: {faDigits(totals.absent)}</Badge>
+        {/* v1.10.1 (§8-item7): the HONEST truncation notice — the API reports the
+            true total; paging pretends nothing when the read bound was hit. */}
+        {truncated && resultTotal != null && (
+          <Badge variant="destructive" className="whitespace-nowrap" title="نمایش آخرین ۵۰۰۰ رکورد مطابق فیلترها">
+            نمایش {faDigits(records.length)} از {faDigits(resultTotal)} رکورد — بازه را کوچک‌تر کنید
+          </Badge>
+        )}
       </div>
 
       {/* v1.9.3 (§3): the color legend of the daily-work statuses — shown ONLY
@@ -396,7 +447,8 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                   {canSel && <TableHead className="w-8"><Checkbox checked={paged.length > 0 && paged.every((r) => selected.has(r.id))} onCheckedChange={(v) => (v ? setSelected(new Set(paged.map((r) => r.id))) : setSelected(new Set()))} aria-label="انتخاب همهٔ رکوردهای صفحه" /></TableHead>}
                   <SortableHead label="تاریخ" sortKey="date" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="پرسنل" sortKey="person" sortState={sortState} onHeaderClick={onHeaderClick} />
-                  <TableHead className="hidden md:table-cell">شیفت</TableHead>
+                  {/* v1.10.1 (§8-item10): شیفت is sortable like every other column */}
+                  <SortableHead label="شیفت" sortKey="shift" sortState={sortState} onHeaderClick={onHeaderClick} className="hidden md:table-cell" />
                   <SortableHead label="ورود" sortKey="firstIn" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="خروج" sortKey="lastOut" sortState={sortState} onHeaderClick={onHeaderClick} />
                   <SortableHead label="کارکرد" sortKey="worked" sortState={sortState} onHeaderClick={onHeaderClick} />
@@ -432,9 +484,12 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                     <TableCell>
                       {/* v1.9.3 (§3): the status cell is colored by the DISPLAY
                           status (delay/early/sick-annual separation/review) — each
-                          cell keeps its own color, never a whole-row wash. */}
+                          cell keeps its own color, never a whole-row wash.
+                          v1.10.1 (§8-item9): the shared resolver also gives Fridays
+                          their own label («جمعه (تعطیل هفتگی)») and sick leaves
+                          «مرخصی استعلاجی». */}
                       {(() => {
-                        const ds = dayDisplayStatus({ status: r.status, lateMinutes: r.lateMinutes, earlyLeaveMinutes: r.earlyLeaveMinutes, leaveTypeSick: (r.leaveType as { isSick?: boolean } | null)?.isSick })
+                        const ds = displayStatusOf(r)
                         return <span className={`px-2 py-0.5 rounded-full text-[11px] ${DAY_DISPLAY_COLOR[ds]}`} title={DAY_DISPLAY_FA[ds]}>{DAY_DISPLAY_FA[ds]}</span>
                       })()}
                       {r.leaveMinutes > 0 && r.status !== 'LEAVE' && <div className="text-[10px] text-amber-600 mt-0.5">مرخصی {durationFa(r.leaveMinutes)}</div>}

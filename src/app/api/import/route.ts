@@ -1,16 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
-import { requirePerm } from '@/lib/rbac'
+import { requirePerm, requireAllScope } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { recalcRange } from '@/lib/attendance'
 import { startOfUTCDay, addDays } from '@/lib/jalali'
 import { tehranWallClockStringToInstant, parseInstantParam } from '@/lib/time'
 
-/** POST multipart: file + mode=punches|personnel + mapping JSON */
+/** POST multipart: file + mode=punches|personnel + mapping JSON
+ *  v1.10.1 (final-audit §6): the importer writes org-wide (creates personnel,
+ *  records punches for every matched code, recalcs the whole affected span) —
+ *  an org-wide operation, so it requires an UNRESTRICTED scope. */
 export async function POST(req: NextRequest) {
   try {
-    (await requirePerm('import.run'))
+    const ctx = await requirePerm('import.run')
+    await requireAllScope(ctx)
     const form = await req.formData()
     const file = form.get('file') as File | null
     const mode = String(form.get('mode') || 'punches')

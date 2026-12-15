@@ -538,6 +538,104 @@ async function main() {
   })
 
   console.log('')
+  // v1.10.1 (final-audit §10): UNLINKED maps are SEVERED — an unlinked mapping
+  // applies no data (personnel + spans), and unmapped rows are honestly counted.
+  await section('[W] UNLINKED نگاشت قطع‌شده است + شمارش unmapped', async () => {
+    await fullConfig()
+    await db.idealPersonMap.updateMany({ where: { personnelId: personMapped.id }, data: { status: 'UNLINKED' } })
+    const r = await adapter.runIdealSync('MANUAL', actor, {
+      fetchImpl: router({
+        '/svc/employees': () => jsonResponse([{ guid: 'guid-111', firstName: 'علی', lastName: 'نام-جدید' }, { guid: 'guid-999', firstName: 'بی‌نگاشت', lastName: 'دوم' }]),
+        '/svc/leaves': leaveRows,
+        '/svc/missions': missionRows,
+      }),
+    })
+    check('پرسنل UNLINKED هیچ داده‌ای اعمال نکرد (unmapped=۲: نگاشت قطع‌شده + ردیف بی‌نگاشت)', r.ops.personnel.applied === 0 && r.ops.personnel.unmapped === 2, JSON.stringify(r.ops.personnel))
+    const local = await db.personnel.findUnique({ where: { id: personMapped.id } })
+    check('پروندهٔ محلی دست‌نخورده ماند', local?.lastName === 'قدیمی', local?.lastName ?? '')
+    check('مرخصی هم برای نگاشت قطع‌شده اعمال نشد', r.ops.leave.unmapped === 1 && r.ops.leave.applied === 0, JSON.stringify(r.ops.leave))
+  })
+
+  // v1.10.1 (§10-item6): the {since} placeholder receives the per-op watermark
+  // of the last SUCCESS/PARTIAL fetch; a row-level FAILED outcome never
+  // advances it (the same rows are refetched next run).
+  await section('[X] نشانگر افزایشی {since} — پیشرفت فقط با نتیجهٔ سالم', async () => {
+    await fullConfig()
+    await db.idealPersonMap.updateMany({ where: { personnelId: personMapped.id }, data: { status: 'ACTIVE' } })
+    // v1.10.1: this section's endpoint template USES {since} — the feature only
+    // manifests when the admin configures a {since}-aware path.
+    await setPath('ideal_path_list_employees', '/svc/employees?since={since}')
+    // start from a CLEAN personnel watermark (earlier sections already ran
+    // successful personnel syncs and wrote theirs)
+    await db.setting.delete({ where: { id: 'ideal_wm_personnel' } }).catch(() => null)
+    const seenUrls: string[] = []
+    const fetchSpy = (routes: Record<string, RouteHandler>): typeof fetch =>
+      (async (url: string | URL | Request) => {
+        seenUrls.push(String(url))
+        return router(routes)(url)
+      }) as unknown as typeof fetch
+    // first run: no watermark yet → {since} → empty
+    const r1 = await adapter.runIdealSync('MANUAL', actor, {
+      fetchImpl: fetchSpy({ '/svc/employees': employeeRow, '/svc/leaves': leaveRows, '/svc/missions': missionRows }),
+    })
+    const empUrl1 = seenUrls.find((u) => u.includes('/svc/employees')) ?? ''
+    check('اجرای اول since خالی فرستاد (هنوز نشانگری نیست)', empUrl1.endsWith('since='), empUrl1)
+    check('اجرای اول موفق', r1.ops.personnel.status === 'SUCCESS', r1.ops.personnel.status)
+    const wm1 = await db.setting.findUnique({ where: { id: 'ideal_wm_personnel' } })
+    check('نشانگر پرسنل پس از موفقیت ثبت شد', !!wm1 && !Number.isNaN(Date.parse(wm1.value)), wm1?.value ?? '')
+    // second run: the watermark rides into the URL
+    seenUrls.length = 0
+    const r2 = await adapter.runIdealSync('MANUAL', actor, {
+      fetchImpl: fetchSpy({ '/svc/employees': employeeRow, '/svc/leaves': leaveRows, '/svc/missions': missionRows }),
+    })
+    const empUrl2 = seenUrls.find((u) => u.includes('/svc/employees')) ?? ''
+    check('اجرای دوم since=زمان‌نشان را فرستاد', empUrl2.includes(`since=${encodeURIComponent(wm1?.value ?? '')}`), empUrl2)
+    // a row-level FAILED outcome must NOT advance the watermark
+    const wmBefore = (await db.setting.findUnique({ where: { id: 'ideal_wm_leave' } }))?.value ?? null
+    const rBad = await adapter.runIdealSync('MANUAL', actor, {
+      fetchImpl: router({
+        '/svc/employees': employeeRow,
+        '/svc/leaves': () => jsonResponse({ data: [{ id: 'LV-BAD', personGuid: 'guid-111' }] }), // missing span+status → row errors → FAILED
+        '/svc/missions': missionRows,
+      }),
+    })
+    check('ردیف خراب → عملیات FAILED', rBad.ops.leave.status === 'FAILED', rBad.ops.leave.status)
+    const wmAfter = (await db.setting.findUnique({ where: { id: 'ideal_wm_leave' } }))?.value ?? null
+    check('FAILED نشانگر را جابه‌جا نکرد', wmAfter === wmBefore, `${wmBefore} → ${wmAfter}`)
+  })
+
+  // v1.10.1 (§10-items12/14/16): a personnel conflict is AUDITED at raise time
+  // and the OPEN override's Ideal side is BACKFILLED with the fetched row —
+  // both sides genuinely comparable in the conflict card.
+  await section('[Y] مغایرت پرسنل: حسابرسی هنگام وقوع + تکمیل مقدار ایده‌آل override', async () => {
+    await fullConfig()
+    await db.idealPersonMap.updateMany({ where: { personnelId: personMapped.id }, data: { status: 'ACTIVE' } })
+    // the exact open override the personnel-PUT hook would create (placeholder Ideal side)
+    await db.idealOverrideLog.create({
+      data: {
+        personnelId: personMapped.id, entity: 'PERSONNEL', localId: personMapped.id,
+        localValue: JSON.stringify({ firstName: 'علی', lastName: 'قدیمی' }),
+        idealValue: JSON.stringify({ note: 'آخرین مقدار ایده‌آل در دسترس نیست — با همگام‌سازی بعدی تکمیل می‌شود' }),
+        reason: 'ویرایش محلی پروندهٔ پرسنل توسط tester', changedBy: 'tester',
+      },
+    })
+    const auditsBefore = await db.auditLog.count({ where: { action: 'IDEAL_PERSONNEL_CONFLICT' } })
+    const r = await adapter.runIdealSync('MANUAL', actor, {
+      fetchImpl: router({
+        '/svc/employees': () => jsonResponse([{ guid: 'guid-111', firstName: 'علی', lastName: 'خلاف-محلی' }]),
+        '/svc/leaves': leaveRows,
+        '/svc/missions': missionRows,
+      }),
+    })
+    check('عملیات پرسنل PARTIAL شد (مغایرت)', r.ops.personnel.status === 'PARTIAL' && r.ops.personnel.conflicts === 1, JSON.stringify(r.ops.personnel))
+    const auditsAfter = await db.auditLog.count({ where: { action: 'IDEAL_PERSONNEL_CONFLICT' } })
+    check('مغایرت هنگام وقوع در حسابرسی ثبت شد', auditsAfter === auditsBefore + 1, `${auditsBefore} → ${auditsAfter}`)
+    const map = await db.idealPersonMap.findFirst({ where: { personnelId: personMapped.id } })
+    check('نگاشت CONFLICT شد و مقدار ایده‌آل ثبت شد', map?.status === 'CONFLICT' && map?.idealName === 'علی خلاف-محلی', `${map?.status} / ${map?.idealName ?? ''}`)
+    const ov = await db.idealOverrideLog.findFirst({ where: { personnelId: personMapped.id, entity: 'PERSONNEL', resolvedAt: null }, orderBy: { createdAt: 'desc' } })
+    check('مقدار ایده‌آل override با دادهٔ واقعی منبع تکمیل شد', !!ov && !ov.idealValue.includes('در دسترس نیست') && ov.idealValue.includes('خلاف-محلی'), ov?.idealValue ?? '')
+  })
+
   console.log('════ ideal suite summary ════')
   console.log(`assertions: ${assertionsPassed} passed, ${assertionsFailed} failed`)
   console.log(`sections:   ${sectionsPassed} passed, ${sectionsFailed} failed`)

@@ -42,6 +42,10 @@ export function ReportsView({ user, boot }: Props) {
           leaks onto paper. Scoped to this view (unmounts with it). */}
       <style>{`
 @media print {
+  /* v1.10.1 (final-audit §3-item12): standard paper — A4 portrait with sane
+     margins (the browser's default was unbounded; multi-page wide tables now
+     break predictably and the repeated thead keeps every page readable). */
+  @page { size: A4; margin: 12mm; }
   body * { visibility: hidden; }
   .hozor-print, .hozor-print * { visibility: visible; }
   .hozor-print { position: absolute; inset: 0; width: 100%; }
@@ -425,6 +429,10 @@ function MonthlyTab({ boot }: { boot: Bootstrap }) {
             </div>
           </CardContent>
         </Card>
+        {/* v1.10.1 (final-audit §3-item5): the color legend prints with the
+            MONTHLY report too (not only the attendance tab) — every printed
+            report is self-explanatory. */}
+        <PrintStatusLegend />
         <PrintFooter />
       </div>
     </div>
@@ -903,6 +911,9 @@ function PayrollReportTab({ boot }: { boot: Bootstrap }) {
               </div>
             </CardContent>
           </Card>
+          {/* v1.10.1 (final-audit §3-item5): the color legend prints with the
+              PAYROLL report too — same reasoning as the monthly tab. */}
+          <PrintStatusLegend />
           <PrintFooter />
         </div>
       )}

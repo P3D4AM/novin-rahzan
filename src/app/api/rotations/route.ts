@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
-import { requirePerm } from '@/lib/rbac'
+import { requirePerm, resolveScope, scopeCheckIdList } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { datesBetween } from '@/lib/jalali'
 import { parseDayParam } from '@/lib/time'
@@ -20,7 +20,7 @@ export async function GET() {
 /** Apply a rotation: POST { rotationId, personIds, from, to } */
 export async function POST(req: NextRequest) {
   try {
-    (await requirePerm('shifts.edit'))
+    const access = await requirePerm('shifts.edit')
     const b = await req.json()
     const rotation = await db.shiftRotation.findUnique({ where: { id: b.rotationId } })
     if (!rotation) throw new ApiError(404, 'چرخش یافت نشد')
@@ -32,6 +32,9 @@ export async function POST(req: NextRequest) {
     if (!from || !to || to < from) throw new ApiError(400, 'بازه تاریخ نامعتبر')
     const personIds: string[] = b.personIds || []
     if (!personIds.length) throw new ApiError(400, 'پرسنل انتخاب نشده است')
+    // v1.10.1 (final-audit §6): scope-checked person list (all-or-nothing).
+    const scope = await resolveScope(access)
+    scopeCheckIdList(scope, personIds)
 
     // build day -> assignment map for one cycle starting at 'from'
     const cycle: Array<{ shiftId: string | null }> = []

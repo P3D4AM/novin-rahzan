@@ -58,6 +58,11 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
     const b = await req.json()
     const before = await db.personnel.findUnique({ where: { id } })
     if (!before) throw new ApiError(404, 'پرسنل یافت نشد')
+    // v1.10.1 (final-audit §6): a scoped editor may only edit people INSIDE
+    // their scope — the target person is checked BEFORE any mutation (404,
+    // never an existence leak; same rule as the GET above).
+    const scope = await resolveScope(access)
+    if (!scope.all && !scope.ids.has(id)) throw new ApiError(404, 'پرسنل یافت نشد')
     const { id: _id, createdAt, updatedAt, user: _user, defaultShiftEffectiveFrom, directManagerId, ...rest } = b
     // v1.10.0 (§2): cycle-safe direct-manager edits
     if (typeof directManagerId === 'string' && directManagerId && directManagerId !== before.directManagerId) {
@@ -139,6 +144,10 @@ export async function DELETE(_req: NextRequest, ctx: { params: Promise<{ id: str
     const { id } = await ctx.params
     const before = await db.personnel.findUnique({ where: { id }, select: { personnelCode: true, firstName: true, lastName: true } })
     if (!before) throw new ApiError(404, 'پرسنل یافت نشد')
+    // v1.10.1 (final-audit §6): a scoped deleter may only delete people
+    // INSIDE their scope (404-never-reveal, consistent with GET/PUT).
+    const scope = await resolveScope(access)
+    if (!scope.all && !scope.ids.has(id)) throw new ApiError(404, 'پرسنل یافت نشد')
     await db.personnel.delete({ where: { id } })
     await auditSensitive({
       userId: access.user.id, action: 'PERSONNEL_DELETE', entity: 'Personnel', entityId: id,

@@ -2,18 +2,44 @@ import { db } from '@/lib/db'
 import { addDays, tehranDayOf } from '@/lib/jalali'
 import { recalcDayForPerson } from '@/lib/attendance'
 import { enqueuePunchSmsCatchUp } from '@/lib/sms'
+import { realtimeSecret } from '@/lib/rt-secret'
 
 // internal emit endpoint (localhost only). HOZOR_RT_URL allows tests to
 // point emitRealtime at their own listener without touching production code.
 const RT_URL = process.env.HOZOR_RT_URL || 'http://localhost:3004/emit'
 
-/** Push an event to the realtime socket.io service (best effort) */
+/**
+ * v1.10.1 (final-audit §6 — security): every event is routed to EXACTLY the
+ * rooms of users entitled to hear it — computed from the payload itself, so
+ * no call site can accidentally fall back to a global broadcast:
+ *   notification      → u:<userId>        (the user's own bell — was a global
+ *                                          broadcast of OTHER users' bodies)
+ *   punch             → awvall + p:<id>   (ALL-scope attendance viewers +
+ *                                          scoped viewers covering that person
+ *                                          — was a global anonymous feed)
+ *   absence-sweep     → awvall            (managers only)
+ *   leave-request     → awvall            (managers only)
+ *   anything else     → sys               (authenticated users only — device
+ *                                          sync counters carry no person data)
+ * The realtime service delivers room-targeted ONLY and requires the shared
+ * secret on /emit (see mini-services/realtime/index.js).
+ */
+function defaultRoomsFor(event: string, payload: unknown): string[] {
+  const p = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>
+  if (event === 'notification') return p.userId ? [`u:${String(p.userId)}`] : []
+  if (event === 'punch') return p.personId ? ['awvall', `p:${String(p.personId)}`] : ['awvall']
+  if (event === 'absence-sweep' || event === 'leave-request') return ['awvall']
+  return ['sys']
+}
+
+/** Push an event to the realtime socket.io service (best effort).
+ *  v1.10.1: authenticated with the shared install secret + room-targeted. */
 export async function emitRealtime(event: string, payload: unknown) {
   try {
     await fetch(RT_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ event, payload }),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${realtimeSecret()}` },
+      body: JSON.stringify({ event, payload, rooms: defaultRoomsFor(event, payload) }),
       signal: AbortSignal.timeout(2000),
     })
   } catch {
@@ -45,9 +71,14 @@ export async function notifyUser(input: {
   const { userId, title, body, type = 'INFO', refId, dedupeKey, source = 'SYSTEM' } = input
   try {
     await db.notification.create({ data: { userId, title, body, type, refId, dedupeKey: dedupeKey ?? null, source } })
-  } catch {
+  } catch (err) {
     // unique(userId, dedupeKey) violation → this logical event was already
     // delivered to this user: the desired no-op (structural idempotency).
+    // v1.10.1 (final-audit §7): the catch is SCOPED to the dedupe violation —
+    // any other failure (SQLITE_BUSY, disk error) is LOUD, never silently
+    // misreported as "already delivered".
+    if ((err as { code?: string })?.code === 'P2002') return false
+    console.error('[notify] notification insert failed', err instanceof Error ? err.message : err)
     return false
   }
   await emitRealtime('notification', { userId, title, body, type })
@@ -102,21 +133,26 @@ export async function onPunchRecorded(input: {
 
   const rules = await db.notificationRule.findMany({ where: { enabled: true } })
 
-  const inRule = rules.find((r) => r.type === 'CHECKIN')
-  if (inRule && inRule.scope === 'ALL') {
+  // v1.10.1 (final-audit §7): the rule that GATES late notifications is now
+  // the one the UI actually exposes («تأخیر» / type LATE — the threshold input
+  // renders only for LATE rows). The v1.9.3 CHECKIN fallback keeps pre-1.10.1
+  // installs working when only the old rule row exists; a fresh seed (which
+  // enables LATE and disables CHECKIN) finally produces late notifications.
+  const lateRule = rules.find((r) => r.type === 'LATE') ?? rules.find((r) => r.type === 'CHECKIN')
+  if (lateRule && lateRule.scope === 'ALL') {
     // thresholdMin = minutes to consider "late notification"
     const today = tehranDayOf(timestamp)
     await recalcDayForPerson(personId, timestamp, input.direction)
     const daily = await db.dailyAttendance.findUnique({
       where: { personId_date: { personId, date: today } },
     })
-    if (daily && daily.lateMinutes > (inRule.thresholdMin || 0) && (inRule.thresholdMin || 0) >= 0) {
+    if (daily && daily.lateMinutes > (lateRule.thresholdMin || 0) && (lateRule.thresholdMin || 0) >= 0) {
       const mins = daily.lateMinutes
       // v1.10.0 (§7): dedupeKey LATE|person|day — the first late punch of the
       // day notifies; further punches CANNOT re-notify (v1.9.3 spammed one
       // notification per punch).
       await notifyRoles({
-        roles: [inRule.notifyRole],
+        roles: [lateRule.notifyRole],
         title: `تأخیر ${personName}`,
         body: `${personName} امروز با ${mins} دقیقه تأخیر وارد شد.`,
         type: 'LATE',

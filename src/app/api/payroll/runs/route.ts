@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
-import { requirePerm, auditSensitive } from '@/lib/rbac'
+import { requirePerm, resolveScope, requireAllScope, auditSensitive, type ScopeFilter } from '@/lib/rbac'
 import { computePayrollRun, parseLineJson, type RunComputationResult } from '@/lib/payroll-run'
 import type { PayLineItem } from '@/lib/payroll'
 
@@ -23,60 +23,97 @@ import type { PayLineItem } from '@/lib/payroll'
  *        mandatory reason, audited). The ORIGINAL line is never touched.
  * PUT  { action: 'amend-approve', amendmentId } → approve an amendment.
  * PUT  { action: 'amend-delete', amendmentId } → remove a DRAFT amendment.
+ *
+ * v1.10.1 (final-audit §6): ORG SCOPE is enforced server-side on every path —
+ * a scoped payroll viewer sees ONLY their subset's lines/amendments (scoped
+ * aggregates), and org-wide operations (compute/finalize/delete-run) require
+ * an UNRESTRICTED scope. Per-line operations (adjust/amend/approve/delete)
+ * check the LINE's person against the acting user's scope (404-never-reveal
+ * — salary data must never leave the authorized circle).
  */
+
+/** Visibility filter for payroll lines/amendments under the acting scope. */
+function scopePayPersonWhere(scope: ScopeFilter): Record<string, unknown> {
+  if (scope.all) return {}
+  if (!scope.ids.size) return { id: '___NONE___' } // visibly empty, never a leak
+  return { id: { in: [...scope.ids] } }
+}
+
 export async function GET(req: NextRequest) {
   try {
-    await requirePerm('payroll.view')
+    const ctx = await requirePerm('payroll.view')
+    // v1.10.1 (§6): every read path is scope-bounded server-side.
+    const scope = await resolveScope(ctx)
     const id = req.nextUrl.searchParams.get('id') || ''
     if (id) {
       const run = await db.payrollRun.findUnique({
         where: { id },
         include: {
           lines: {
+            // scoped viewer → ONLY in-scope lines (salary data of out-of-scope
+            // people never leaves the process)
+            where: scope.all ? undefined : { personnel: scopePayPersonWhere(scope) },
             include: { personnel: { select: { id: true, firstName: true, lastName: true, personnelCode: true, department: { select: { name: true } } } } },
             orderBy: { personnel: { personnelCode: 'asc' } },
           },
           amendments: {
+            where: scope.all ? undefined : { personnel: scopePayPersonWhere(scope) },
             include: { personnel: { select: { firstName: true, lastName: true, personnelCode: true } } },
             orderBy: { createdAt: 'asc' },
           },
         },
       })
       if (!run) throw new ApiError(404, 'دوره یافت نشد')
-      return NextResponse.json({ run })
+      if (!scope.all && run.lines.length === 0 && run.amendments.length === 0) {
+        // nothing visible inside the scope → indistinguishable from "no such run"
+        throw new ApiError(404, 'دوره یافت نشد')
+      }
+      return NextResponse.json({ run, scopeLimited: !scope.all })
     }
     const runs = await db.payrollRun.findMany({
       orderBy: [{ jYear: 'desc' }, { jMonth: 'desc' }],
       include: {
-        lines: { select: { id: true, netPay: true, grossEarnings: true, totalDeductions: true, adjusted: true } },
-        amendments: { select: { id: true, oldNetPay: true, newNetPay: true, status: true } },
+        lines: {
+          where: scope.all ? undefined : { personnel: scopePayPersonWhere(scope) },
+          select: { id: true, netPay: true, grossEarnings: true, totalDeductions: true, adjusted: true },
+        },
+        amendments: {
+          where: scope.all ? undefined : { personnel: scopePayPersonWhere(scope) },
+          select: { id: true, oldNetPay: true, newNetPay: true, status: true },
+        },
       },
     })
     return NextResponse.json({
-      runs: runs.map((r) => {
-        const approvedAmendments = r.amendments.filter((a) => a.status === 'APPROVED')
-        const amendmentDelta = approvedAmendments.reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
-        return {
-          id: r.id,
-          jYear: r.jYear,
-          jMonth: r.jMonth,
-          title: r.title,
-          status: r.status,
-          periodStart: r.periodStart,
-          periodEnd: r.periodEnd,
-          finalizedAt: r.finalizedAt,
-          finalizedBy: r.finalizedBy,
-          lineCount: r.lines.length,
-          totalGross: r.lines.reduce((s, l) => s + l.grossEarnings, 0),
-          totalDeductions: r.lines.reduce((s, l) => s + l.totalDeductions, 0),
-          // v1.10.0 (§3): the run total = frozen lines + APPROVED amendment
-          // deltas — amendments are NEVER silently merged into lines.
-          totalNet: r.lines.reduce((s, l) => s + l.netPay, 0) + amendmentDelta,
-          adjustedCount: r.lines.filter((l) => l.adjusted).length,
-          amendmentCount: r.amendments.length,
-          approvedAmendmentCount: approvedAmendments.length,
-        }
-      }),
+      scopeLimited: !scope.all,
+      runs: runs
+        // a scoped viewer only learns about runs that have at least one
+        // visible line/amendment for them (no existence leak of empty periods)
+        .filter((r) => scope.all || r.lines.length > 0 || r.amendments.length > 0)
+        .map((r) => {
+          const approvedAmendments = r.amendments.filter((a) => a.status === 'APPROVED')
+          const amendmentDelta = approvedAmendments.reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
+          return {
+            id: r.id,
+            jYear: r.jYear,
+            jMonth: r.jMonth,
+            title: r.title,
+            status: r.status,
+            periodStart: r.periodStart,
+            periodEnd: r.periodEnd,
+            finalizedAt: r.finalizedAt,
+            finalizedBy: r.finalizedBy,
+            lineCount: r.lines.length,
+            totalGross: r.lines.reduce((s, l) => s + l.grossEarnings, 0),
+            totalDeductions: r.lines.reduce((s, l) => s + l.totalDeductions, 0),
+            // v1.10.0 (§3): the run total = frozen lines + APPROVED amendment
+            // deltas — amendments are NEVER silently merged into lines.
+            // (v1.10.1: all sums are over the SCOPED subset only)
+            totalNet: r.lines.reduce((s, l) => s + l.netPay, 0) + amendmentDelta,
+            adjustedCount: r.lines.filter((l) => l.adjusted).length,
+            amendmentCount: r.amendments.length,
+            approvedAmendmentCount: approvedAmendments.length,
+          }
+        }),
     })
   } catch (err) {
     return fail(err)
@@ -86,6 +123,9 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requirePerm('payroll.compute')
+    // v1.10.1 (§6): computing a period writes lines for EVERY active person —
+    // an org-wide mutation; only an UNRESTRICTED scope may run it.
+    await requireAllScope(ctx)
     const b = await req.json()
     const jYear = Number(b.jYear)
     const jMonth = Number(b.jMonth)
@@ -125,6 +165,9 @@ export async function PUT(req: NextRequest) {
 
     if (b.action === 'finalize') {
       const ctx = await requirePerm('payroll.finalize')
+      // v1.10.1 (§6): finalizing locks the WHOLE period — org-wide operation,
+      // restricted scope may not run it.
+      await requireAllScope(ctx)
       if (!b.id) throw new ApiError(400, 'شناسه دوره الزامی است')
       const run = await db.payrollRun.findUnique({ where: { id: b.id }, include: { lines: { select: { id: true } } } })
       if (!run) throw new ApiError(404, 'دوره یافت نشد')
@@ -151,6 +194,11 @@ export async function PUT(req: NextRequest) {
       if (!b.key || !b.label) throw new ApiError(400, 'کلید و عنوان ردیف اصلاح الزامی است')
       const line = await db.payrollLine.findUnique({ where: { id: b.lineId } })
       if (!line) throw new ApiError(404, 'فیش یافت نشد')
+      // v1.10.1 (§6): the line's person must be inside the acting scope.
+      {
+        const scope = await resolveScope(ctx)
+        if (!scope.all && !scope.ids.has(line.personnelId)) throw new ApiError(404, 'فیش یافت نشد')
+      }
       const run = await db.payrollRun.findUnique({ where: { id: line.runId } })
       // v1.10.0 (§3) — THE FIX: FINALIZED lines are FROZEN. The v1.9.3 route
       // edited them in place, breaking the documented lock contract.
@@ -201,8 +249,25 @@ export async function PUT(req: NextRequest) {
       if (!b.reason || !String(b.reason).trim()) throw new ApiError(400, 'ثبت دلیل اصلاحیه الزامی است')
       const orig = await db.payrollLine.findUnique({ where: { id: b.lineId } })
       if (!orig) throw new ApiError(404, 'فیش یافت نشد')
+      // v1.10.1 (§6): amendments carry salary data of the line's person — the
+      // person must be inside the acting scope (404-never-reveal).
+      {
+        const scope = await resolveScope(ctx)
+        if (!scope.all && !scope.ids.has(orig.personnelId)) throw new ApiError(404, 'فیش یافت نشد')
+      }
       const run = await db.payrollRun.findUnique({ where: { id: orig.runId } })
       if (!run || run.status !== 'FINALIZED') throw new ApiError(400, 'اصلاحیه فقط برای دورهٔ نهایی‌شده معنا دارد')
+      // v1.10.1 (final-audit §9-item8): ONE OPEN (DRAFT) AMENDMENT PER LINE —
+      // a second DRAFT for the same sourceLine would double-apply the same
+      // correction when both are approved (the designed "soft unique key" of
+      // AUDIT-v1.10.0.md was never wired; this closes the only remaining
+      // double-counting vector).
+      const openDraft = await db.payrollAmendment.findFirst({
+        where: { sourceLineId: orig.id, status: 'DRAFT' },
+      })
+      if (openDraft) {
+        throw new ApiError(400, 'برای این فیش یک اصلاحیهٔ پیش‌نویس باز وجود دارد — ابتدا آن را تأیید یا حذف کنید')
+      }
       // explicit adjustments array: [{kind, key, label, amount, insuranceSubject?, taxSubject?}]
       const raw = Array.isArray(b.adjustments) ? b.adjustments : []
       if (!raw.length) throw new ApiError(400, 'حداقل یک ردیف اصلاحیه لازم است')
@@ -251,6 +316,11 @@ export async function PUT(req: NextRequest) {
       if (!b.amendmentId) throw new ApiError(400, 'شناسه اصلاحیه الزامی است')
       const row = await db.payrollAmendment.findUnique({ where: { id: b.amendmentId } })
       if (!row) throw new ApiError(404, 'اصلاحیه یافت نشد')
+      // v1.10.1 (§6): the amendment's person must be inside the acting scope.
+      {
+        const scope = await resolveScope(ctx)
+        if (!scope.all && !scope.ids.has(row.personnelId)) throw new ApiError(404, 'اصلاحیه یافت نشد')
+      }
       if (b.action === 'amend-delete') {
         if (row.status === 'APPROVED') throw new ApiError(400, 'اصلاحیهٔ تأییدشده حذف نمی‌شود')
         await db.payrollAmendment.delete({ where: { id: row.id } })
@@ -261,9 +331,25 @@ export async function PUT(req: NextRequest) {
         return NextResponse.json({ ok: true })
       }
       if (row.status === 'APPROVED') throw new ApiError(400, 'این اصلاحیه قبلاً تأیید شده است')
+      // v1.10.1 (final-audit §9-item8/9): re-derive the before-value at APPROVE
+      // time — other amendments may have been approved since this DRAFT was
+      // created, so a creation-time snapshot can be stale. The DELTA
+      // (newNetPay − oldNetPay) is preserved; only the recorded old→new chain
+      // is re-anchored to the CURRENT effective value (order-independent
+      // totals, honest history).
+      const priorDeltaExcludingSelf = (await db.payrollAmendment.findMany({
+        where: { sourceLineId: row.sourceLineId, status: 'APPROVED' },
+      })).reduce((s, a) => s + (a.newNetPay - a.oldNetPay), 0)
+      const sourceLine = await db.payrollLine.findUnique({ where: { id: row.sourceLineId } })
+      if (!sourceLine) throw new ApiError(404, 'فیش اصلی یافت نشد')
+      const effectiveOld = sourceLine.netPay + priorDeltaExcludingSelf
+      const delta = row.newNetPay - row.oldNetPay
       const updated = await db.payrollAmendment.update({
         where: { id: row.id },
-        data: { status: 'APPROVED', approvedBy: ctx.user.username, approvedAt: new Date() },
+        data: {
+          status: 'APPROVED', approvedBy: ctx.user.username, approvedAt: new Date(),
+          oldNetPay: effectiveOld, newNetPay: effectiveOld + delta,
+        },
       })
       await auditSensitive({
         userId: ctx.user.id, action: 'PAYROLL_AMENDMENT_APPROVE', entity: 'PayrollAmendment', entityId: row.id,
@@ -282,6 +368,8 @@ export async function PUT(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   try {
     const ctx = await requirePerm('payroll.compute')
+    // v1.10.1 (§6): deleting a period removes every line — org-wide operation.
+    await requireAllScope(ctx)
     const id = req.nextUrl.searchParams.get('id') || ''
     const run = await db.payrollRun.findUnique({ where: { id } })
     if (!run) throw new ApiError(404, 'دوره یافت نشد')

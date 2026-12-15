@@ -346,20 +346,54 @@ export interface IdealSyncOutcome {
 /* Operation: personnel master data                                   */
 /* ------------------------------------------------------------------ */
 
+/** v1.10.1 (final-audit §10-item6): per-op INCREMENTAL WATERMARKS.
+ * The {since} template placeholder is filled with the ISO time of the last
+ * SUCCESSFUL fetch (a Setting key per op) — an endpoint that supports
+ * incremental retrieval receives it; a template without {since} is a full
+ * fetch + idempotent apply, exactly as before. A FAILED row-level outcome
+ * never advances the watermark (the same rows are refetched next run). */
+const WM_KEYS = { personnel: 'ideal_wm_personnel', leave: 'ideal_wm_leave', mission: 'ideal_wm_mission' } as const
+
+async function readWatermark(key: string): Promise<string | undefined> {
+  try {
+    const row = await db.setting.findUnique({ where: { id: key } })
+    return row?.value || undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function writeWatermark(key: string): Promise<void> {
+  try {
+    const now = new Date().toISOString()
+    await db.setting.upsert({ where: { id: key }, create: { id: key, value: now }, update: { value: now } })
+  } catch {
+    /* the watermark is an optimization — a failed write degrades to a full fetch */
+  }
+}
+
 async function syncPersonnelOp(settings: IdealSettings, actingUser: { id: string; username: string }, opts: IdealTransportOptions): Promise<IdealSyncOpResult> {
-  const payload = await fetchTemplate(settings, settings.templates.listEmployeesPath, opts)
+  const since = await readWatermark(WM_KEYS.personnel)
+  const payload = await fetchTemplate(settings, settings.templates.listEmployeesPath, opts, since)
   const rows = extractRows(payload, ['data', 'items', 'result', 'employees', 'persons']).map((r) => normalizePerson(r))
   let applied = 0
   let conflicts = 0
+  let unmapped = 0
   const rowErrors: string[] = []
   for (const row of rows) {
     if (!row.guid && !row.code) { rowErrors.push('ردیف پرسنل بدون شناسه'); continue }
     const map = await db.idealPersonMap.findFirst({
       where: {
-        OR: [...(row.guid ? [{ idealGuid: row.guid }] : []), ...(row.code ? [{ idealCode: row.code }] : [])],
+        AND: [
+          { OR: [...(row.guid ? [{ idealGuid: row.guid }] : []), ...(row.code ? [{ idealCode: row.code }] : [])] },
+          // v1.10.1 (final-audit §10): UNLINKED maps are deliberately severed —
+          // an unlinked mapping must NOT apply Ideal data anymore (the resolve
+          // UI's UNLINKED outcome now means what it says).
+          { status: { in: ['ACTIVE', 'CONFLICT'] } },
+        ],
       },
     })
-    if (!map) continue // unmapped — counted only, never auto-created
+    if (!map) { unmapped++; continue } // unmapped — counted (v1.10.1), never auto-created
     applied++
     const local = await db.personnel.findUnique({ where: { id: map.personnelId } })
     if (!local) continue
@@ -372,6 +406,25 @@ async function syncPersonnelOp(settings: IdealSettings, actingUser: { id: string
       // an explicit override exists — local wins, conflict flagged for review
       conflicts++
       await db.idealPersonMap.update({ where: { id: map.id }, data: { status: 'CONFLICT', idealName, lastSeenAt: new Date() } })
+      // v1.10.1 (final-audit §10-items12/14/16): the conflict is AUDITED at raise
+      // time (parity with span conflicts) and the OPEN override's Ideal side is
+      // BACKFILLED with the fetched row — both values genuinely comparable.
+      if (override.idealValue && typeof override.idealValue === 'string' && override.idealValue.includes('در دسترس نیست')) {
+        await db.idealOverrideLog.update({
+          where: { id: override.id },
+          data: { idealValue: JSON.stringify({ firstName: row.firstName ?? '', lastName: row.lastName ?? '', department: row.department ?? null, source: 'ideal-sync' }) },
+        }).catch(() => {})
+      }
+      await auditSensitive({
+        userId: actingUser.id,
+        action: 'IDEAL_PERSONNEL_CONFLICT',
+        entity: 'IdealPersonMap',
+        entityId: map.id,
+        old: { localName: `${local.firstName} ${local.lastName}`.trim(), status: map.status },
+        new: { idealName, status: 'CONFLICT' },
+        reason: 'مغایرت دادهٔ پرسنل ایده‌آل با اصلاح محلی — نیازمند تصمیم مدیر',
+        source: 'IDEAL',
+      }).catch(() => {})
       continue
     }
     if (idealName && idealName !== `${local.firstName} ${local.lastName}`.trim() && !override) {
@@ -396,12 +449,15 @@ async function syncPersonnelOp(settings: IdealSettings, actingUser: { id: string
     await db.idealPersonMap.update({ where: { id: map.id }, data: { idealName: idealName || map.idealName, lastSeenAt: new Date(), status: 'ACTIVE' } })
   }
   const status: IdealOpStatus = conflicts > 0 ? 'PARTIAL' : rowErrors.length && applied === 0 ? 'FAILED' : rowErrors.length ? 'PARTIAL' : 'SUCCESS'
+  // v1.10.1 (§10-item6): a successful (or partially successful) fetch advances
+  // the {since} watermark — a row-level FAILED outcome does NOT (refetch next run).
+  if (status === 'SUCCESS' || status === 'PARTIAL') await writeWatermark(WM_KEYS.personnel)
   return {
     status,
     seen: rows.length,
     applied,
     conflicts,
-    unmapped: 0,
+    unmapped,
     rowErrors: rowErrors.length,
     attempts: opts.attempts?.n ?? 0,
     error: conflicts > 0 || rowErrors.length
@@ -428,9 +484,16 @@ interface SpanApplyPlan {
 async function resolveSpanPerson(row: IdealSpanRow): Promise<string | null> {
   const map = await db.idealPersonMap.findFirst({
     where: {
-      OR: [
-        ...(row.personGuid ? [{ idealGuid: row.personGuid }] : []),
-        ...(row.personCode ? [{ idealCode: row.personCode }] : []),
+      AND: [
+        {
+          OR: [
+            ...(row.personGuid ? [{ idealGuid: row.personGuid }] : []),
+            ...(row.personCode ? [{ idealCode: row.personCode }] : []),
+          ],
+        },
+        // v1.10.1 (final-audit §10): UNLINKED maps are severed for span
+        // resolution too — consistent with the personnel op and the UI.
+        { status: { in: ['ACTIVE', 'CONFLICT'] } },
       ],
     },
   })
@@ -598,7 +661,9 @@ async function syncSpanOp(
   if (!type) throw new IdealNotConfiguredError([kind === 'LEAVE' ? 'نوع مرخصی محلی (حذف شده — دوباره انتخاب کنید)' : 'نوع مأموریت محلی (حذف شده — دوباره انتخاب کنید)'])
   if (kind === 'MISSION' && !type.isMission) throw new IdealNotConfiguredError(['نوع مأموریت محلی باید پرچم «مأموریت» داشته باشد'])
 
-  const payload = await fetchTemplate(settings, path, opts)
+  const wmKey = kind === 'LEAVE' ? WM_KEYS.leave : WM_KEYS.mission
+  const since = await readWatermark(wmKey)
+  const payload = await fetchTemplate(settings, path, opts, since)
   const rawRows = extractRows(payload, kind === 'LEAVE' ? ['data', 'items', 'result', 'leaves', 'absences', 'requests'] : ['data', 'items', 'result', 'missions', 'requests'])
   let applied = 0
   let conflicts = 0
@@ -655,6 +720,9 @@ async function syncSpanOp(
     : rowErrors.length || conflicts
       ? 'PARTIAL'
       : 'SUCCESS'
+  // v1.10.1 (§10-item6): advance the {since} watermark only when the fetch
+  // produced a usable outcome (SUCCESS/PARTIAL); a row-level FAILED refetches.
+  if (status === 'SUCCESS' || status === 'PARTIAL') await writeWatermark(wmKey)
   return {
     status,
     seen: rawRows.length,

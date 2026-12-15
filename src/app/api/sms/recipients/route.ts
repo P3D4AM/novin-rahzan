@@ -100,6 +100,57 @@ export async function POST(req: NextRequest) {
   try {
     const ctx = await requirePerm('sms.manage_recipients')
     const b = await req.json()
+    // v1.10.1 (final-audit §5-item7): ROLE-BASED recipients — the task requires
+    // recipients be selectable from users AND ROLES. A role selection expands
+    // to ONE recipient row per ACTIVE user of that role (users who already have
+    // a row are skipped, honestly counted). Each user then maintains their own
+    // phone numbers; a row without phones simply sends nothing until filled.
+    if (b.roleSlug) {
+      const role = await db.role.findUnique({ where: { slug: String(b.roleSlug) } })
+      if (!role) throw new ApiError(400, 'نقش انتخاب‌شده وجود ندارد')
+      if (role.active === false) throw new ApiError(400, 'نقش غیرفعال نمی‌تواند گیرنده بسازد')
+      const users = await db.user.findMany({ where: { role: role.slug, active: true } })
+      if (!users.length) throw new ApiError(400, 'کاربر فعالی با این نقش نیست')
+      const watchMode = ['SELF', 'ALL', 'DEPARTMENTS', 'PERSONS'].includes(b.watchMode) ? b.watchMode : 'SELF'
+      const watchIds = parseWatch(watchMode, b.watchIds)
+      const existing = await db.smsRecipient.findMany({ where: { userId: { in: users.map((u) => u.id) } }, select: { userId: true } })
+      const taken = new Set(existing.map((r) => r.userId))
+      const created: string[] = []
+      let skippedScope = 0
+      for (const u of users) {
+        if (taken.has(u.id)) continue
+        // one user with a too-narrow scope is SKIPPED (counted), never aborts
+        // the whole role expansion
+        let interlocked: { watchMode: string; watchIds: string[] }
+        try {
+          interlocked = await interlockWatch(watchMode, watchIds, u.id)
+        } catch {
+          skippedScope++
+          continue
+        }
+        const row = await db.smsRecipient.create({
+          data: {
+            userId: u.id,
+            phonesJson: '[]',
+            onIn: b.onIn !== false,
+            onOut: b.onOut !== false,
+            enabled: b.enabled !== false,
+            watchMode: interlocked.watchMode,
+            watchJson: JSON.stringify(interlocked.watchIds),
+            note: `نقش: ${role.name}${b.note ? ' — ' + String(b.note) : ''}`,
+            legacy: false,
+            createdBy: ctx.user.username,
+          },
+        })
+        created.push(row.id)
+      }
+      await auditSensitive({
+        userId: ctx.user.id, action: 'SMS_RECIPIENT_CREATE_ROLE', entity: 'SmsRecipient',
+        new: { roleSlug: role.slug, users: users.length, created: created.length, skippedExisting: taken.size, skippedScope, watchMode },
+        reason: 'ایجاد گیرندهٔ پیامک بر پایهٔ نقش',
+      })
+      return NextResponse.json({ ok: true, created: created.length, skippedExisting: users.length - created.length - skippedScope, skippedScope })
+    }
     const phones = parsePhones(b.phones)
     if (!phones) throw new ApiError(400, 'حداقل یک شمارهٔ موبایل معتبر لازم است (09xxxxxxxxx)')
     const watchMode = ['SELF', 'ALL', 'DEPARTMENTS', 'PERSONS'].includes(b.watchMode) ? b.watchMode : 'SELF'

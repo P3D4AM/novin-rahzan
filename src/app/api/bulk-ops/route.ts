@@ -18,7 +18,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server'
 import { ApiError } from '@/lib/auth'
-import { requirePerm } from '@/lib/rbac'
+import { requirePerm, resolveScope } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import {
   bulkEditPunches, bulkDeletePunches, bulkDeleteRawPunches, bulkOverrideDaily, bulkDeleteDaily,
@@ -39,32 +39,36 @@ export async function POST(req: NextRequest) {
       : entity === 'daily' && action === 'delete' ? 'attendance.delete'
       : null
     if (!perm) throw new ApiError(400, 'عملیات گروهی نامعتبر')
-    const user = (await requirePerm(perm)).user
+    const access = await requirePerm(perm)
+    const user = access.user
+    // v1.10.1 (final-audit §6): every bulk op is bounded by the acting user's
+    // org scope — one out-of-scope row rejects the whole batch (404).
+    const scope = await resolveScope(access)
 
     if (entity === 'punch' && action === 'edit') {
       if (!b.direction && !b.editReason) throw new ApiError(400, 'یکی از فیلدهای جهت یا یادداشت الزامی است')
-      const r = await bulkEditPunches({ ids: b.ids, direction: b.direction, editReason: b.editReason, actor: { id: user.id, username: user.username } })
+      const r = await bulkEditPunches({ scope, ids: b.ids, direction: b.direction, editReason: b.editReason, actor: { id: user.id, username: user.username } })
       return NextResponse.json({ ok: true, ...r })
     }
     if (entity === 'punch' && action === 'delete') {
-      const r = await bulkDeletePunches({ ids: b.ids, reason: b.reason, actor: { id: user.id, username: user.username } })
+      const r = await bulkDeletePunches({ scope, ids: b.ids, reason: b.reason, actor: { id: user.id, username: user.username } })
       return NextResponse.json({ ok: true, ...r })
     }
     if (entity === 'raw' && action === 'delete') {
-      const r = await bulkDeleteRawPunches({ ids: b.ids, reason: b.reason, actor: { id: user.id, username: user.username } })
+      const r = await bulkDeleteRawPunches({ scope, ids: b.ids, reason: b.reason, actor: { id: user.id, username: user.username } })
       return NextResponse.json({ ok: true, ...r })
     }
     if (entity === 'daily' && action === 'edit') {
       if (b.clear === true) {
-        const r = await bulkOverrideDaily({ ids: b.ids, override: null, actor: { id: user.id, username: user.username } })
+        const r = await bulkOverrideDaily({ scope, ids: b.ids, override: null, actor: { id: user.id, username: user.username } })
         return NextResponse.json({ ok: true, cleared: r.overridden, ...r })
       }
       const override = normalizeDailyOverride(b)
-      const r = await bulkOverrideDaily({ ids: b.ids, override, actor: { id: user.id, username: user.username } })
+      const r = await bulkOverrideDaily({ scope, ids: b.ids, override, actor: { id: user.id, username: user.username } })
       return NextResponse.json({ ok: true, ...r })
     }
     if (entity === 'daily' && action === 'delete') {
-      const r = await bulkDeleteDaily({ ids: b.ids, reason: b.reason, actor: { id: user.id, username: user.username } })
+      const r = await bulkDeleteDaily({ scope, ids: b.ids, reason: b.reason, actor: { id: user.id, username: user.username } })
       return NextResponse.json({ ok: true, ...r })
     }
     throw new ApiError(400, 'عملیات گروهی نامعتبر')

@@ -105,8 +105,14 @@ export async function DELETE(req: NextRequest) {
   try {
     const ctx = await requirePerm('leave.delete')
     const id = req.nextUrl.searchParams.get('id') || ''
-    const cert = await db.leaveCertificateFile.findUnique({ where: { id } })
+    const cert = await db.leaveCertificateFile.findUnique({ where: { id }, include: { leaveRequest: { select: { personId: true } } } })
     if (!cert) throw new ApiError(404, 'گواهی یافت نشد')
+    // v1.10.1 (final-audit §6): the certificate belongs to a person's leave —
+    // the person must be inside the acting user's scope (404-never-reveal).
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(cert.leaveRequest.personId)) throw new ApiError(404, 'گواهی یافت نشد')
+    }
     await db.leaveCertificateFile.delete({ where: { id } })
     await db.auditLog.create({
       data: { userId: ctx.user.id, action: 'LEAVE_CERTIFICATE_DELETE', entity: 'LeaveCertificateFile', entityId: id, reason: 'حذف فایل گواهی' },

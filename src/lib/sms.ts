@@ -38,6 +38,7 @@
 
 import { db } from '@/lib/db'
 import { formatJalaliMarker, formatTehranTime, dayMarkerOf } from '@/lib/time'
+import { getAccess, resolveScope } from '@/lib/rbac'
 import { decryptSecret, isEncryptedSecret } from '@/lib/secret-box'
 
 export const PARSGREEN_SEND_URL = 'https://sms.parsgreen.ir/Apiv2/Message/SendSms'
@@ -179,6 +180,13 @@ async function readSettings(keys: string[]): Promise<Record<string, string>> {
     // other setting stays a plain string exactly as before.
     out[r.id] = r.id === 'sms_api_key' ? readSmsApiKey(r.value) : r.value
   }
+  // v1.10.1 (final-audit §5-item2): an EMPTY stored template falls back to the
+  // real Persian default — a fresh install (or a legacy cleared row) must
+  // never render blank SMS. The PUT validation makes new empty rows
+  // impossible; this covers the rows that already exist.
+  for (const k of ['sms_template_in', 'sms_template_out'] as const) {
+    if (!String(out[k] ?? '').trim()) out[k] = SMS_SETTING_DEFAULTS[k]
+  }
   return out
 }
 
@@ -228,8 +236,8 @@ export function smsBackoffSeconds(attempt: number): number {
 export async function enqueuePunchSmsCatchUp(input: {
   personId: string
   since: Date
-}): Promise<{ enqueued: number; skippedUnknown: number }> {
-  const out = { enqueued: 0, skippedUnknown: 0 }
+}): Promise<{ enqueued: number; skippedUnknown: number; skippedBlank: number; skippedOutOfScope: number }> {
+  const out = { enqueued: 0, skippedUnknown: 0, skippedBlank: 0, skippedOutOfScope: 0 }
   try {
     const settings = await readSettings(Object.keys(SMS_SETTING_DEFAULTS).concat(['sms_api_key']))
     if (settings.sms_enabled !== 'true') return out
@@ -241,13 +249,13 @@ export async function enqueuePunchSmsCatchUp(input: {
       }),
       db.smsRecipient.findMany({
         where: { enabled: true },
-        include: { user: { select: { id: true, personnelId: true } } },
+        include: { user: { select: { id: true, username: true, fullName: true, role: true, personnelId: true } } },
       }),
     ])
     if (!person) return out
     // recipients whose WATCH set covers this person (interlocked with their
     // RBAC scope at write time; ALL was collapsed to PERSONS for scoped users)
-    const watching = recipients.filter((r) => {
+    const watchMatches = recipients.filter((r) => {
       const watch = JSON.parse(r.watchJson || '[]') as string[]
       switch (r.watchMode) {
         case 'SELF':
@@ -262,6 +270,34 @@ export async function enqueuePunchSmsCatchUp(input: {
           return false
       }
     })
+    // v1.10.1 (final-audit §5-item10): RE-INTERLOCK AT ENQUEUE — the watch set
+    // is checked against the recipient user's CURRENT org scope on every pass.
+    // A manager whose role/scope shrank AFTER the row was saved stops receiving
+    // out-of-scope SMS immediately (the write-time interlock alone went stale).
+    // Legacy rows without a user link keep their saved behavior (documented).
+    const watching: typeof watchMatches = []
+    for (const r of watchMatches) {
+      if (!r.user) {
+        watching.push(r)
+        continue
+      }
+      try {
+        const ctx = await getAccess({
+          id: r.user.id, username: r.user.username, role: r.user.role as 'SUPER_ADMIN' | 'ADMIN' | 'APPROVER' | 'EMPLOYEE',
+          fullName: r.user.fullName, personId: r.user.personnelId,
+        })
+        if (ctx.scopeType === 'ALL') {
+          watching.push(r)
+          continue
+        }
+        const scope = await resolveScope(ctx)
+        if (scope.ids.has(person.id)) watching.push(r)
+        else out.skippedOutOfScope++
+      } catch {
+        // a broken recipient row never widens delivery — skip it loudly
+        out.skippedOutOfScope++
+      }
+    }
     if (!watching.length) return out
 
     const punches = await db.punchRecord.findMany({
@@ -300,6 +336,12 @@ export async function enqueuePunchSmsCatchUp(input: {
         device: (pu.deviceId ? deviceNames.get(pu.deviceId) : undefined) ?? '—',
         department: pu.person?.department?.name ?? '—',
       })
+      // v1.10.1 (final-audit §5-item2): a rendered EMPTY body is never queued —
+      // a blank SMS is never what anyone subscribed to.
+      if (!body.trim()) {
+        out.skippedBlank++
+        continue
+      }
       // v1.10.0 (§6): MULTI-PHONE recipients — every phone of every watching
       // recipient gets at most ONE message per punch (unique(punchId, phone)).
       const phones: string[] = []

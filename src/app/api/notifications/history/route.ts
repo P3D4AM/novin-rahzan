@@ -33,6 +33,14 @@ export async function GET(req: NextRequest) {
     const where: Record<string, unknown> = {}
     if (!wide) where.userId = ctx.user.id
     else if (sp.get('userId')) where.userId = sp.get('userId')
+    // v1.10.1 (final-audit §7-item5): RECIPIENT FILTER by username — resolved
+    // server-side to the user id WITHOUT any new permission surface (a
+    // notifications.history holder needs no users.view to filter by a name;
+    // unknown username → visibly empty result, never an existence oracle).
+    else if (sp.get('username')) {
+      const u = await db.user.findUnique({ where: { username: String(sp.get('username')).trim() }, select: { id: true } })
+      where.userId = u?.id ?? '___NONE___'
+    }
     if (q) {
       where.OR = [{ title: { contains: q } }, { body: { contains: q } }]
     }

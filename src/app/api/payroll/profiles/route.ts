@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
-import { requirePerm } from '@/lib/rbac'
+import { requirePerm, resolveScope } from '@/lib/rbac'
 import { fail } from '@/lib/api'
 import { parseInstantParam, parseDayParam } from '@/lib/time'
 
@@ -15,17 +15,25 @@ import { parseInstantParam, parseDayParam } from '@/lib/time'
  * POST  { personnelId, effectiveFrom, ...fields } → new profile (closes the previous)
  * PUT   { id, ...fields } → edit a profile that no FINALIZED line references
  * DELETE ?id= → remove a profile nothing references (guarded)
+ *
+ * v1.10.1 (final-audit §6): ORG SCOPE enforced — a scoped profile manager only
+ * reads/writes profiles of people inside their scope (404-never-reveal; a
+ * salary profile is as sensitive as a payslip).
  */
 export async function GET(req: NextRequest) {
   try {
-    (await requirePerm('payroll.manage_profiles'))
+    const ctx = await requirePerm('payroll.manage_profiles')
+    const scope = await resolveScope(ctx)
     const personnelId = req.nextUrl.searchParams.get('personnelId') || ''
-    const where = personnelId ? { personnelId } : undefined
+    if (personnelId && !scope.all && !scope.ids.has(personnelId)) {
+      throw new ApiError(404, 'پرسنل یافت نشد')
+    }
+    const where = personnelId ? { personnelId } : scope.all ? undefined : { personnelId: { in: [...scope.ids] } }
     const profiles = await db.salaryProfile.findMany({
       where,
       orderBy: [{ personnelId: 'asc' }, { effectiveFrom: 'desc' }],
     })
-    return NextResponse.json({ profiles })
+    return NextResponse.json({ profiles, scopeLimited: !scope.all })
   } catch (err) {
     return fail(err)
   }
@@ -103,11 +111,17 @@ function validateBody(b: Record<string, unknown>) {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = (await requirePerm('payroll.manage_profiles')).user
+    const ctx = await requirePerm('payroll.manage_profiles')
+    const user = ctx.user
     const b = await req.json()
     if (!b.personnelId) throw new ApiError(400, 'شناسه پرسنل الزامی است')
     const person = await db.personnel.findUnique({ where: { id: b.personnelId } })
     if (!person) throw new ApiError(404, 'پرسنل یافت نشد')
+    // v1.10.1 (§6): the target person must be inside the acting scope.
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(b.personnelId)) throw new ApiError(404, 'پرسنل یافت نشد')
+    }
     const effectiveFrom = parseDayParam(String(b.effectiveFrom ?? ''))
     if (!effectiveFrom) throw new ApiError(400, 'تاریخ اعتبار (YYYY-MM-DD) الزامی است')
 
@@ -147,11 +161,17 @@ export async function POST(req: NextRequest) {
 
 export async function PUT(req: NextRequest) {
   try {
-    const user = (await requirePerm('payroll.manage_profiles')).user
+    const ctx = await requirePerm('payroll.manage_profiles')
+    const user = ctx.user
     const b = await req.json()
     if (!b.id) throw new ApiError(400, 'شناسه الزامی است')
     const existing = await db.salaryProfile.findUnique({ where: { id: b.id } })
     if (!existing) throw new ApiError(404, 'پروفایل یافت نشد')
+    // v1.10.1 (§6): the profile's person must be inside the acting scope.
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(existing.personnelId)) throw new ApiError(404, 'پروفایل یافت نشد')
+    }
     // a profile referenced by a FINALIZED run must not be silently edited —
     // the frozen lines keep their snapshot anyway, but flag it as a new profile
     const ref = await db.payrollLine.findFirst({ where: { salaryProfileId: b.id }, include: { run: { select: { status: true } } } })
@@ -174,10 +194,16 @@ export async function PUT(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const user = (await requirePerm('payroll.manage_profiles')).user
+    const ctx = await requirePerm('payroll.manage_profiles')
+    const user = ctx.user
     const id = req.nextUrl.searchParams.get('id') || ''
     const existing = await db.salaryProfile.findUnique({ where: { id } })
     if (!existing) throw new ApiError(404, 'پروفایل یافت نشد')
+    // v1.10.1 (§6): the profile's person must be inside the acting scope.
+    {
+      const scope = await resolveScope(ctx)
+      if (!scope.all && !scope.ids.has(existing.personnelId)) throw new ApiError(404, 'پروفایل یافت نشد')
+    }
     const ref = await db.payrollLine.findFirst({ where: { salaryProfileId: id } })
     if (ref) throw new ApiError(400, 'این پروفایل در محاسبات حقوق استفاده شده و حذف نمی‌شود')
     await db.salaryProfile.delete({ where: { id } })

@@ -20,7 +20,14 @@ import { ArrowDown, ArrowUp, ChevronsUpDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
 export type SortDir = 'asc' | 'desc'
-export interface SortState { key: string | null; dir: SortDir }
+/**
+ * v1.10.1 (final-audit §8-item11): `touched` distinguishes the RESET state
+ * (key=defaultKey, dir=defaultDir, untouched) from an EXPLICITLY chosen
+ * (defaultKey, defaultDir) — the old machine could never tell them apart, so
+ * clicking the default column from its reset state reset forever (a dead
+ * button) and the documented 3-stage cycle never started for it.
+ */
+export interface SortState { key: string | null; dir: SortDir; touched?: boolean }
 
 /** Normalize a cell value for comparison. Empty → always last. */
 function cmpValue(a: unknown, b: unknown): number {
@@ -70,9 +77,15 @@ export function useTableSort<T>(
 
   const onHeaderClick = (key: string) => {
     setState((prev) => {
-      if (prev.key !== key) return { key, dir: 'asc' }
-      if (prev.dir === 'asc') return { key, dir: 'desc' }
-      return { key: defaultKey, dir: defaultDir } // 3rd click = default order
+      // v1.10.1 (final-audit §8-item11): from the RESET state the cycle ENTERS
+      // at the opposite of the default direction; the 3rd explicit click on a
+      // column resets to the untouched default order — for EVERY column,
+      // including the default one (previously a dead button).
+      const atReset = !prev.touched && prev.key === defaultKey && prev.dir === defaultDir
+      if (atReset) return { key, dir: defaultDir === 'asc' ? 'desc' : 'asc', touched: true }
+      if (prev.key !== key) return { key, dir: 'asc', touched: true }
+      if (prev.dir === 'asc') return { key, dir: 'desc', touched: true }
+      return { key: defaultKey, dir: defaultDir, touched: false } // reset
     })
   }
 
@@ -84,9 +97,13 @@ export function useServerSort(defaultKey: string, defaultDir: SortDir = 'desc') 
   const [state, setState] = useState<SortState>({ key: defaultKey, dir: defaultDir })
   const onHeaderClick = (key: string) => {
     setState((prev) => {
-      if (prev.key !== key) return { key, dir: 'asc' }
-      if (prev.dir === 'asc') return { key, dir: 'desc' }
-      return { key: defaultKey, dir: defaultDir }
+      // v1.10.1 (§8-item11): same touched-flag semantics as the client hook —
+      // the reset state enters the cycle; an explicitly chosen sort resets.
+      const atReset = !prev.touched && prev.key === defaultKey && prev.dir === defaultDir
+      if (atReset) return { key, dir: defaultDir === 'asc' ? 'desc' : 'asc', touched: true }
+      if (prev.key !== key) return { key, dir: 'asc', touched: true }
+      if (prev.dir === 'asc') return { key, dir: 'desc', touched: true }
+      return { key: defaultKey, dir: defaultDir, touched: false } // reset
     })
   }
   return { sortState: state, onHeaderClick }

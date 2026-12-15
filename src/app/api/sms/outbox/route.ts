@@ -42,7 +42,10 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const user = (await requirePerm('sms.view')).user
+    // v1.10.1 (final-audit §6): retry/dispatch are OPERATIONS on the send
+    // queue (they can trigger real sends) — a view-only permission is not
+    // enough; the edit-settings gate is the operational SMS permission.
+    const user = (await requirePerm('sms.edit_settings')).user
     const b = await req.json()
 
     if (b.action === 'retry') {
