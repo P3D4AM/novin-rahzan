@@ -26,7 +26,7 @@
 | `test-migrate-v1100` | ۶۷/۰ — سبز | رگرسیون |
 | `direction/raw-import/bridge/device-config/db-admin/verify-native/installer-bat/build-lock/scheduler/bulk-ops/historical/rt-poll/live-notif/shift-*/db-raw` | **exit 0** (installer-bat ۱۱۷ چک) | رگرسیون |
 | `tsc --noEmit` · `eslint .` · `next build` | سبز / سبز / سبز | type-check واقعی |
-| `test-time` | ۳ چک شکست محیطی sandbox | روی کد v1.9.3 دست‌نخورده هم همین؛ اکنون در CI سیمی است و آنجا سبز |
+| `test-time` | ۳ چک شکست — علت واقعی: انتظارات قدیمیِ «کسر تأخیر» (نه محیطی) | رفع v1.10.2: با سیمی‌شدن در CI آشکار شد؛ اصلاح شد → **۱۰۱/۰ سبز** |
 
 ## ۳) تغییرات ساختاری v1.10.1 (بدون تغییر شِمای داده)
 

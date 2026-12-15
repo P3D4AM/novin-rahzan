@@ -1033,14 +1033,21 @@ section('23. Engine core S5 scenarios (fixed instants): night / multi-segment / 
       now: new Date(Date.UTC(2026, 11, 1, 12, 0)),
     })
 
-  check('E1 day shift: 08:20 IN / 15:30 OUT → PRESENT, late 10, early 20 (graces 10)', () => {
+  // v1.10.1 fix of a STALE expectation: these asserts encoded the v1.0-era
+  // SUBTRACTIVE tolerance (20-10=10 / 30-10=20) — the engine has been GATING
+  // since the tolerance-rule rework (test-attendance §50 pins it: tolerance is
+  // a penalty-start condition, NEVER subtracted from the amount; mission §8).
+  // This suite was never wired into CI, so the drift went unnoticed.
+  check('E1 day shift: 08:20 IN / 15:30 OUT → PRESENT, late 20, early 30 (grace 10 = gate, never subtracted)', () => {
     const d = run(g(2026, 11, 17), dayShift, [
       { timestamp: T(2026, 11, 17, 8, 20), direction: 'IN' },
       { timestamp: T(2026, 11, 17, 15, 30), direction: 'OUT' },
     ])
     assert.equal(d.status, 'PRESENT')
-    assert.equal(d.lateMinutes, 10)
-    assert.equal(d.earlyLeaveMinutes, 20)
+    // real late 20 > gate 10 → the WHOLE 20 counts (never 20-10)
+    assert.equal(d.lateMinutes, 20)
+    // real early 30 > gate 10 → the WHOLE 30 counts
+    assert.equal(d.earlyLeaveMinutes, 30)
     assert.equal(d.workedMinutes, 430)
   })
   check('E2 night shift Sat 22:00→Sun 06:00 on SATURDAY\'s row: worked 480, window exact across midnight', () => {
@@ -1053,15 +1060,17 @@ section('23. Engine core S5 scenarios (fixed instants): night / multi-segment / 
     assert.equal(d.lateMinutes, 0)
     assert.equal(d.earlyLeaveMinutes, 0)
   })
-  check('E3 S4 hotfix parity: stray 02:30–02:50 pair + real 15:30–20:00 on a 15:00–23:30 shift → late 20, early 200', () => {
+  // v1.10.1: same stale-expectation fix as E1 — GATING tolerance:
+  // real late 30 (> gate 10) counts whole = 30; real early 210 counts whole = 210.
+  check('E3 S4 hotfix parity: stray 02:30–02:50 pair + real 15:30–20:00 on a 15:00–23:30 shift → late 30, early 210', () => {
     const d = run(g(2026, 11, 17), eveningShift, [
       { timestamp: T(2026, 11, 17, 2, 30), direction: 'IN' },
       { timestamp: T(2026, 11, 17, 2, 50), direction: 'OUT' },
       { timestamp: T(2026, 11, 17, 15, 30), direction: 'IN' },
       { timestamp: T(2026, 11, 17, 20, 0), direction: 'OUT' },
     ])
-    assert.equal(d.lateMinutes, 20)
-    assert.equal(d.earlyLeaveMinutes, 200)
+    assert.equal(d.lateMinutes, 30)
+    assert.equal(d.earlyLeaveMinutes, 210)
   })
   check('E4 Jalali year boundary: night 1404/12/29 22:00 → 1405/01/01 06:00 on Esfand-29\'s row, worked 480', () => {
     const d = run(g(2026, 3, 20), nightShift, [
@@ -1182,11 +1191,12 @@ section('24. S5 host-timezone independence: UTC / Asia/Tehran / Europe/Vienna / 
     for (const out of Object.values(outputs)) {
       const e = Object.fromEntries(JSON.parse(out).engine.map((x: { k: string }) => [x.k, x]))
       assert.equal(e['E1-day-0820-1530'].status, 'PRESENT')
-      assert.equal(e['E1-day-0820-1530'].late, 10)
-      assert.equal(e['E1-day-0820-1530'].early, 20)
+      // v1.10.1: gating tolerance (see E1/E3 above) — identical under every host TZ
+      assert.equal(e['E1-day-0820-1530'].late, 20)
+      assert.equal(e['E1-day-0820-1530'].early, 30)
       assert.equal(e['E2-night-sat'].worked, 480)
-      assert.equal(e['E3-stray-pair'].late, 20)
-      assert.equal(e['E3-stray-pair'].early, 200)
+      assert.equal(e['E3-stray-pair'].late, 30)
+      assert.equal(e['E3-stray-pair'].early, 210)
       assert.equal(e['E4-esfand-farvardin'].worked, 480)
       assert.equal(e['E5-leave-start'].late, 0)
       assert.equal(e['E5-leave-start'].leave, 120)
