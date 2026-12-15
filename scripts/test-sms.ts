@@ -79,10 +79,12 @@ async function main() {
   })
 
   await runSection('۳. کلاینت پارس‌گرین: دقیقاً مطابق مستند رسمی (mock fetch)', async () => {
-    // success shape
-    let captured: { url: string; headers: Record<string, string>; body: unknown } | null = null
+    // success shape — the capture lives on an OBJECT property so no TS control-
+    // flow analysis narrows it to its initializer's type (never) on any TS
+    // version the CI resolves
+    const capturedRef: { v: { url: string; headers: Record<string, string>; body: unknown } | null } = { v: null }
     const okFetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      captured = { url: String(url), headers: (init?.headers ?? {}) as Record<string, string>, body: init?.body ? JSON.parse(String(init.body)) : null }
+      capturedRef.v = { url: String(url), headers: (init?.headers ?? {}) as Record<string, string>, body: init?.body ? JSON.parse(String(init.body)) : null }
       return {
         status: 200, ok: true, text: async () => JSON.stringify({
           SuccessCount: 1, DataList: [{ SendStatus: 0, Mobile: '09120000000', ReqID: '146205132118171224' }],
@@ -94,9 +96,9 @@ async function main() {
     check('ارسال موفق: ok=true و ReqID ثبت می‌شود', r1.ok === true && r1.reqIds['09120000000'] === '146205132118171224')
     check('آدرس Endpoint رسمی ثابت است (بدون حدس)', PARSGREEN_SEND_URL === 'https://sms.parsgreen.ir/Apiv2/Message/SendSms')
     // v1.10.0-audit (§5): the exact REQUEST contract per the official docs
-    check('قرارداد درخواست: هدر Authorization دقیقاً «basic apikey:<کلید>»', captured?.headers.Authorization === 'basic apikey:KEY-123', JSON.stringify(captured?.headers))
-    check('قرارداد درخواست: بدنه دقیقاً {SmsBody, Mobiles, SmsNumber}', !!captured?.body && JSON.stringify(Object.keys(captured.body as object).sort()) === JSON.stringify(['Mobiles', 'SmsBody', 'SmsNumber']) && (captured.body as { SmsBody: string }).SmsBody === 'سلام', JSON.stringify(captured?.body))
-    check('قرارداد درخواست: آدرس فراخوانی همان Endpoint رسمی است', captured?.url === PARSGREEN_SEND_URL, captured?.url ?? '')
+    check('قرارداد درخواست: هدر Authorization دقیقاً «basic apikey:<کلید>»', capturedRef.v?.headers.Authorization === 'basic apikey:KEY-123', JSON.stringify(capturedRef.v?.headers))
+    check('قرارداد درخواست: بدنه دقیقاً {SmsBody, Mobiles, SmsNumber}', !!capturedRef.v?.body && JSON.stringify(Object.keys(capturedRef.v.body as object).sort()) === JSON.stringify(['Mobiles', 'SmsBody', 'SmsNumber']) && (capturedRef.v.body as { SmsBody: string }).SmsBody === 'سلام', JSON.stringify(capturedRef.v?.body))
+    check('قرارداد درخواست: آدرس فراخوانی همان Endpoint رسمی است', capturedRef.v?.url === PARSGREEN_SEND_URL, capturedRef.v?.url ?? '')
     // provider-side rejection shape
     const failFetch = (async () => ({
       status: 200, ok: true, text: async () => JSON.stringify({ R_Success: false, R_Code: 12, R_Error: 'InvalidApiKey', R_Message: 'کلید نامعتبر' }),
@@ -110,7 +112,7 @@ async function main() {
     // validation
     check('بدون کلید → خطای صریح (ارسال جعلی نمی‌شود)', (await parsgreenSendSms({ apiKey: '', body: 'x', phones: ['09'] , fetchImpl: okFetch })).ok === false)
     check('بدون گیرنده → خطای صریح', (await parsgreenSendSms({ apiKey: 'K', body: 'x', phones: [], fetchImpl: okFetch })).ok === false)
-    void captured
+    void capturedRef
   })
 
   await runSection('۳ب. مهلت پاسخ (timeout): خطای پاک‌شده، بدون افشای کلید، بدون هنگ', async () => {
