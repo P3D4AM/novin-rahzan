@@ -26,7 +26,8 @@
 import fs from 'fs'
 import path from 'path'
 import { randomBytes } from 'crypto'
-import type { Prisma, PrismaClient } from '@prisma/client'
+import { Prisma } from '@prisma/client'
+import type { PrismaClient } from '@prisma/client'
 
 /** Prisma client or interactive transaction client. */
 export type DbAdminClient = Prisma.TransactionClient | PrismaClient
@@ -189,9 +190,37 @@ export async function dbBackup(client: PrismaClient, opts?: { reason?: string })
   } finally {
     fs.closeSync(fd)
   }
-  await client.setting.upsert({ where: { id: 'last_backup_at' }, create: { id: 'last_backup_at', value: new Date().toISOString() }, update: { value: new Date().toISOString() } })
-  await client.setting.upsert({ where: { id: 'last_backup_path' }, create: { id: 'last_backup_path', value: target }, update: { value: target } })
-  await client.auditLog.create({ data: { action: 'DB_BACKUP', entity: 'Database', details: JSON.stringify({ path: target, bytes, reason: opts?.reason ?? '' }) } })
+  /* v1.10.2 (REAL-upgrade fix): the bookkeeping writes below run AFTER the
+   * verified backup file exists. On an UPGRADE from an older release the
+   * database is still on the OLD schema at this moment (INSTALL.bat stage 4b
+   * backs up BEFORE any schema change), so the CURRENT prisma client may
+   * reference columns the old schema lacks (AuditLog.reason is a v1.10.0+
+   * column) — the audit write then fails with P2021/P2022 and, unhandled,
+   * aborted the customer's whole upgrade at stage 4b even though the backup
+   * copy itself was already safely created. A missing pre-upgrade column is
+   * now an explicit non-fatal warning; every OTHER error still fails the
+   * backup honestly. Post-upgrade databases (the normal case: the db-admin
+   * UI) keep the full bookkeeping. */
+  const isOldSchemaError = (err: unknown) =>
+    err instanceof Prisma.PrismaClientKnownRequestError && (err.code === 'P2021' || err.code === 'P2022')
+  try {
+    await client.setting.upsert({ where: { id: 'last_backup_at' }, create: { id: 'last_backup_at', value: new Date().toISOString() }, update: { value: new Date().toISOString() } })
+  } catch (err) {
+    if (!isOldSchemaError(err)) throw err
+    console.warn('[db-admin] ثبت last_backup_at روی دیتابیس قدیمی (پیش از ارتقای schema) ممکن نیست — بی‌خطر است؛ فایل پشتیبان ساخته شد')
+  }
+  try {
+    await client.setting.upsert({ where: { id: 'last_backup_path' }, create: { id: 'last_backup_path', value: target }, update: { value: target } })
+  } catch (err) {
+    if (!isOldSchemaError(err)) throw err
+    console.warn('[db-admin] ثبت last_backup_path روی دیتابیس قدیمی (پیش از ارتقای schema) ممکن نیست — بی‌خطر است؛ فایل پشتیبان ساخته شد')
+  }
+  try {
+    await client.auditLog.create({ data: { action: 'DB_BACKUP', entity: 'Database', details: JSON.stringify({ path: target, bytes, reason: opts?.reason ?? '' }) } })
+  } catch (err) {
+    if (!isOldSchemaError(err)) throw err
+    console.warn('[db-admin] نوشتن ردیف حسابرسی پشتیبان روی دیتابیس قدیمی (پیش از ارتقای schema) ممکن نیست — بی‌خطر است؛ فایل پشتیبان ساخته شد')
+  }
   return { path: target, bytes }
 }
 

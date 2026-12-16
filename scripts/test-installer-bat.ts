@@ -105,11 +105,15 @@ section('بررسی Exit Code در هر مرحله')
 section('شماره‌گذاری مراحل — پیوسته و بدون تکرار')
 {
   const nums = [...bat.matchAll(/\[(\d)\/8\]/g)].map((m) => m[1])
-  check('هشت مرحله شماره‌دار وجود دارند', nums.length === 8, JSON.stringify(nums))
-  const uniq = new Set(nums)
-  check('شماره‌ها منحصربه‌فردند (v1.8.0 دو بار [2/8] داشت)', uniq.size === 8, JSON.stringify(nums))
-  const sortedOk = nums.every((n, i) => parseInt(n, 10) === i + 1)
-  check('شماره‌ها به‌ترتیب ۱..۸ هستند', sortedOk, JSON.stringify(nums))
+  // v1.10.2: stage 5's label now appears in BOTH install branches («Upgrade
+  // detected: …» / «Creating SQLite database schema …») and the sub-stages
+  // 4b/5b/5c are intentional. The pinned contract: every MAIN stage 1..8 is
+  // present, in order, with stage 5 allowed twice (the two branch labels).
+  check('همهٔ مراحل اصلی ۱..۸ موجودند', JSON.stringify([...new Set(nums)]) === JSON.stringify(['1','2','3','4','5','6','7','8']), JSON.stringify(nums))
+  const dedup = nums.filter((n, i) => i === 0 || n !== nums[i - 1])
+  check('شماره‌ها به‌ترتیب ۱..۸ هستند (برچسب دوم مرحلهٔ ۵ = شاخهٔ ارتقا، مجاز)', JSON.stringify(dedup) === JSON.stringify(['1','2','3','4','5','6','7','8']), JSON.stringify(nums))
+  check('زیرمرحله‌های 4b/5b/5c موجودند (پشتیبان/مهاجرت/همگرانی ارتقا)', batRaw.includes('[4b/8]') && batRaw.includes('[5b/8]') && batRaw.includes('[5c/8]'))
+  check('شمارهٔ ناشناخته وجود ندارد (فقط ۱..۸)', [...new Set(nums)].every((n) => '12345678'.includes(n)), JSON.stringify(nums))
 }
 
 section('پیام‌های خطای اختصاصی هر مرحله (نه پیام کلی)')
@@ -458,6 +462,28 @@ section('v1.9.3: backup before schema + data migrations after it + version stamp
   check('the installed version is stamped after the db is initialized', batRaw.includes('db-admin.ts stamp-version') && batRaw.indexOf('db-admin.ts stamp-version') > idxPush)
   check('the PREVIOUS version is read before overwriting and shown to the user', batRaw.includes('PREV_VERSION=') && batRaw.includes('Upgraded from version:'))
   check('backup failure message forbids continuing without a valid backup', /backup FAILED[\s\S]*?STOPS here/.test(batRaw))
+}
+
+section('v1.10.2: MIGRATE-FIRST upgrade path (the REAL-upgrade fix)')
+{
+  // Root cause (proven by scripts/verify-upgrade-v1102.ts): `prisma db push`
+  // on a v1.9.3 database WITH rows REFUSES to add the new UNIQUE constraint
+  // Notification(userId, dedupeKey) to a non-empty table without
+  // --accept-data-loss ("If there are existing duplicate values, this will
+  // fail") — the installer never uses that flag, so the OLD order (push first)
+  // ABORTED every real upgrade from v1.9.3 at stage 5. The versioned migrations
+  // create that constraint SAFELY (existence-guarded), so the UPGRADE branch
+  // runs them FIRST and converges the schema flaglessly afterwards; the FRESH
+  // path keeps push-first (no rows → no warning) exactly as before.
+  const pushes = [...batRaw.matchAll(/prisma db push --skip-generate/g)].map((m) => m.index ?? -1)
+  const idxMig1100 = batRaw.indexOf('migrate-v1.10.0.mjs up')
+  check('دو مسیر نصب با برچسب UPGRADE جدا شده‌اند', batRaw.includes('set "UPGRADE=1"') && batRaw.includes('set "UPGRADE="') && batRaw.includes('if not defined UPGRADE goto :pushfirst'))
+  check('برچسب‌های شاخه‌ها موجودند (:pushfirst/:runmigrations/:afterschema)', batRaw.includes(':pushfirst') && batRaw.includes(':runmigrations') && batRaw.includes(':afterschema'))
+  check('مسیر ارتقا: مهاجرت‌ها قبل از همگرانی schema (push دوم بعد از migrate v1.10.0)', pushes.length === 2 && idxMig1100 > 0 && idxMig1100 < (pushes[1] ?? -1), `pushes=${JSON.stringify(pushes)} mig1100=${idxMig1100}`)
+  check('مسیر تازه: push اول قبل از مهاجرت‌ها (بدون تغییر نسبت به قبل)', pushes.length === 2 && pushes[0] < batRaw.indexOf('migrate-v1.9.2.mjs up'))
+  check('push همگرانی ارتقا دروازهٔ خطا دارد (شکست = توقف نصب)', /\[5c\/8\][\s\S]*?prisma db push --skip-generate[\s\S]*?if errorlevel 1[\s\S]*?goto :fail/.test(batRaw))
+  check('installer هرگز از --accept-data-loss استفاده نمی‌کند (فقط اشارهٔ مستندتی، نه فرمان)', !/db push[^\r\n]*--accept-data-loss/.test(batRaw) && !batRaw.replace(/REM[^\r\n]*/g, '').includes('db push --accept-data-loss'))
+  check('توضیح ریشه‌ای مرتبهٔ ارتقا در INSTALL.bat مستند شده', /migrations run FIRST/.test(batRaw) && /existence-guarded/.test(batRaw))
 }
 
 process.exit(failed > 0 ? 1 : 0)

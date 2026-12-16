@@ -202,6 +202,10 @@ REM backup BEFORE the schema is touched. GOTO-label flow on purpose - %ROOT%
 REM must never expand inside a parenthesized block (a ")" in the install path
 REM would close the block early - the v1.9.2 hotfix lesson).
 if not exist "%ROOT%\db\custom.db" goto :skipbackup
+REM v1.10.2 (REAL-upgrade fix): an existing db ALSO switches stages 5/5b to
+REM MIGRATE-FIRST order (see the comment at stage 5). Batch-safe: plain set
+REM outside any parenthesized block.
+set "UPGRADE=1"
 echo.
 echo [4b/8] Backing up the existing database ^(upgrade safety^) ...
 call npx tsx scripts\db-admin.ts backup
@@ -216,11 +220,31 @@ if errorlevel 1 (
 echo   [OK] Backup created inside db\backups
 goto :afterbackup
 :skipbackup
+set "UPGRADE="
 echo.
 echo [4b/8] No existing database - fresh install, no backup needed.
 :afterbackup
 
 REM ================== 5) database schema ==================
+REM v1.10.2 (REAL-upgrade fix, proven by scripts/verify-upgrade-v1102.ts):
+REM on an UPGRADE the old database still HAS rows when this stage starts,
+REM and `prisma db push` REFUSES to add the new UNIQUE constraint
+REM Notification^(userId, dedupeKey^) to a non-empty table without
+REM --accept-data-loss (prisma warning: "If there are existing duplicate
+REM values, this will fail"). The installer NEVER uses --accept-data-loss
+REM (v1.10.1 removed it deliberately - with that flag a REAL data loss
+REM would proceed silently). The versioned migrations are existence-guarded
+REM and create that constraint themselves SAFELY (CREATE ... IF NOT EXISTS -
+REM no data loss possible), so on an UPGRADE the migrations run FIRST and
+REM the push afterwards converges with ZERO warnings ("Your database is
+REM now in sync", exit 0). On a FRESH install the original order is kept
+REM (push creates everything; the migrations are then clean no-ops - proven
+REM by the CI fresh-install job on every push).
+if not defined UPGRADE goto :pushfirst
+echo.
+echo [5/8] Upgrade detected: data migrations BEFORE schema convergence ...
+goto :runmigrations
+:pushfirst
 echo.
 echo [5/8] Creating SQLite database schema ...
 if not exist "%ROOT%\db" mkdir "%ROOT%\db"
@@ -232,6 +256,7 @@ if errorlevel 1 (
     echo           ^(schema engine missing, locked .db file, bad DATABASE_URL^).
     goto :fail
 )
+:runmigrations
 
 REM ================== 5b) data migrations (idempotent) ==================
 REM v1.9.3 (task 1.2): the versioned data migrations run on EVERY install
@@ -269,6 +294,23 @@ if errorlevel 1 (
     echo           and run INSTALL.bat again.
     goto :fail
 )
+REM v1.10.2: UPGRADE path only - converge the schema AFTER the migrations.
+REM Flagless and warning-free: the migrations already added every risky
+REM constraint safely, so the push has nothing left to warn about (proven
+REM by scripts/verify-upgrade-v1102.ts - exit 0, "now in sync").
+if not defined UPGRADE goto :afterschema
+echo.
+echo [5c/8] Converging the database schema after migrations ^(upgrade path^) ...
+call npx prisma db push --skip-generate
+if errorlevel 1 (
+    echo.
+    echo   [ERROR] Schema convergence failed ^(stage 5c/8^).
+    echo           The prisma db push output above contains the exact cause.
+    echo           The database backup from stage 4b is untouched - fix the
+    echo           cause and run INSTALL.bat again.
+    goto :fail
+)
+:afterschema
 
 REM ================== 6) .env (PRESERVE existing variables) ==================
 echo.

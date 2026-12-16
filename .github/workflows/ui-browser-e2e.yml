@@ -71,6 +71,9 @@ jobs:
       - name: migrate-v1.10.0 suite (fresh / v1.9.3 upgrade / migrate-first / interrupted re-run / hostile path — §10 + audit §6)
         run: npx tsx scripts/test-migrate-v1100.ts
 
+      - name: REAL-upgrade preservation suite (v1.9.3 DB with the FULL data model through the FIXED installer order — v1.10.2)
+        run: npx tsx scripts/verify-upgrade-v1102.ts
+
       - name: Attendance DB suite (upgrade chain incl. migrate-v1.9.3 — §1.2/§13)
         run: npx tsx scripts/test-attendance-db.ts
 
