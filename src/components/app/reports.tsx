@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Label } from '@/components/ui/label'
 import { SessionUser, Bootstrap, api, hasPerm, dayDisplayStatus, DAY_DISPLAY_FA, DAY_DISPLAY_COLOR, statusLegendRows } from './types'
 import { toGregorian, jalaaliMonthLength } from 'jalaali-js'
-import { MonthPicker, monthLabel, faDigits, durationFa, minutesToHM, JalaliDatePicker, faTime, gregKeyToJalali, jFormatFa } from './jalali-ui'
+import { MonthPicker, monthLabel, faDigits, durationFa, minutesToHM, JalaliDatePicker, faTime, gregKeyToJalaliWithWeekday, jFormatFa } from './jalali-ui'
 import { markerKey, jalaliMonthRange } from '@/lib/time'
 import { useToast } from '@/hooks/use-toast'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -580,7 +580,8 @@ function AttendanceReportTab({ boot }: { boot: Bootstrap }) {
           generation-stamp footer; only this subtree prints (see the print CSS
           in ReportsView). */}
       <div className="hozor-print print-area">
-        <PrintHeader orgName={boot.settings?.org_name ?? ''} title="گزارش تردد" range={`${gregKeyToJalali(from)} تا ${gregKeyToJalali(to)}`} />
+        {/* v1.10.2: weekday beside both range ends (display-only) */}
+        <PrintHeader orgName={boot.settings?.org_name ?? ''} title="گزارش تردد" range={`${gregKeyToJalaliWithWeekday(from)} تا ${gregKeyToJalaliWithWeekday(to)}`} />
         <Card>
           <CardContent className="p-0">
             <div className="max-h-[70vh] overflow-auto">
@@ -618,7 +619,8 @@ function AttendanceReportTab({ boot }: { boot: Bootstrap }) {
                           <TableCell className="w-8 no-print text-muted-foreground">
                             {isOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
                           </TableCell>
-                          <TableCell className="text-xs" dir="ltr">{gregKeyToJalali(String(r.date).slice(0, 10))}</TableCell>
+                          {/* v1.10.2: weekday name from the date's own value (display-only — sort still uses r.date) */}
+                          <TableCell className="text-xs" dir="ltr">{gregKeyToJalaliWithWeekday(String(r.date).slice(0, 10))}</TableCell>
                           <TableCell dir="ltr" className="font-mono text-xs">{r.code}</TableCell>
                           <TableCell className="font-medium text-sm">{r.name}</TableCell>
                           <TableCell className="hidden md:table-cell text-xs text-muted-foreground">{r.shift || '—'}</TableCell>

@@ -3,7 +3,7 @@ import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
 import { requirePerm, can, resolveScope } from '@/lib/rbac'
-import { parseDayParam, tehranDayRangeInstantWindow, markerKey, formatJalaliMarker } from '@/lib/time'
+import { parseDayParam, tehranDayRangeInstantWindow, markerKey, formatJalaliMarkerWithWeekday } from '@/lib/time'
 import { dayDisplayStatus, ENGINE_STATUS_FA, DIRECTION_FA, type DayDisplayStatus } from '@/lib/day-status'
 import { buildReportWorkbook, jalaliRangeLabel, xlsxResponse } from '@/lib/report-export'
 import { faDigits } from '@/lib/jalali'
@@ -340,7 +340,10 @@ function exportAttendanceXlsx(
         fridayOnly,
       }) || (r.displayStatus as DayDisplayStatus)) as DayDisplayStatus
       return {
-        date: formatJalaliMarker(new Date(r.date as string), { fa: true }),
+        // v1.10.2 (weekday display): the exported date cell carries the Persian
+        // weekday beside the Jalali date — SAME content the on-screen table and
+        // the print view show (Excel ↔ UI ↔ print consistency). Display-only.
+        date: formatJalaliMarkerWithWeekday(new Date(r.date as string), { fa: true }),
         code: r.code,
         name: r.name,
         department: r.department,

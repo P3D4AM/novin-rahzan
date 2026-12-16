@@ -56,6 +56,10 @@ import {
   tehranTodayWindow,
   tehranDayRangeInstantWindow,
   faWeekdayOfMarker,
+  faWeekdayNameOfMarker,
+  FA_WEEKDAYS,
+  formatJalaliMarkerWithWeekday,
+  formatJalaliInstantWithWeekday,
   jalaliOfMarker,
   jalaliOfInstant,
   tryJalaliToMarker,
@@ -930,6 +934,94 @@ section('20. Persian weekday of markers (S5): faWeekdayOfMarker + legacy parity'
   check('engine weekend detection: 2026-11-13 is Friday (6) — the Iranian weekend marker', () => {
     assert.equal(faWeekdayOfMarker(g(2026, 11, 13)), 6)
     assert.equal(faWeekdayOfMarker(g(2026, 11, 14)), 0) // Saturday is a WORKDAY marker
+  })
+})
+
+// [20b] v1.10.2 weekday display — «شنبه، ۱۴۰۵/۰۹/۲۵» beside every attendance date
+// ---------------------------------------------------------------------------
+// Contract: the weekday NAME is computed from the date's OWN real calendar
+// value (never row order), the date part stays byte-identical to the existing
+// formatter, and the output is DISPLAY-ONLY — sorting/filters/pagination and
+// attendance math keep using the raw date value.
+section('20b. v1.10.2 weekday display: formatJalaliMarkerWithWeekday (real dates, month/year borders, leap esfand, holidays, Tehran-day instants)', () => {
+  check('FA_WEEKDAYS index contract matches faWeekdayOfMarker (0=شنبه … 6=جمعه) on the section-20 anchors', () => {
+    assert.equal(faWeekdayNameOfMarker(parseDateOnly('2026-11-13')!), 'جمعه') // Friday — already pinned above
+    assert.equal(faWeekdayNameOfMarker(parseDateOnly('2026-11-14')!), 'شنبه') // Saturday — already pinned above
+    assert.equal(FA_WEEKDAYS[0], 'شنبه')
+    assert.equal(FA_WEEKDAYS[6], 'جمعه')
+  })
+  check('weekday computed from the date\'s own real value — the JS engine calendar is the authority', () => {
+    // 2026-03-21 (Nowruz 1405) is a SATURDAY; 2026-12-16 is a WEDNESDAY
+    assert.equal(formatJalaliMarkerWithWeekday(jalaliToMarker(1405, 1, 1), { fa: true }), 'شنبه، ۱۴۰۵/۰۱/۰۱')
+    assert.equal(formatJalaliMarkerWithWeekday(jalaliToMarker(1405, 9, 25), { fa: true }), 'چهارشنبه، ۱۴۰۵/۰۹/۲۵')
+    assert.equal(formatJalaliMarkerWithWeekday(jalaliToMarker(1405, 9, 26), { fa: true }), 'پنجشنبه، ۱۴۰۵/۰۹/۲۶')
+    assert.equal(formatJalaliMarkerWithWeekday(jalaliToMarker(1405, 9, 27), { fa: true }), 'جمعه، ۱۴۰۵/۰۹/۲۷')
+  })
+  check('date part is byte-identical to the existing formatter (display composes, never re-formats)', () => {
+    const m = jalaliToMarker(1405, 9, 25)
+    assert.equal(formatJalaliMarkerWithWeekday(m, { fa: true }), `چهارشنبه، ${formatJalaliMarker(m, { fa: true })}`)
+    assert.equal(formatJalaliMarkerWithWeekday(m), `چهارشنبه، ${formatJalaliMarker(m)}`)
+    assert.equal(formatJalaliMarkerWithWeekday(m, { withMonthName: true, fa: true }), `چهارشنبه، ${formatJalaliMarker(m, { withMonthName: true, fa: true })}`)
+  })
+  check('MONTH border: consecutive days آذر ۳۰ → دی ۱ advance the weekday by exactly one', () => {
+    const a = jalaliToMarker(1405, 9, 30) // 2026-12-21
+    const b = jalaliToMarker(1405, 10, 1) // 2026-12-22
+    assert.equal(formatJalaliMarkerWithWeekday(a, { fa: true }), 'دوشنبه، ۱۴۰۵/۰۹/۳۰')
+    assert.equal(formatJalaliMarkerWithWeekday(b, { fa: true }), 'سه‌شنبه، ۱۴۰۵/۱۰/۰۱')
+    assert.equal((faWeekdayOfMarker(b) - faWeekdayOfMarker(a) + 7) % 7, 1)
+  })
+  check('MONTH border across a 31-day month: فروردین ۳۱ → اردیبهشت ۱ still advances exactly one weekday', () => {
+    const a = jalaliToMarker(1405, 1, 31)
+    const b = jalaliToMarker(1405, 2, 1)
+    assert.equal((faWeekdayOfMarker(b) - faWeekdayOfMarker(a) + 7) % 7, 1)
+    assert.equal(b.getTime() - a.getTime(), 86_400_000)
+  })
+  check('LEAP YEAR (esfand ۳۰): 1403 is leap — ۱۴۰۳/۱۲/۳۰ exists and the chain ۱۲/۳۰ → ۱۴۰۴/۰۱/۰۱ advances one weekday', () => {
+    assert.equal(jalaaliMonthLength(1403, 12), 30)
+    assert.equal(jalaaliMonthLength(1404, 12), 29) // the FOLLOWING year is not leap
+    const a = tryJalaliToMarker(1403, 12, 30)
+    const b = jalaliToMarker(1404, 1, 1)
+    assert.ok(a, '1403/12/30 must exist (leap year)')
+    assert.equal(formatJalaliMarkerWithWeekday(a!, { fa: true }), 'پنجشنبه، ۱۴۰۳/۱۲/۳۰') // 2025-03-20 (Thursday)
+    assert.equal(formatJalaliMarkerWithWeekday(b, { fa: true }), 'جمعه، ۱۴۰۴/۰۱/۰۱') // Nowruz 1404 = 2025-03-21 (Friday)
+    assert.equal((faWeekdayOfMarker(b) - faWeekdayOfMarker(a!) + 7) % 7, 1)
+  })
+  check('YEAR border (non-leap): ۱۴۰۵/۱۲/۲۹ → ۱۴۰۶/۰۱/۰۱ advances exactly one weekday', () => {
+    assert.equal(jalaaliMonthLength(1405, 12), 29) // 1405 is NOT leap
+    const a = jalaliToMarker(1405, 12, 29) // 2027-03-20
+    const b = jalaliToMarker(1406, 1, 1) // 2027-03-21
+    assert.equal(formatJalaliMarkerWithWeekday(a, { fa: true }), 'شنبه، ۱۴۰۵/۱۲/۲۹')
+    assert.equal(formatJalaliMarkerWithWeekday(b, { fa: true }), 'یکشنبه، ۱۴۰۶/۰۱/۰۱')
+    assert.equal((faWeekdayOfMarker(b) - faWeekdayOfMarker(a) + 7) % 7, 1)
+  })
+  check('HOLIDAY sample: Nowruz (official holiday) and the first FRIDAY of 1405 both render their true weekday', () => {
+    assert.equal(formatJalaliMarkerWithWeekday(jalaliToMarker(1405, 1, 1), { fa: true }), 'شنبه، ۱۴۰۵/۰۱/۰۱')
+    // 1405/01/07 = 2026-03-27 = FRIDAY — the Iranian weekend
+    assert.equal(faWeekdayOfMarker(jalaliToMarker(1405, 1, 7)), 6)
+    assert.equal(formatJalaliMarkerWithWeekday(jalaliToMarker(1405, 1, 7), { fa: true }), 'جمعه، ۱۴۰۵/۰۱/۰۷')
+  })
+  check('INSTANT path: the weekday follows the TEHRAN calendar day, never the UTC day (midnight boundary)', () => {
+    // 2026-12-15T20:30:00Z is ALREADY 2026-12-16 00:00 in Tehran → چهارشنبه / ۱۴۰۵/۰۹/۲۵
+    assert.equal(formatJalaliInstantWithWeekday(new Date('2026-12-15T20:30:00.000Z'), { fa: true }), 'چهارشنبه، ۱۴۰۵/۰۹/۲۵')
+    // one second earlier the Tehran day is still 2026-12-15 → سه‌شنبه / ۱۴۰۵/۰۹/۲۴
+    assert.equal(formatJalaliInstantWithWeekday(new Date('2026-12-15T20:29:59.000Z'), { fa: true }), 'سه‌شنبه، ۱۴۰۵/۰۹/۲۴')
+  })
+  check('DISPLAY-ONLY: formatting never mutates the marker (value, key, instant unchanged)', () => {
+    const m = jalaliToMarker(1405, 9, 25)
+    const before = { t: m.getTime(), k: markerKey(m) }
+    formatJalaliMarkerWithWeekday(m, { fa: true })
+    formatJalaliInstantWithWeekday(m)
+    assert.equal(m.getTime(), before.t)
+    assert.equal(markerKey(m), before.k)
+  })
+  check('SORTING CONTRACT: the combined «weekday، date» TEXT order diverges from the real date order — tables MUST (and do) sort on the raw value', () => {
+    const early = jalaliToMarker(1405, 9, 21) // شنبه — EARLIER date
+    const late = jalaliToMarker(1405, 9, 25) // چهارشنبه — LATER date
+    const earlyTxt = formatJalaliMarkerWithWeekday(early)
+    const lateTxt = formatJalaliMarkerWithWeekday(late)
+    assert.ok(early.getTime() < late.getTime())
+    // Persian collation sorts چهارشنبه BEFORE شنبه — i.e. the LATER date sorts FIRST by text
+    assert.ok(lateTxt.localeCompare(earlyTxt, 'fa') < 0, `expected text order to diverge: ${earlyTxt} vs ${lateTxt}`)
   })
 })
 

@@ -11,8 +11,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { SessionUser, Bootstrap, api, DailyRecordT, STATUS_FA, STATUS_COLOR, Person, full_name, hasPerm } from './types'
-import { JalaliDatePicker, TimeInput, faTime, faDigits, durationFa, gregKeyToJalali } from './jalali-ui'
-import { tehranTodayMarker, addDaysMarker, markerKey, tehranWallClockStringToInstant, formatJalaliInstant, dayMarkerOf, formatTehranTime, jalaliOfMarker, jalaliMonthRange } from '@/lib/time'
+import { JalaliDatePicker, TimeInput, faTime, faDigits, durationFa, gregKeyToJalaliWithWeekday } from './jalali-ui'
+import { tehranTodayMarker, addDaysMarker, markerKey, tehranWallClockStringToInstant, formatJalaliInstant, formatJalaliInstantWithWeekday, dayMarkerOf, formatTehranTime, jalaliOfMarker, jalaliMonthRange } from '@/lib/time'
 import { useToast } from '@/hooks/use-toast'
 import { RefreshCw, Pencil, Search, Loader2, Trash2, Plus, Calculator, CheckSquare } from 'lucide-react'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -465,7 +465,8 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
                     {canSel && <TableCell className="w-8"><Checkbox checked={selected.has(r.id)} onCheckedChange={() => toggleSel(r.id)} aria-label="انتخاب این رکورد" /></TableCell>}
                     <TableCell className="text-xs" dir="ltr">
                       <div dir="rtl" className="flex flex-col items-start">
-                        <span>{gregKeyToJalali(r.date)}</span>
+                        {/* v1.10.2: weekday name from the date's own value (display-only — sort still uses r.date) */}
+                        <span>{gregKeyToJalaliWithWeekday(r.date)}</span>
                         <CalendarDayBadge dayKey={r.date.slice(0, 10)} cal={cal} />
                       </div>
                     </TableCell>
@@ -572,7 +573,7 @@ function ReviewDialog({ row, onClose, onSaved }: { row: DailyRecordT | null; onC
     <Dialog open onOpenChange={(o) => { if (!o && !busy) onClose() }}>
       <DialogContent dir="rtl" className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>بازبینی روز {gregKeyToJalali(row.date)} — {full_name(row.person)}</DialogTitle>
+          <DialogTitle>بازبینی روز {gregKeyToJalaliWithWeekday(row.date)} — {full_name(row.person)}</DialogTitle>
         </DialogHeader>
         <div className="text-sm space-y-3">
           <div className="grid grid-cols-2 gap-2 text-xs">
@@ -827,7 +828,8 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
                       <TableCell className="w-8"><Checkbox checked={selected.has(p.id)} onCheckedChange={() => toggleSel(p.id)} aria-label="انتخاب این رکورد" /></TableCell>
                     )}
                     <TableCell className="text-xs" dir="ltr">
-                      {formatJalaliInstant(new Date(p.timestamp), { fa: true })} · {faTime(p.timestamp)}
+                      {/* v1.10.2: weekday beside the punch's Jalali date (display-only) */}
+                      {formatJalaliInstantWithWeekday(new Date(p.timestamp), { fa: true })} · {faTime(p.timestamp)}
                     </TableCell>
                     <TableCell className="font-medium text-sm">{full_name(p.person)}</TableCell>
                     <TableCell>
@@ -1173,7 +1175,7 @@ function RawPunchTab({ dataVersion }: { dataVersion?: number }) {
                     <Fragment key={r.id}>
                       <TableRow className={r.deletedAt ? 'opacity-60' : ''}>
                         <TableCell className="w-8"><Checkbox checked={selected.has(r.id)} onCheckedChange={() => toggleSel(r.id)} disabled={!!r.deletedAt} aria-label="انتخاب این رکورد" /></TableCell>
-                        <TableCell className="text-xs whitespace-nowrap">{formatJalaliInstant(new Date(r.punchTime))}<span className="block text-[10px] text-muted-foreground" dir="ltr">{r.punchTimeRaw ?? ''}</span></TableCell>
+                        <TableCell className="text-xs whitespace-nowrap">{formatJalaliInstantWithWeekday(new Date(r.punchTime), { fa: true })}<span className="block text-[10px] text-muted-foreground" dir="ltr">{r.punchTimeRaw ?? ''}</span></TableCell>
                         <TableCell className="text-xs" dir="ltr">{r.enrollNumber ?? '—'}</TableCell>
                         <TableCell>
                           <Badge variant={r.matchStatus === 'MATCHED' ? 'secondary' : 'destructive'} className="text-[11px]">{MATCH_FA[r.matchStatus] ?? r.matchStatus}</Badge>

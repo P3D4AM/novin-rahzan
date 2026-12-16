@@ -23,10 +23,30 @@
 import { spawn, execFileSync } from 'child_process'
 import { mkdirSync, writeFileSync, rmSync } from 'fs'
 import { chromium } from 'playwright'
+import { toGregorian } from 'jalaali-js'
 
 const OUT = '/tmp/v1100-e2e'
 mkdirSync(OUT, { recursive: true })
 const DB = `${OUT}/test.db`
+
+// v1.10.2 (weekday display): the composite format «شنبه، ۱۴۰۵/۰۹/۲۵» must
+// render in every attendance-related view, and each cell's weekday is
+// cross-checked against an INDEPENDENT calendar path (jalaali-js + the JS
+// engine weekday), never against the app's own formatting code.
+const FA_WEEKDAYS = ['شنبه', 'یکشنبه', 'دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه']
+const FA_DIGITS = '۰۱۲۳۴۵۶۷۸۹'
+const WD_CELL_RE = /^(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)، [۰-۹]{4}\/[۰-۹]{2}\/[۰-۹]{2}/
+/** weekday the INDEPENDENT calendar (jalaali-js → JS engine) says for a rendered «W، yyyy/mm/dd» cell */
+function independentWeekdayOf(cellText) {
+  const m = /^(شنبه|یکشنبه|دوشنبه|سه‌شنبه|چهارشنبه|پنجشنبه|جمعه)، ([۰-۹]{4}\/[۰-۹]{2}\/[۰-۹]{2})/.exec(cellText)
+  if (!m) return null
+  const latin = m[2].replace(/[۰-۹]/g, (d) => String(FA_DIGITS.indexOf(d)))
+  const [jy, jm, jd] = latin.split('/').map(Number)
+  const g = toGregorian(jy, jm, jd)
+  const marker = new Date(Date.UTC(g.gy, g.gm - 1, g.gd))
+  return FA_WEEKDAYS[(marker.getUTCDay() + 1) % 7]
+}
+const WEEKDAY_VIEWS = new Set(['attendance.daily', 'attendance.punches', 'attendance.raw', 'reports.attendance', 'mycard'])
 
 let passed = 0
 let failed = 0
@@ -459,6 +479,27 @@ main()
             matrixAssertions += assertionsHere
           }
           check(`[${label}] ${v.name}: ${dataTables.length} جدول با داده (${dataTables.reduce((a, t) => a + t.dataRows, 0)} ردیف) — حضور/ستون/ترازبندی`, ok, reasons.join(' | '))
+
+          // v1.10.2 (weekday display): every attendance-related view must render
+          // «نام‌روز، تاریخ شمسی» beside the date. Pattern presence is checked at
+          // EVERY resolution; the INDEPENDENT weekday cross-check (jalaali-js +
+          // JS engine, NOT the app's own formatter) runs on the desktop pass.
+          if (WEEKDAY_VIEWS.has(v.name)) {
+            const cells = await page.evaluate(() => {
+              const seen = new Set()
+              for (const el of document.querySelectorAll('tbody td, .grid > div')) {
+                const t = (el.textContent || '').trim()
+                if (t) seen.add(t)
+              }
+              return [...seen]
+            }).catch(() => [])
+            const wdCells = cells.filter((t) => WD_CELL_RE.test(t))
+            check(`[${label}] ${v.name}: نام روز هفته در کنار تاریخ شمسی (${wdCells.length} سلول)`, wdCells.length >= 1, 'هیچ سلول «روز، تاریخ» یافت نشد')
+            if (label === '1366x768') {
+              const bad = wdCells.filter((t) => independentWeekdayOf(t) !== WD_CELL_RE.exec(t)[1])
+              check(`[${label}] ${v.name}: روز هر سلول با تقویم مستقل (jalaali-js + JS engine) مطابق است`, wdCells.length >= 1 && bad.length === 0, bad.length ? `ناسازگار: ${bad[0].slice(0, 40)}` : '')
+            }
+          }
         }
       }
 

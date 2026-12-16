@@ -11,6 +11,8 @@ import {
   markerKey,
   parseJalaliInput,
   formatJalaliMarker,
+  formatJalaliMarkerWithWeekday,
+  formatJalaliInstantWithWeekday,
   faDigits as faDigitsCentral,
 } from '@/lib/time'
 import { parseHHMM, minutesToHHMM, normalizeTimeDraft, draftValidity } from '@/lib/shift-time'
@@ -473,4 +475,26 @@ export function gregKeyToJalali(s: string | null | undefined): string {
   const marker = new Date(`${key}T00:00:00.000Z`)
   if (isNaN(marker.getTime())) return '-'
   return faDigits(formatJalaliMarker(marker))
+}
+
+/* ---------- v1.10.2 (weekday display) — «شنبه، ۱۴۰۵/۰۹/۲۵» ----------
+ * The Persian weekday name beside the Jalali date in every attendance-related
+ * table. DISPLAY-ONLY: the weekday is computed from the date's OWN real value
+ * (never row order); sorting/filters/pagination keep using the raw date.
+ * Both helpers delegate to the central module — no duplicated logic. */
+
+/** «شنبه، ۱۴۰۵/۰۹/۲۵» from an instant or API ISO string (Persian digits). */
+export function jFormatFaWithWeekday(d: Date | string): string {
+  const date = typeof d === 'string' ? new Date(d) : d
+  if (isNaN(date.getTime())) return '-'
+  return formatJalaliInstantWithWeekday(date, { fa: true })
+}
+
+/** «شنبه، ۱۴۰۵/۰۹/۲۵» from an API day field — accepts 'YYYY-MM-DD' or full marker ISO. */
+export function gregKeyToJalaliWithWeekday(s: string | null | undefined): string {
+  const key = String(s ?? '').slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return '-'
+  const marker = new Date(`${key}T00:00:00.000Z`)
+  if (isNaN(marker.getTime())) return '-'
+  return formatJalaliMarkerWithWeekday(marker, { fa: true })
 }

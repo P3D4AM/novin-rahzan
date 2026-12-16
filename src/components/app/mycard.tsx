@@ -7,7 +7,7 @@ import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
 import { QRCodeSVG } from 'qrcode.react'
 import { SessionUser, api, STATUS_FA, STATUS_COLOR } from './types'
-import { faDigits, durationFa, minutesToHM, jFormatFa, faTime } from './jalali-ui'
+import { faDigits, durationFa, minutesToHM, jFormatFa, jFormatFaWithWeekday, faTime } from './jalali-ui'
 import { useToast } from '@/hooks/use-toast'
 import { LogIn, LogOut, Loader2, Fingerprint, CalendarDays, Clock4, Palmtree, CreditCard } from 'lucide-react'
 
@@ -182,7 +182,8 @@ export function MyCardView({ user, onPunched }: { user: SessionUser; onPunched: 
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
               {data.monthRecords.slice().reverse().map((r) => (
                 <div key={r.date} className="flex items-center justify-between p-2.5 rounded-lg bg-muted/40 text-sm">
-                  <span className="text-xs text-muted-foreground" dir="ltr">{jFormatFa(r.date)}</span>
+                  {/* v1.10.2: weekday name from the date's own value (display-only) */}
+                  <span className="text-xs text-muted-foreground" dir="ltr">{jFormatFaWithWeekday(r.date)}</span>
                   <span className={`px-2 py-0.5 rounded-full text-[11px] ${STATUS_COLOR[r.status] ?? ''}`}>{STATUS_FA[r.status] ?? r.status}</span>
                   <span className="text-xs">{minutesToHM(r.workedMinutes)}</span>
                 </div>

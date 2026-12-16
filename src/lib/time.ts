@@ -488,6 +488,37 @@ export function faWeekdayOfMarker(marker: DayMarker): number {
   return (marker.getUTCDay() + 1) % 7
 }
 
+/* v1.10.2 (weekday display) — Persian weekday names, same index contract as
+ * faWeekdayOfMarker (0=شنبه … 6=جمعه). Central copy (time.ts owns the
+ * day/weekday contract; jalali-ui.tsx re-exports for the UI, no duplicated
+ * conversion logic). */
+export const FA_WEEKDAYS = ['شنبه', 'یکشنبه', 'دوشنبه', 'سه‌شنبه', 'چهارشنبه', 'پنجشنبه', 'جمعه']
+
+/** Persian weekday NAME (شنبه … جمعه) of a Tehran day — from the marker's OWN
+ *  real date, never from row order or any other derived value. */
+export function faWeekdayNameOfMarker(marker: DayMarker): string {
+  return FA_WEEKDAYS[faWeekdayOfMarker(marker)]
+}
+
+/** v1.10.2 (weekday display) — «شنبه، ۱۴۰۵/۰۹/۲۵»: the Persian weekday name
+ *  beside the Jalali date, for TABLE DISPLAY ONLY.
+ *  * weekday is computed from the marker's own real date (host-tz independent);
+ *  * the date part is byte-identical to formatJalaliMarker(marker, opts) —
+ *    DISPLAY-ONLY: this function never feeds filters, sorting, pagination or
+ *    attendance math; every sortable table keeps sorting on the raw date value.
+ *  Accepts the same options as formatJalaliMarker (withMonthName/fa). */
+export function formatJalaliMarkerWithWeekday(
+  marker: DayMarker,
+  opts?: { withMonthName?: boolean; fa?: boolean },
+): string {
+  return `${FA_WEEKDAYS[faWeekdayOfMarker(marker)]}، ${formatJalaliMarker(marker, opts)}`
+}
+
+/** v1.10.2 — the same weekday-prefixed format for an INSTANT (its Tehran day). */
+export function formatJalaliInstantWithWeekday(instant: Date, opts?: { withMonthName?: boolean; fa?: boolean }): string {
+  return formatJalaliMarkerWithWeekday(dayMarkerOf(instant), opts)
+}
+
 // ---------------------------------------------------------------------------
 // Jalali input validation (user-facing, Persian errors)
 // ---------------------------------------------------------------------------
