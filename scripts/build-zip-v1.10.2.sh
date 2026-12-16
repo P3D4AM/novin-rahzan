@@ -21,10 +21,14 @@ NAME=HozorPlus-v1.10.2-Windows-Setup
 OUT=/home/z/my-project/download/${NAME}.zip
 
 cd "$SRC"
-# safety: the requested commit must be exactly the main HEAD AND the develop HEAD
-[ "$(git rev-parse main)" = "$COMMIT" ] || { echo "target commit is not main HEAD"; exit 1; }
-[ "$(git rev-parse develop)" = "$COMMIT" ] || { echo "main != develop (release requires identical branches)"; exit 1; }
-[ "$(git rev-parse origin/main)" = "$COMMIT" ] || { echo "origin/main is not the target commit (push first)"; exit 1; }
+# safety: the requested commit must be the tip of main AND develop on the REMOTE
+# (origin) — the released tree is defined by what is pushed, and main must equal
+# develop at release time. (The local `main` branch may be a stale sandbox
+# branch in worktree setups — origin is the source of truth.)
+git fetch origin --quiet
+[ "$(git rev-parse origin/main)" = "$COMMIT" ] || { echo "target commit is not origin/main HEAD"; exit 1; }
+[ "$(git rev-parse origin/develop)" = "$COMMIT" ] || { echo "origin/main != origin/develop (release requires identical branches)"; exit 1; }
+[ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "worktree HEAD moved"; exit 1; }
 # the worktree must be clean
 DIRTY=$(git status --porcelain | wc -l)
 [ "$DIRTY" -eq 0 ] || { echo "worktree not clean"; git status --porcelain; exit 1; }
