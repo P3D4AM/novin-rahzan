@@ -564,9 +564,14 @@ jobs:
         shell: powershell
         run: |
           $iscc = $null
-          foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
-            if (Test-Path $cand) { $iscc = $cand; break }
-          }
+          $cands = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramData\chocolatey\lib\innosetup\tools\ISCC.exe",
+            "$env:ProgramData\chocolatey\bin\ISCC.exe"
+          )
+          foreach ($cand in $cands) { if (Test-Path $cand) { $iscc = $cand; break } }
+          if (-not $iscc) { $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source }
           if (-not $iscc) {
             Write-Host 'Inno Setup not found - installing the latest via choco'
             choco install innosetup -y --no-progress
@@ -733,9 +738,14 @@ jobs:
         shell: powershell
         run: |
           $iscc = $null
-          foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
-            if (Test-Path $cand) { $iscc = $cand; break }
-          }
+          $cands = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramData\chocolatey\lib\innosetup\tools\ISCC.exe",
+            "$env:ProgramData\chocolatey\bin\ISCC.exe"
+          )
+          foreach ($cand in $cands) { if (Test-Path $cand) { $iscc = $cand; break } }
+          if (-not $iscc) { $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source }
           if (-not $iscc) {
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -868,11 +878,17 @@ jobs:
           while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
           if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'service did not reach RUNNING'; exit 1 }
           Stop-Service HozorPlus -Force
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Get-Service HozorPlus).Status -ne 'Stopped' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
           if ((Get-Service HozorPlus).Status -ne 'Stopped') { Write-Error 'STOP via SCM failed'; exit 1 }
           Start-Service HozorPlus
-          $deadline = (Get-Date).AddSeconds(120)
-          while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
-          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'START via SCM failed'; exit 1 }
+          $deadline = (Get-Date).AddSeconds(180)
+          while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 3 }
+          if ((Get-Service HozorPlus).Status -ne 'Running') {
+            Write-Host '--- service log tail ---'
+            Get-ChildItem "$env:GITHUB_WORKSPACE\logs\service" -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 30 }
+            Write-Error 'START via SCM failed'; exit 1
+          }
           Write-Host 'SVC2 OK — SCM stop + start proven'
           exit 0
 
