@@ -326,11 +326,14 @@ export async function recordClockSync(
 
 /** The scheduler hook (§7.6): auto-sync stays OFF until real-hardware
  *  verification is recorded — enforced by the CALLER (settings route) and
- *  surfaced here for honesty. Runs only for FKATTEND devices with the
- *  per-device auto flag enabled and the interval elapsed. */
+ *  surfaced here for honesty. Runs only for FKATTEND devices that are
+ *  ENABLED (a disabled device never enters the sync cycle — fix §5) with
+ *  the per-device auto flag on and the interval elapsed. */
 export function isClockSyncDue(device: DeviceLike, now = new Date()): boolean {
   if (device.protocolFamily !== 'FKATTEND') return false
   if (!device.clockSyncEnabled) return false
+  // fix-mission §5 item 3/4: a DISABLED device never enters the auto cycle
+  if (device.enabled === false) return false
   const intervalMs = Math.max(1, device.clockSyncIntervalHours ?? CLOCK_SYNC_DEFAULT_INTERVAL_HOURS) * 3600_000
   const last = device.clockLastCheckAt?.getTime() ?? 0
   return now.getTime() - last >= intervalMs

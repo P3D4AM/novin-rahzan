@@ -228,14 +228,21 @@ export function startDeviceScheduler(opts: SchedulerOptions = {}): SchedulerHand
       // is fully audited. Failures never break the tick (bounded, guarded).
       try {
         const clockDue = devices.filter((d) => {
-          const dev = d as typeof d & { clockSyncEnabled?: boolean; clockSyncIntervalHours?: number; clockLastCheckAt?: Date | null }
+          const dev = d as typeof d & { clockSyncEnabled?: boolean; clockSyncIntervalHours?: number; clockLastCheckAt?: Date | null; enabled: boolean }
+          // fix §5: only ENABLED FKATTEND devices with the per-device auto
+          // flag — a disabled device never enters the sync cycle
+          if (!dev.enabled) return false
           if (!dev.clockSyncEnabled) return false
           if (dev.protocolFamily !== 'FKATTEND') return false
           const intervalMs = Math.max(1, dev.clockSyncIntervalHours ?? 6) * 3600_000
           const last = dev.clockLastCheckAt?.getTime() ?? 0
           return Date.now() - last >= intervalMs
         })
+        const hwGate = await db.setting.findUnique({ where: { id: 'np756_hw_clock_verified' } })
         for (const d of clockDue) {
+          // fix §5 item 1: the auto cycle is server-side LOCKED until the
+          // hardware verification Setting is recorded (mock ≠ hardware)
+          if (hwGate?.value !== 'true') continue
           const { syncDeviceClock, recordClockSync } = await import('@/lib/fk-clock')
           const outcome = await syncDeviceClock(d, {
             thresholdSec: (d as { clockSyncThresholdSec?: number }).clockSyncThresholdSec ?? 60,

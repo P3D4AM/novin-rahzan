@@ -23,13 +23,37 @@ STAGE="$SRC_ROOT/installer/stage"
 NAME="HozorPlus-v1.10.3-Windows-Setup"
 
 cd "$SRC_ROOT"
-# safety: the released tree is defined by what is pushed
+# v1.10.3 fix (§2): the installer can be built from ANY pushed SHA (default:
+# origin/develop HEAD) — building and TESTING before the merge is required.
+# The RELEASE-safety rule still holds, differently: the recorded SHA of the
+# built payload (below) is cross-checked at release time — the released exe
+# must have been built from the SHA that main is tagged on (no drift).
 git fetch origin --quiet
-[ "$(git rev-parse origin/main)" = "$COMMIT" ] || { echo "target commit is not origin/main HEAD"; exit 1; }
-[ "$(git rev-parse origin/develop)" = "$COMMIT" ] || { echo "origin/main != origin/develop (release requires identical branches)"; exit 1; }
+COMMIT_RESOLVED="$(git rev-parse "$COMMIT^{commit}")" || { echo "target '$COMMIT' is not a valid commit"; exit 1; }
+COMMIT="$COMMIT_RESOLVED"
+git cat-file -e "$COMMIT" 2>/dev/null || { echo "commit $COMMIT not present locally (fetch first)"; exit 1; }
+# the payload source must be PUSHED (never a local-only commit)
+for ref in origin/develop origin/main; do
+  if git merge-base --is-ancestor "$COMMIT" "$ref" 2>/dev/null; then
+    echo "payload SHA $COMMIT is reachable from $ref"
+    FOUND_REF=1
+    break
+  fi
+done
+[ "${FOUND_REF:-0}" = "1" ] || { echo "REFUSING: commit $COMMIT is not pushed to origin/develop or origin/main"; exit 1; }
+echo "=== building installer from SOURCE SHA: $COMMIT ==="
+echo "$COMMIT" > "$SRC_ROOT/installer/.build-sha"
 
 rm -rf "$STAGE"; mkdir -p "$STAGE"
 git archive --format=tar "$COMMIT" | tar -x -C "$STAGE"
+printf "source-sha=%s\n" "$COMMIT" > "$STAGE/installer/.build-sha"
+# the lock is gitignored by design (the zip pipeline stages it from the tree);
+# copy it when the staged commit is the checked-out HEAD so the EXE installs
+# EXACTLY the reviewed dependency tree; otherwise CI falls back to npm install
+if [ -f "$SRC_ROOT/package-lock.json" ] && [ "$(git -C "$SRC_ROOT" rev-parse HEAD)" = "$COMMIT" ]; then
+  cp "$SRC_ROOT/package-lock.json" "$STAGE/package-lock.json"
+  echo "staged the working-tree package-lock.json (commit == HEAD)"
+fi
 mkdir -p "$STAGE/db"
 
 # ---------------------------------------------------------------------------
@@ -91,7 +115,7 @@ done < <(git -C "$SRC_ROOT" ls-tree -r --name-only "$COMMIT")
 # reconciliation (2): the installer-required set is present
 # ---------------------------------------------------------------------------
 REQUIRED=(
-  'INSTALL.bat' 'START.bat' 'STOP.bat' 'package.json' 'package-lock.json'
+  'INSTALL.bat' 'START.bat' 'STOP.bat' 'package.json'
   'prisma/schema.prisma' 'next.config.ts' 'tsconfig.json'
   'scripts/build-with-lock.js' 'scripts/db-admin.ts' 'scripts/dburl-from-path.mjs'
   'scripts/env-ensure.js' 'scripts/verify-native.js' 'scripts/start-windows.js'

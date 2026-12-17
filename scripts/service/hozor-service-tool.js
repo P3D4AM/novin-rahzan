@@ -34,8 +34,8 @@ function fail(msg) {
 
 function main() {
   const [cmd, rootArg] = process.argv.slice(2)
-  if (!['install', 'uninstall', 'status', 'start', 'stop', 'restart'].includes(cmd)) {
-    console.log('usage: hozor-service-tool.js <install|uninstall|status|start|stop|restart> [installRoot]')
+  if (!['install', 'uninstall', 'status', 'start', 'stop', 'restart', 'enable-autostart', 'disable-autostart'].includes(cmd)) {
+    console.log('usage: hozor-service-tool.js <install|uninstall|status|start|stop|restart|enable-autostart|disable-autostart> [installRoot]')
     process.exit(1)
   }
   if (process.platform !== 'win32') {
@@ -105,9 +105,28 @@ function main() {
     return m ? m[1] : 'UNKNOWN'
   }
   if (cmd === 'status') {
-    let state
-    try { state = stateOf() } catch { state = 'NOT_INSTALLED' }
-    console.log(JSON.stringify({ ok: true, name: SERVICE_NAME, state }))
+    let state = 'NOT_INSTALLED'
+    let startType = null
+    try {
+      state = stateOf()
+      const qc = q(['qc', SERVICE_NAME])
+      const m = /START_TYPE\s+:\s+\d+\s+([A-Z_]+)/.exec(qc)
+      startType = m ? m[1] : null // AUTO_START | DEMAND_START | DISABLED
+    } catch { state = 'NOT_INSTALLED' }
+    console.log(JSON.stringify({ ok: true, name: SERVICE_NAME, state, startType }))
+    return
+  }
+  if (cmd === 'enable-autostart' || cmd === 'disable-autostart') {
+    // STARTUP TYPE only — this NEVER stops a running service (the mission
+    // rule: pausing the service must not be confused with disabling autostart)
+    try {
+      q(['config', SERVICE_NAME, 'start=', cmd === 'enable-autostart' ? 'auto' : 'demand'])
+      const qc = q(['qc', SERVICE_NAME])
+      const m = /START_TYPE\s+:\s+\d+\s+([A-Z_]+)/.exec(qc)
+      done(`${cmd} done — startup type: ${m ? m[1] : 'UNKNOWN'}`)
+    } catch (e) {
+      fail(`${cmd} failed: ${e && e.message ? e.message : e}`)
+    }
     return
   }
   try {

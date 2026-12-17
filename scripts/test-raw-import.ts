@@ -306,6 +306,15 @@ async function main() {
   sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
   const up1100 = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MIG_URL, HOZOR_SECRET_KEY_FILE: MIG_URL.replace(/^file:/, '') + '.secretkey' })
   check('v1.10.0 migration in the raw-import chain exits 0', up1100.status === 0, (up1100.stderr || up1100.stdout || '').slice(-300))
+  // v1.10.3 (fix-mission §1): the clock-sync Device columns join the upgrade
+  // chain — the CURRENT Prisma client selects clockSyncEnabled on every
+  // Device query, so the migrated DB MUST gain these columns BEFORE this
+  // suite creates its first Device row (the missing step crashed the suite
+  // with P2022 "column clockSyncEnabled does not exist").
+  const up1103 = sh('node', ['scripts/migrate-v1.10.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
+  check('v1.10.3 migration in the raw-import chain adds the Device clock columns', up1103.status === 0 && /Device\.clockSyncEnabled/.test(up1103.stdout), (up1103.stderr || up1103.stdout || '').slice(-300))
+  const up1103b = sh('node', ['scripts/migrate-v1.10.3.mjs', 'up'], { DATABASE_URL: MIG_URL })
+  check('v1.10.3 migration up is idempotent (2nd run: already present)', up1103b.status === 0 && /already-present=7/.test(up1103b.stdout), (up1103b.stdout || up1103b.stderr || '').slice(-200))
   const parityRowsBefore = await (async () => {
     const { PrismaClient } = await import('@prisma/client')
     const dbx = new PrismaClient({ datasources: { db: { url: MIG_URL } } })
@@ -378,6 +387,13 @@ async function main() {
   {
     const r = sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB_URL, HOZOR_SECRET_KEY_FILE: MAIN_DB_URL.replace(/^file:/, '') + '.secretkey' })
     if (r.status !== 0) throw new Error('main db migration failed (migrate-v1.10.0.mjs): ' + (r.stderr || '').slice(-300))
+  }
+  // v1.10.3 (fix-mission §1): the Device clock columns BEFORE the seeding
+  // below — the CURRENT Prisma client selects clockSyncEnabled on every
+  // Device query (P2022 without this step).
+  {
+    const r = sh('node', ['scripts/migrate-v1.10.3.mjs', 'up'], { DATABASE_URL: MAIN_DB_URL })
+    if (r.status !== 0) throw new Error('main db migration failed (migrate-v1.10.3.mjs): ' + (r.stderr || '').slice(-300))
   }
 
   // seed: personnel + device

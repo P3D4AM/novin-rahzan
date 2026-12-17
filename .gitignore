@@ -104,3 +104,6 @@ scripts/.test-calendar-tmp/
 
 # v1.10.0: local AES key for at-rest secret encryption (deployment-local, NEVER in the repo)
 db/.hozor-secret.key
+installer/stage/
+installer/stage-out/
+installer/.build-sha

@@ -556,15 +556,31 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install Inno Setup 6
+      # v1.10.3 fix (§2): detect an ALREADY-INSTALLED Inno Setup first (the
+      # runner images ship 6.7.x) — use it as-is; only when none exists install
+      # the latest via choco (NO pinned older version, NO --force/--allow-
+      # downgrade: choco refuses downgrades and that broke the pipeline).
+      - name: Detect or install Inno Setup (no downgrade)
         shell: powershell
         run: |
-          choco install innosetup --version=6.4.3 -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
-          if (-not (Test-Path $iscc)) { Write-Error 'ISCC.exe not found after choco install'; exit 1 }
+          $iscc = $null
+          foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+            if (Test-Path $cand) { $iscc = $cand; break }
+          }
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not found - installing the latest via choco'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) { Write-Error 'ISCC.exe not found after detection+install'; exit 1 }
+          # record the COMPILER VERSION in the log (mission: report it)
+          $ver = (Get-Item $iscc).VersionInfo.ProductVersion
+          Write-Host "Using Inno Setup compiler: $iscc (version $ver)"
           "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ISCC_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Stage the installer payload (verified manifest pipeline)
         shell: bash
@@ -636,3 +652,287 @@ jobs:
           name: HozorPlus-v1.10.3-Windows-Setup-exe
           path: installer/stage-out/*.exe
           if-no-files-found: warn
+
+  # =====================================================================
+  # v1.10.3 fix (§3): the REAL data-preservation upgrade scenario.
+  # Install the PREVIOUS release (v1.10.2 zip → INSTALL.bat), insert REAL
+  # business rows (personnel, device, punch, settings), record expected
+  # values, install the NEW EXE over it (unattended upgrade), then re-read
+  # and COMPARE. Any lost/unexpectedly-changed row = failure.
+  # =====================================================================
+  exe-upgrade-datapreservation:
+    name: windows · EXE upgrade over v1.10.2 (real data preservation)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install the PREVIOUS release (v1.10.2 zip, unattended)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = 'C:\HozorPlusUpgrade'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = "${env:RUNNER_TEMP}\v1102.zip"
+          Invoke-WebRequest -Uri 'https://github.com/P3D4AM/novin-rahzan/releases/download/v1.10.2/HozorPlus-v1.10.2-Windows-Setup.zip' -OutFile $zip -TimeoutSec 300
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          # the zip is the app tree — find INSTALL.bat at the root of what it extracted
+          $bat = Get-ChildItem $dir -Recurse -Filter INSTALL.bat | Select-Object -First 1
+          if (-not $bat) { Write-Error 'INSTALL.bat not found in the v1.10.2 zip'; exit 1 }
+          $root = $bat.DirectoryName
+          "V1102_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $p = Start-Process cmd -ArgumentList '/c', "`"$root\INSTALL.bat`" /UNATTENDED" -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) { Write-Error "v1.10.2 INSTALL.bat exited $($p.ExitCode)"; exit 1 }
+          if (-not (Test-Path "$root\db\custom.db")) { Write-Error 'v1.10.2 install did not create the database'; exit 1 }
+          Write-Host "v1.10.2 installed at $root"
+          exit 0
+
+      - name: Seed REAL business rows + record expected values (v1.10.2 DB)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:V1102_ROOT
+          # raw SQL through the app's own Prisma (node) — schema-aware, no CLI needed
+          $seed = @'
+          const { PrismaClient } = require('@prisma/client')
+          const db = new PrismaClient({ datasources: { db: { url: process.env.DATABASE_URL } } })
+          async function main() {
+            await db.personnel.create({ data: { id: 'upg-p1', personnelCode: '5001', firstName: 'مهدی', lastName: 'ارتقا', pin: '5001', deviceUserId: 5001, status: 'ACTIVE' } })
+            await db.device.create({ data: { id: 'upg-d1', name: 'دستگاه ارتقا', type: 'NOVIN_NP', protocolFamily: 'FKATTEND', ipAddress: '192.168.1.75', port: 4238, enabled: true } })
+            await db.punchRecord.create({ data: { id: 'upg-pr1', personId: 'upg-p1', timestamp: new Date('2026-12-01T04:30:00Z'), direction: 'AUTO' } })
+            await db.setting.create({ data: { id: 'upgrade_marker_setting', value: 'keep-me-v1102' } })
+            const dump = {
+              personnel: await db.personnel.count(),
+              devices: await db.device.count(),
+              punches: await db.punchRecord.count(),
+              marker: (await db.setting.findUnique({ where: { id: 'upgrade_marker_setting' } })).value,
+              p1: await db.personnel.findUnique({ where: { id: 'upg-p1' } }),
+            }
+            require('fs').writeFileSync(process.env.OUT, JSON.stringify(dump))
+            console.log('seeded + dumped', JSON.stringify(dump).slice(0, 200))
+          }
+          main().then(() => db.$disconnect()).catch((e) => { console.error(e); process.exit(1) })
+          '@
+          Set-Content -Path "$env:RUNNER_TEMP\seed.cjs" -Value $seed -Encoding UTF8
+          $env:DATABASE_URL = "file:$($root.Replace('\','/'))/db/custom.db"
+          $env:OUT = "$env:RUNNER_TEMP\before.json"
+          Push-Location $root
+          node "$env:RUNNER_TEMP\seed.cjs"
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
+          Pop-Location
+          Write-Host 'seeded rows recorded in before.json'
+          exit 0
+
+      - name: Detect or install Inno Setup (no downgrade)
+        shell: powershell
+        run: |
+          $iscc = $null
+          foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+            if (Test-Path $cand) { $iscc = $cand; break }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            foreach ($cand in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) { Write-Error 'ISCC.exe not found'; exit 1 }
+          $ver = (Get-Item $iscc).VersionInfo.ProductVersion
+          Write-Host "Using Inno Setup compiler: $iscc (version $ver)"
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          exit 0
+
+      - name: Build the NEW EXE from THIS develop SHA
+        shell: bash
+        run: |
+          bash scripts/build-installer-exe.sh "$(git rev-parse HEAD)" | tail -4
+          ls -la installer/stage-out/
+
+      - name: UPGRADE — install the new EXE over v1.10.2 (same path, unattended)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem .\installer\stage-out -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error 'no built exe'; exit 1 }
+          # install into the SAME directory the v1.10.2 tree lives in
+          $root = $env:V1102_ROOT
+          # stop anything running first (the installer ALSO does, but be explicit)
+          Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$root" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "upgrade install exited $($p.ExitCode)"; exit 1 }
+          Write-Host "upgrade installed over $root"
+          exit 0
+
+      - name: VERIFY — re-read every seeded row and compare (§3 real test)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:V1102_ROOT
+          $verify = @'
+          const { PrismaClient } = require('@prisma/client')
+          const db = new PrismaClient({ datasources: { db: { url: process.env.DATABASE_URL } } })
+          async function main() {
+            const before = JSON.parse(require('fs').readFileSync(process.env.OUT, 'utf8'))
+            const after = {
+              personnel: await db.personnel.count(),
+              devices: await db.device.count(),
+              punches: await db.punchRecord.count(),
+              marker: (await db.setting.findUnique({ where: { id: 'upgrade_marker_setting' } }))?.value ?? null,
+              p1: await db.personnel.findUnique({ where: { id: 'upg-p1' } }),
+              d1: await db.device.findUnique({ where: { id: 'upg-d1' } }),
+              pr1: await db.punchRecord.findUnique({ where: { id: 'upg-pr1' } }),
+            }
+            const fail = []
+            if (after.personnel !== before.personnel) fail.push(`personnel count ${before.personnel} -> ${after.personnel}`)
+            if (after.devices !== before.devices) fail.push(`device count ${before.devices} -> ${after.devices}`)
+            if (after.punches !== before.punches) fail.push(`punch count ${before.punches} -> ${after.punches}`)
+            if (after.marker !== before.marker) fail.push(`marker setting '${before.marker}' -> '${after.marker}'`)
+            if (!after.p1 || after.p1.firstName !== before.p1.firstName || after.p1.pin !== before.p1.pin) fail.push('personnel upg-p1 lost/changed')
+            if (!after.d1 || after.d1.protocolFamily !== 'FKATTEND' || after.d1.port !== 4238) fail.push('device upg-d1 lost/changed')
+            if (!after.pr1 || after.pr1.timestamp.getTime() !== new Date('2026-12-01T04:30:00Z').getTime()) fail.push('punch upg-pr1 lost/changed')
+            // the v1.10.3 migration must have added the clock columns to the OLD device row
+            const hasClock = await db.$queryRawUnsafe(`SELECT COUNT(*) AS n FROM pragma_table_info('Device') WHERE name='clockSyncEnabled'`)
+            if (Number(hasClock[0].n) !== 1) fail.push('v1.10.3 migration did NOT add clockSyncEnabled to the upgraded DB')
+            if (fail.length) { console.error('DATA PRESERVATION FAILED:\n' + fail.join('\n')); process.exit(1) }
+            console.log('DATA PRESERVATION VERIFIED: personnel/device/punch/marker rows identical; clock columns present')
+          }
+          main().then(() => db.$disconnect()).catch((e) => { console.error(e); process.exit(1) })
+          '@
+          Set-Content -Path "$env:RUNNER_TEMP\verify.cjs" -Value $verify -Encoding UTF8
+          $env:DATABASE_URL = "file:$($root.Replace('\','/'))/db/custom.db"
+          $env:OUT = "$env:RUNNER_TEMP\before.json"
+          Push-Location $root
+          node "$env:RUNNER_TEMP\verify.cjs"
+          $code = $LASTEXITCODE
+          Pop-Location
+          exit $code
+
+  # =====================================================================
+  # v1.10.3 fix (§4): the REAL Windows-service suite on a real runner —
+  # install the service, prove SCM Start/Stop/Restart, the AUTO_START
+  # startup type + its toggle (never stopping the service), the real
+  # single-instance lock (console defers while the service runs), crash
+  # cleanup (stale lock takeover), and the boot-no-login contract.
+  # =====================================================================
+  windows-service:
+    name: windows · service (SCM start/stop/restart + autostart + single-instance)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build + install the app (unattended, service TASK off)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Start-Process cmd -ArgumentList '/c', '"%GITHUB_WORKSPACE%\INSTALL.bat" /UNATTENDED' -WorkingDirectory $env:GITHUB_WORKSPACE -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -ne 0) { Write-Error "INSTALL.bat exited $($p.ExitCode)"; exit 1 }
+          exit 0
+
+      - name: SVC1 — install the service (tool) and query it via SCM
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts\service\hozor-service-tool.js install "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $svc = Get-Service HozorPlus -ErrorAction Stop
+          Write-Host "service exists: $($svc.Status), StartType=$($svc.StartType)"
+          if ($svc.StartType -ne 'Automatic') { Write-Error 'expected AUTO_START (boot, no login)'; exit 1 }
+          exit 0
+
+      - name: SVC2 — SCM STOP then START of the real service
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # wait for RUNNING (install starts it)
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
+          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'service did not reach RUNNING'; exit 1 }
+          Stop-Service HozorPlus -Force
+          if ((Get-Service HozorPlus).Status -ne 'Stopped') { Write-Error 'STOP via SCM failed'; exit 1 }
+          Start-Service HozorPlus
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
+          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'START via SCM failed'; exit 1 }
+          Write-Host 'SVC2 OK — SCM stop + start proven'
+          exit 0
+
+      - name: "SVC3 — single instance: console launcher defers while the service runs"
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((Get-Service HozorPlus).Status -ne 'Running') { Start-Service HozorPlus }
+          $out = cmd /c "node scripts\start-windows.js 2>&1"
+          Write-Host $out
+          if ($out -notmatch 'ALREADY RUNNING') { Write-Error 'console launcher did NOT defer to the running service'; exit 1 }
+          # exactly ONE web server listening on :3000 (no duplicate stack)
+          $conn = Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue
+          $owners = $conn | Select-Object -ExpandProperty OwningProcess -Unique
+          if ($owners.Count -ne 1) { Write-Error "expected exactly 1 listener on :3000, found $($owners.Count)"; exit 1 }
+          Write-Host 'SVC3 OK — single instance enforced (1 listener, console deferred)'
+          exit 0
+
+      - name: SVC4 — RESTART via SCM (controlled shutdown → start)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Restart-Service HozorPlus -Force
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
+          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'RESTART via SCM failed'; exit 1 }
+          Write-Host 'SVC4 OK — SCM restart proven'
+          exit 0
+
+      - name: SVC5 — autostart toggle NEVER stops the running service
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts\service\hozor-service-tool.js disable-autostart "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Start-Sleep 2
+          $st = Get-Service HozorPlus
+          if ($st.Status -ne 'Running') { Write-Error 'disable-autostart STOPPED the service — must only change startup type'; exit 1 }
+          if ($st.StartType -ne 'Manual') { Write-Error "expected Manual, got $($st.StartType)"; exit 1 }
+          node scripts\service\hozor-service-tool.js enable-autostart "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Start-Sleep 2
+          $st2 = Get-Service HozorPlus
+          if ($st2.StartType -ne 'Automatic') { Write-Error "expected Automatic, got $($st2.StartType)"; exit 1 }
+          if ($st2.Status -ne 'Running') { Write-Error 'enable-autostart changed the running state'; exit 1 }
+          Write-Host 'SVC5 OK — startup-type toggle proven, running state untouched'
+          exit 0
+
+      - name: "SVC6 — crash cleanup: a stale lock never blocks the next start"
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = Join-Path $env:TEMP 'hozorplus-service.lock'
+          Set-Content -Path $lock -Value '999999999'   # a pid that cannot exist
+          Restart-Service HozorPlus -Force
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
+          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'stale lock blocked the service restart'; exit 1 }
+          Write-Host 'SVC6 OK — stale (dead-pid) lock was taken over, service restarted'
+          exit 0
+
+      - name: SVC7 — service logs exist and are reviewable
+        shell: powershell
+        run: |
+          $logs = Get-ChildItem "$env:GITHUB_WORKSPACE\logs\service" -Filter *.log -ErrorAction SilentlyContinue
+          if (-not $logs) { Write-Error 'no service logs found under logs\service'; exit 1 }
+          Write-Host "service logs: $($logs.Name -join ', ')"
+          exit 0
+
+      - name: Cleanup — uninstall the service
+        if: always()
+        shell: powershell
+        run: |
+          node scripts\service\hozor-service-tool.js uninstall "$env:GITHUB_WORKSPACE"
+          exit 0

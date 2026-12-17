@@ -73,7 +73,7 @@ async function main() {
   check('entry sets HOZORPLUS_SERVICE=1', entrySrc.includes("HOZORPLUS_SERVICE: '1'"))
   check('entry NEVER opens a browser (no start/spawn of a URL)', !/spawn\('cmd'.*start/.test(entrySrc) && !entrySrc.includes("'/c', 'start'"))
   const launcherSrc = readFileSync(path.join(root, 'scripts/start-windows.js'), 'utf8')
-  check('console launcher detects a live service stack and defers', launcherSrc.includes('ALREADY RUNNING as the Windows service'))
+  check('console launcher detects a live holder and defers (shared atomic lock)', launcherSrc.includes("acquireSingleInstanceLock") && launcherSrc.includes('ALREADY RUNNING'))
 
   console.log('— INSTALL.bat /UNATTENDED —')
   const inst = readFileSync(path.join(root, 'INSTALL.bat'), 'utf8')

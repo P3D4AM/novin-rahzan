@@ -131,6 +131,11 @@ jobs:
           npx tsx scripts/test-date-range.ts
           npx tsx scripts/test-service-installer.ts
 
+      - name: v1.10.3 fix suites (hardware gate + atomic single-instance)
+        run: |
+          npx tsx scripts/test-fk-gate.ts
+          npx tsx scripts/test-single-instance.ts
+
       - name: Production build (standalone)
         run: npm run build
 

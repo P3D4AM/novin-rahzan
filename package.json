@@ -46,7 +46,9 @@
   "test:dayfilter": "tsx scripts/test-day-filter.ts",
   "test:fkclock": "tsx scripts/test-fk-clock.ts",
   "test:daterange": "tsx scripts/test-date-range.ts",
-  "test:service:installer": "tsx scripts/test-service-installer.ts"
+  "test:service:installer": "tsx scripts/test-service-installer.ts",
+  "test:fkgate": "tsx scripts/test-fk-gate.ts",
+  "test:singleinstance": "tsx scripts/test-single-instance.ts"
  },
  "allowScripts": {
   "prisma": true,

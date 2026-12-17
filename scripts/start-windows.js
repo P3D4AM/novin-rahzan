@@ -42,32 +42,24 @@ const env = Object.assign({}, process.env, {
   HOZORPLUS_ROOT: root,
 })
 
-// v1.10.3 (§6.1): single instance across console AND service modes. The
-// service entry (scripts/service/hozor-service-entry.js) holds the same
-// lock file; if IT is running, this console launcher refuses to start a
-// second stack (no duplicate schedulers/workers — the browser still works
-// against the service's web server).
-const fs = require('fs')
-const os = require('os')
-const lockPath = path.join(os.tmpdir(), 'hozorplus-service.lock')
-try {
-  const raw = fs.readFileSync(lockPath, 'utf8').trim()
-  const pid = Number(raw)
-  if (Number.isInteger(pid) && pid > 0) {
-    let alive = true
-    try { process.kill(pid, 0) } catch { alive = false }
-    if (alive && pid !== process.pid) {
-      console.log('==========================================================')
-      console.log('  HozorPlus is ALREADY RUNNING as the Windows service.')
-      console.log(`  (stack owner pid ${pid})`)
-      console.log('  Opening the web UI — use the service controls in')
-      console.log('  Settings to stop/restart it.')
-      console.log('==========================================================')
-      spawn('cmd', ['/c', 'start', '', `http://localhost:${port}`], { detached: true, stdio: 'ignore' }).unref()
-      process.exit(0)
-    }
-  }
-} catch { /* no lock file — normal console start */ }
+// v1.10.3 fix (§4): single instance via the SHARED ATOMIC lock — the console
+// launcher now ACQUIRES the lock (it previously only checked it, so a console
+// start could run a second stack beside the service). One policy for both
+// modes (scripts/service/single-instance.cjs): first starter owns it; a live
+// holder (service OR another console) → this launcher only opens the browser;
+// a stale lock (dead holder) is atomically taken over, never honored.
+const { acquireSingleInstanceLock } = require('./service/single-instance.cjs')
+const lock = acquireSingleInstanceLock()
+if (!lock.acquired) {
+  console.log('==========================================================')
+  console.log('  HozorPlus is ALREADY RUNNING (pid ' + lock.ownerPid + ').')
+  console.log('  Opening the web UI — to stop or restart the app use')
+  console.log('  STOP.bat / the service controls in Settings.')
+  console.log('==========================================================')
+  spawn('cmd', ['/c', 'start', '', `http://localhost:${port}`], { detached: true, stdio: 'ignore' }).unref()
+  process.exit(0)
+}
+const releaseLock = lock.release
 
 const children = []
 
@@ -136,6 +128,7 @@ function bye(code) {
       /* ignore */
     }
   }
+  try { releaseLock() } catch { /* best effort */ }
   setTimeout(() => process.exit(code == null ? 0 : code), 500).unref()
 }
 

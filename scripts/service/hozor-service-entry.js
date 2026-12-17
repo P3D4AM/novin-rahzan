@@ -20,31 +20,22 @@
  */
 const { spawn } = require('child_process')
 const path = require('path')
-const fs = require('fs')
-const os = require('os')
 
 const root = path.resolve(__dirname, '..', '..')
-const lockPath = path.join(os.tmpdir(), 'hozorplus-service.lock')
 
 // ---------------------------------------------------------------- single instance
-// §6.1: never run a second stack. The lock holds the PID of the running
-// stack owner (service OR console); a live entry → exit 0 with a clear log
-// line (the service wrapper will NOT restart-loop on this exit code).
-function readLock() {
-  try {
-    const raw = fs.readFileSync(lockPath, 'utf8').trim()
-    const pid = Number(raw)
-    if (!Number.isInteger(pid) || pid <= 0) return null
-    // liveness: signal 0 — works on Windows for own-user processes
-    try { process.kill(pid, 0); return pid } catch { return null }
-  } catch { return null }
-}
-const holder = readLock()
-if (holder) {
-  console.log(`[hozor-service] another HozorPlus stack is already running (pid ${holder}) — exiting without starting a second instance`)
+// v1.10.3 fix (§4): the SHARED ATOMIC lock — one policy for the service AND
+// the console launcher (scripts/service/single-instance.cjs). A live holder
+// (either mode) → exit 0 WITHOUT starting a second stack (the service
+// wrapper does not restart-loop on exit 0). A stale lock (crashed/killed
+// holder) is atomically taken over — never honored blindly.
+const { acquireSingleInstanceLock } = require('./single-instance.cjs')
+const lock = acquireSingleInstanceLock()
+if (!lock.acquired) {
+  console.log(`[hozor-service] another HozorPlus stack is already running (pid ${lock.ownerPid}) — exiting without starting a second instance`)
   process.exit(0)
 }
-fs.writeFileSync(lockPath, String(process.pid))
+const releaseLock = lock.release
 
 const port = process.env.PORT || '3000'
 const rtPort = process.env.RT_PORT || '3003'
@@ -99,11 +90,11 @@ function bye(code) {
   for (const child of children) {
     try { child.kill() } catch { /* ignore */ }
   }
-  try { fs.unlinkSync(lockPath) } catch { /* ignore */ }
+  try { releaseLock() } catch { /* ignore */ }
   setTimeout(() => process.exit(code == null ? 0 : code), 1200).unref()
 }
 process.on('SIGTERM', () => bye(0))
 process.on('SIGINT', () => bye(0))
 rt.on('exit', (code) => { console.error(`[hozor-service] realtime exited (${code})`); bye(code || 1) })
 app.on('exit', (code) => { console.error(`[hozor-service] web server exited (${code})`); bye(code == null ? 1 : code) })
-process.on('exit', () => { try { fs.unlinkSync(lockPath) } catch { /* ignore */ } })
+process.on('exit', () => { try { releaseLock() } catch { /* ignore */ } })

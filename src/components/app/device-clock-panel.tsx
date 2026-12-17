@@ -27,6 +27,7 @@ interface ClockState {
   supported: boolean
   message?: string
   serverTime: string
+  autoSyncHardwareVerified?: boolean
   settings: { clockSyncEnabled: boolean; clockSyncThresholdSec: number; clockSyncIntervalHours: number }
   last: { checkAt: string | null; syncAt: string | null; status: string | null; error: string | null }
 }
@@ -177,7 +178,9 @@ export function DeviceClockPanel({ deviceId, canManage, canSync }: { deviceId: s
               {savingSettings ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null} ذخیرهٔ تنظیمات ساعت
             </Button>
             <span className="text-[10px] text-muted-foreground leading-4">
-              همگام‌سازی خودکار به‌صورت پیش‌فرض خاموش است؛ فعال‌کردن آن تا پیش از تأیید عملی روی دستگاه واقعی، با مسئولیت مدیر است (وضعیت‌های «تأییدنشده» هرگز «موفق» ثبت نمی‌شوند).
+              {st?.autoSyncHardwareVerified
+                ? 'تأیید سخت‌افزاری ثبت شده است؛ فعال‌کردن همگام‌سازی خودکار مجاز است. وضعیت‌های «تأییدنشده» هرگز «موفق» ثبت نمی‌شوند.'
+                : 'همگام‌سازی خودکار تا پیش از ثبت تأیید سخت‌افزاری معتبر (تست واقعی NP756+) روی سرور قفل است — دکمهٔ «همگام‌سازی ساعت اکنون» همیشه فعال است.'}
             </span>
           </div>
         </div>

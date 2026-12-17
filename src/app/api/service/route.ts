@@ -51,7 +51,7 @@ function parseState(output: string): string {
   return m ? m[1] : 'UNKNOWN'
 }
 
-async function scQuery(): Promise<{ state: string; raw: string }> {
+async function scQuery(): Promise<{ state: string; startType: string | null; raw: string }> {
   const raw = await new Promise<string>((resolve) => {
     const child = spawn('sc.exe', ['query', SERVICE_NAME], { windowsHide: true })
     let out = ''
@@ -60,8 +60,22 @@ async function scQuery(): Promise<{ state: string; raw: string }> {
     child.on('error', () => resolve(''))
     child.on('close', () => resolve(out))
   })
-  if (!raw) return { state: 'NOT_INSTALLED', raw }
-  return { state: parseState(raw), raw }
+  if (!raw) return { state: 'NOT_INSTALLED', startType: null, raw }
+  return { state: parseState(raw), startType: await scStartType(), raw }
+}
+
+/** the REAL startup type from `sc qc` (AUTO_START | DEMAND_START | DISABLED). */
+async function scStartType(): Promise<string | null> {
+  const raw = await new Promise<string>((resolve) => {
+    const child = spawn('sc.exe', ['qc', SERVICE_NAME], { windowsHide: true })
+    let out = ''
+    child.stdout.on('data', (d) => { out += d })
+    child.stderr.on('data', (d) => { out += d })
+    child.on('error', () => resolve(''))
+    child.on('close', () => resolve(out))
+  })
+  const m = /START_TYPE\s+:\s+\d+\s+([A-Z_]+)/.exec(raw)
+  return m ? m[1] : null
 }
 
 async function scControl(args: string[]): Promise<string> {
@@ -91,12 +105,13 @@ export async function GET() {
         message: 'سرویس ویندوز فقط روی سیستم عامل ویندوز قابل مدیریت است',
       })
     }
-    const { state } = await scQuery()
+    const { state, startType } = await scQuery()
     const root = process.env.HOZORPLUS_ROOT ?? process.cwd()
     return NextResponse.json({
       supported: true,
       name: SERVICE_NAME,
       state, // RUNNING | STOPPED | START_PENDING | STOP_PENDING | PAUSED | NOT_INSTALLED | UNKNOWN
+      startType, // AUTO_START | DEMAND_START | DISABLED — the REAL startup config
       log: tailLog(root),
       intent: await readIntent(),
     })
@@ -113,12 +128,18 @@ export async function PUT(req: NextRequest) {
     if (process.platform !== 'win32') {
       throw new ApiError(400, 'عملیات سرویس ویندوز فقط روی ویندوز انجام می‌شود')
     }
-    if (!['start', 'stop', 'restart'].includes(action)) {
-      throw new ApiError(400, 'اکشن نامعتبر — start | stop | restart')
+    if (!['start', 'stop', 'restart', 'enable-autostart', 'disable-autostart'].includes(action)) {
+      throw new ApiError(400, 'اکشن نامعتبر — start | stop | restart | enable-autostart | disable-autostart')
     }
     const { state } = await scQuery()
     if (state === 'NOT_INSTALLED') {
       throw new ApiError(400, 'سرویس ویندوز نصب نشده است — ابتدا آن را از نصب‌کننده یا با ابزار سرویس نصب کنید')
+    }
+    if (action === 'enable-autostart' || action === 'disable-autostart') {
+      // STARTUP TYPE only — sc config NEVER stops a running service (pausing
+      // and disabling autostart are completely separate operations).
+      await scControl(['config', SERVICE_NAME, 'start=', action === 'enable-autostart' ? 'auto' : 'demand'])
+      return NextResponse.json({ ok: true, state, startType: await scStartType() })
     }
     if (action === 'start' && state === 'RUNNING') return NextResponse.json({ ok: true, state })
     if (action === 'stop' && state === 'STOPPED') return NextResponse.json({ ok: true, state })

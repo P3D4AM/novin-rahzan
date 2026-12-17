@@ -3,7 +3,7 @@ import { db } from '@/lib/db'
 import { ApiError } from '@/lib/auth'
 import { fail } from '@/lib/api'
 import { requirePerm } from '@/lib/rbac'
-import { syncDeviceClock, recordClockSync, CLOCK_SYNC_DEFAULT_THRESHOLD_SEC, CLOCK_SYNC_DEFAULT_INTERVAL_HOURS } from '@/lib/fk-clock'
+import { syncDeviceClock, recordClockSync, CLOCK_SYNC_DEFAULT_THRESHOLD_SEC, CLOCK_SYNC_DEFAULT_INTERVAL_HOURS, isClockSyncDue } from '@/lib/fk-clock'
 
 /**
  * v1.10.3 (§7.4/§7.5/§7.7) — the NP756+ device-clock endpoints.
@@ -30,9 +30,11 @@ export async function GET(_req: NextRequest, ctx: { params: Promise<{ id: string
     }
     // the SERVER reference (Asia/Tehran parts — never the browser clock)
     const now = new Date()
+    const gate = await db.setting.findUnique({ where: { id: 'np756_hw_clock_verified' } })
     return NextResponse.json({
       supported: true,
       serverTime: now.toISOString(),
+      autoSyncHardwareVerified: gate?.value === 'true', // §5: the honest UI hint
       settings: {
         clockSyncEnabled: device.clockSyncEnabled,
         clockSyncThresholdSec: device.clockSyncThresholdSec,
@@ -96,6 +98,16 @@ export async function PUT(req: NextRequest, ctx: { params: Promise<{ id: string 
     const data: Record<string, unknown> = {}
     if (b.clockSyncEnabled !== undefined) {
       if (typeof b.clockSyncEnabled !== 'boolean') throw new ApiError(400, 'مقدار همگام‌سازی خودکار نامعتبر است')
+      if (b.clockSyncEnabled === true) {
+        // fix-mission §5: the AUTO capability stays server-side LOCKED until a
+        // real-hardware verification is RECORDED (Setting np756_hw_clock_verified
+        // = true). A UI toggle alone can NEVER enable the automatic cycle —
+        // mock-test results are never accepted as hardware validation.
+        const gate = await db.setting.findUnique({ where: { id: 'np756_hw_clock_verified' } })
+        if (gate?.value !== 'true') {
+          throw new ApiError(403, 'همگام‌سازی خودکار ساعت تا پیش از ثبت تأیید سخت‌افزاری معتبر (تست واقعی NP756+) فعال نمی‌شود — دکمهٔ «همگام‌سازی ساعت اکنون» همیشه در دسترس است')
+        }
+      }
       data.clockSyncEnabled = b.clockSyncEnabled
     }
     if (b.clockSyncThresholdSec !== undefined) {
