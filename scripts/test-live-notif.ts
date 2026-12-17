@@ -149,6 +149,9 @@ async function main() {
   sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
   // v1.10.0: the upgrade chain continues (roles for the notification writers)
   sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB, HOZOR_SECRET_KEY_FILE: MAIN_DB.replace(/^file:/, '') + '.secretkey' })
+// v1.10.3 (fix §1): the Device clock columns join this suite's chain — the
+// current client selects clockSyncEnabled on every Device query (P2022)
+sh('node', ['scripts/migrate-v1.10.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 
   /* ---- users + personnel ---- */
   const { hashPassword } = await import('../src/lib/auth')

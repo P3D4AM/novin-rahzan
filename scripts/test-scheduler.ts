@@ -116,6 +116,9 @@ sh('node', ['scripts/migrate-v1.9.0-calendar.mjs', 'up'], { DATABASE_URL: MAIN_D
 // v1.9.3 + v1.10.0 chain (the current client selects Personnel.directManagerId)
 sh('node', ['scripts/migrate-v1.9.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 sh('node', ['scripts/migrate-v1.10.0.mjs', 'up'], { DATABASE_URL: MAIN_DB, HOZOR_SECRET_KEY_FILE: MAIN_DB.replace(/^file:/, '') + '.secretkey' })
+// v1.10.3 (fix §1): the Device clock columns join this suite's chain too —
+// the current client selects clockSyncEnabled on every Device query (P2022)
+sh('node', ['scripts/migrate-v1.10.3.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 // v1.9.2: the device-direction column joins the upgrade chain
 sh('node', ['scripts/migrate-v1.9.2.mjs', 'up'], { DATABASE_URL: MAIN_DB })
 
