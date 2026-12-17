@@ -88,6 +88,10 @@ if (SKIP_BOOT) {
     // a minimal "installed" tree: launcher + its shared lib + realtime + build
     copyFileSync(path.join(ROOT, 'scripts', 'start-windows.js'), path.join(APP, 'scripts', 'start-windows.js'))
     copyFileSync(path.join(ROOT, 'scripts', 'lib', 'dburl.cjs'), path.join(APP, 'scripts', 'lib', 'dburl.cjs'))
+    // v1.10.3: the launcher now requires the SHARED single-instance lock —
+    // a real install ships it at scripts/service/single-instance.cjs
+    mkdirSync(path.join(APP, 'scripts', 'service'), { recursive: true })
+    copyFileSync(path.join(ROOT, 'scripts', 'service', 'single-instance.cjs'), path.join(APP, 'scripts', 'service', 'single-instance.cjs'))
     copyFileSync(path.join(ROOT, 'package.json'), path.join(APP, 'package.json'))
     writeFileSync(path.join(APP, '.env'), `DATABASE_URL=${dbUrlFromPath(DB)}\n`)
     spawnSync('cp', ['-r', path.join(ROOT, 'mini-services'), path.join(APP, 'mini-services')])

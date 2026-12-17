@@ -31,6 +31,20 @@ if (!fs.existsSync(standalone)) {
 copyDir(path.join(root, '.next', 'static'), path.join(standalone, '.next', 'static'))
 copyDir(path.join(root, 'public'), path.join(standalone, 'public'))
 
+// v1.10.3 fix: the standalone bundle must NEVER carry a database (a dev-run
+// db/custom.db under .next/standalone leaked into installs and e2e trees as a
+// phantom "second database"). The runtime DB always lives at <install>/db.
+const strayDb = path.join(standalone, 'db')
+if (fs.existsSync(strayDb)) {
+  fs.rmSync(strayDb, { recursive: true, force: true })
+  console.log('[postbuild] removed stray db/ from the standalone bundle')
+}
+const strayEnv = path.join(standalone, '.env')
+if (fs.existsSync(strayEnv)) {
+  fs.rmSync(strayEnv, { force: true })
+  console.log('[postbuild] removed stray .env from the standalone bundle')
+}
+
 // Prisma: the generated client (.prisma/client) and the native engines
 // (@prisma/engines, @prisma/client) are resolved at runtime, which Next's
 // output tracing does not always follow — copy them explicitly.
