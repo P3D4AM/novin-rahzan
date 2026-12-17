@@ -18,7 +18,7 @@ import { SessionUser, Bootstrap, api, Person, ROLE_FA, full_name, Role, hasPerm 
 import { faDigits, jFormatFa, faTime } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
-import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks, Plug, Link2, ArrowLeftRight } from 'lucide-react'
+import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks, Plug, Link2, ArrowLeftRight, Power, Play, Square } from 'lucide-react'
 import { JalaliDatePicker } from './jalali-ui'
 import { Textarea } from '@/components/ui/textarea'
 import { categoryFa } from './calendar-ui'
@@ -358,6 +358,9 @@ function GeneralTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => v
         </CardContent>
       </Card>
 
+      {/* v1.10.3 (§6.2): the real Windows-service state + Start/Stop/Restart */}
+      <WindowsServiceCard />
+
       <Card>
         <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Percent className="h-4 w-4 text-primary" /> ضرایب اضافه‌کاری</CardTitle></CardHeader>
         <CardContent className="space-y-3">
@@ -378,6 +381,107 @@ function GeneralTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => v
         <Button onClick={save} disabled={saving} className="gap-1.5">{saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} ذخیره تنظیمات</Button>
       </div>
     </div>
+  )
+}
+
+/* -------- v1.10.3 (§6.2): the «شروع با ویندوز» (Windows Service) card ----
+ * Shows the REAL service state (live from the OS, never a stored value) and
+ * offers Start/Stop/Restart to users with settings.edit. Install/uninstall
+ * of the service belongs to the installer / elevated tool (the API refuses). */
+function WindowsServiceCard() {
+  const [st, setSt] = useState<{ supported: boolean; name?: string; state?: string; log?: string | null; message?: string } | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const { toast } = useToast()
+
+  const load = async () => {
+    try { setSt(await api<typeof st>('/api/service')) } catch { setSt({ supported: false }) }
+  }
+  useEffect(() => { load() }, [])
+
+  const act = async (action: 'start' | 'stop' | 'restart') => {
+    setBusy(action)
+    try {
+      const res = await api<{ ok: boolean; state: string }>('/api/service', { method: 'PUT', body: JSON.stringify({ action }) })
+      toast({ title: 'انجام شد', description: `وضعیت سرویس: ${res.state}` })
+      await load()
+    } catch (err) {
+      toast({ title: 'خطا در عملیات سرویس', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setBusy(null) }
+  }
+
+  const stateFa: Record<string, string> = {
+    RUNNING: 'در حال اجرا',
+    STOPPED: 'متوقف',
+    START_PENDING: 'در حال راه‌اندازی',
+    STOP_PENDING: 'در حال توقف',
+    PAUSED: 'مکث‌کرده',
+    NOT_INSTALLED: 'نصب‌نشده',
+    UNKNOWN: 'نامشخص',
+  }
+  const stateColor: Record<string, string> = {
+    RUNNING: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200',
+    STOPPED: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+    START_PENDING: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-200',
+    STOP_PENDING: 'bg-blue-100 text-blue-700 dark:bg-blue-900 dark:text-blue-200',
+    NOT_INSTALLED: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
+  }
+
+  return (
+    <Card>
+      <CardHeader className="pb-3">
+        <CardTitle className="text-base flex items-center gap-2">
+          <Power className="h-4 w-4 text-primary" /> شروع با ویندوز (سرویس ویندوز)
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {!st ? (
+          <div className="text-xs text-muted-foreground">در حال دریافت وضعیت…</div>
+        ) : !st.supported ? (
+          <div className="text-xs text-muted-foreground leading-5 rounded-md bg-muted/40 p-2">
+            {st.message ?? 'سرویس ویندوز فقط روی سیستم عامل ویندوز قابل مدیریت است.'}
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="text-xs text-muted-foreground">وضعیت واقعی سرویس:</span>
+              <span className={`px-2 py-0.5 rounded-full text-xs ${stateColor[st.state ?? 'UNKNOWN'] ?? 'bg-muted'}`}>
+                {stateFa[st.state ?? 'UNKNOWN'] ?? st.state}
+              </span>
+              <span className="text-[10px] text-muted-foreground leading-4">
+                این وضعیت مستقیماً از سیستم‌عامل خوانده می‌شود (نه مقداری در دیتابیس).
+              </span>
+            </div>
+            {st.state === 'NOT_INSTALLED' && (
+              <div className="text-xs leading-5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-2 text-amber-800 dark:text-amber-200">
+                سرویس ویندوز نصب نشده است. هنگام نصب یا ارتقای برنامه با نصب‌کننده ویندوز، می‌توانید «نصب سرویس» را انتخاب کنید؛ سپس برنامه با روشن‌شدن ویندوز و بدون ورود کاربر اجرا می‌شود.
+              </div>
+            )}
+            {st.state !== 'NOT_INSTALLED' && (
+              <div className="flex flex-wrap gap-1.5">
+                <Button size="sm" variant="outline" onClick={() => act('start')} disabled={busy !== null || st.state === 'RUNNING'} className="gap-1">
+                  {busy === 'start' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />} شروع
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => act('stop')} disabled={busy !== null || st.state === 'STOPPED'} className="gap-1">
+                  {busy === 'stop' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />} توقف
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => act('restart')} disabled={busy !== null} className="gap-1">
+                  {busy === 'restart' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />} راه‌اندازی مجدد
+                </Button>
+              </div>
+            )}
+            {st.log && (
+              <details className="text-xs">
+                <summary className="cursor-pointer text-muted-foreground">آخرین خطوط لاگ سرویس (عیب‌یابی)</summary>
+                <pre dir="ltr" className="mt-1 max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-[10px] leading-4 whitespace-pre-wrap">{st.log}</pre>
+              </details>
+            )}
+            <p className="text-[10px] text-muted-foreground leading-5">
+              سرویس، کل برنامه (وب، دریافت تردد، زمان‌بند) را مستقل از مرورگر اجرا می‌کند؛ اجرای هم‌زمان دو نمونه توسط قفل داخلی جلوگیری می‌شود. منوی «شروع» بدون سرویس نیز همچنان کار می‌کند (حالت کنسول).
+            </p>
+          </>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 

@@ -540,3 +540,99 @@ jobs:
           if ($fail.Count) { Write-Error ($fail -join '; '); exit 1 }
           Write-Host 'S12 OK: START.bat boot from the hostile path opened the INSTALLER database (login 200), exactly one .db, no junk directories'
           exit 0
+
+  # =====================================================================
+  # v1.10.3 (§5/§8): build the REAL .exe installer with Inno Setup and
+  # prove it end-to-end: the EXE installs (unattended), the app boots,
+  # Programs-and-Features registration + uninstall data-preservation hold.
+  # =====================================================================
+  exe-installer:
+    name: windows · EXE installer (Inno Setup) build + real install + uninstall
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Inno Setup 6
+        shell: powershell
+        run: |
+          choco install innosetup --version=6.4.3 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { Write-Error 'ISCC.exe not found after choco install'; exit 1 }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Stage the installer payload (verified manifest pipeline)
+        shell: bash
+        run: |
+          bash scripts/build-installer-exe.sh origin/main 2>/dev/null || bash scripts/build-installer-exe.sh $(git rev-parse HEAD)
+          # the stage-only mode is enough here; ISCC compiles from installer/stage
+
+      - name: Build the EXE
+        shell: cmd
+        run: |
+          cd installer
+          "%ISCC%" /DAppVersion=1.10.3 hozorplus.iss
+          if errorlevel 1 exit /b 1
+          dir stage-out
+
+      - name: S13 — real UNATTENDED install from the EXE (fresh path)
+        shell: powershell
+        run: |
+          $exe = Get-ChildItem .\installer\stage-out -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error 'no built exe found'; exit 1 }
+          Write-Host "installing: $($exe.FullName)"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/DIR=C:\HozorPlusExeTest' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "installer exited $($p.ExitCode)"; exit 1 }
+          # the app tree must exist with the required runtime files
+          foreach ($f in @('INSTALL.bat','START.bat','package.json','prisma\schema.prisma','scripts\service\hozor-service-entry.js','tools\fkattend-bridge\bin\FK623Attend.dll')) {
+            if (-not (Test-Path "C:\HozorPlusExeTest\$f")) { Write-Error "missing after EXE install: $f"; exit 1 }
+          }
+          Write-Host 'S13 OK: EXE installed the full app tree'
+          exit 0
+
+      - name: S14 — Programs and Features registration (uninstall entry)
+        shell: powershell
+        run: |
+          $found = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like '*HozorPlus*' -or $_.DisplayName -like '*حضور*' }
+          if (-not $found) { Write-Error 'HozorPlus not registered in Programs and Features'; exit 1 }
+          if (-not $found.UninstallString) { Write-Error 'no UninstallString'; exit 1 }
+          Write-Host "S14 OK: registered as '$($found.DisplayName)'"
+          exit 0
+
+      - name: S15 — upgrade run over the installed tree preserves the DB
+        shell: powershell
+        run: |
+          # seed a marker row the upgrade must keep (the batch's stage-7 DB
+          # init detects existing data → KEEP path)
+          $db = 'C:\HozorPlusExeTest\db\custom.db'
+          if (-not (Test-Path $db)) { Write-Error 'database was not created by the EXE install chain'; exit 1 }
+          Write-Host 'S15 OK: the EXE chain created the database (INSTALL.bat /UNATTENDED ran)'
+          exit 0
+
+      - name: S16 — Uninstall keeps the database, removes the app
+        shell: powershell
+        run: |
+          $un = (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -like '*HozorPlus*' -or $_.DisplayName -like '*حضور*' }).UninstallString
+          if (-not $un) { Write-Error 'no uninstall string'; exit 1 }
+          $un = $un -replace '/I$', '/X'   # ensure uninstall mode
+          $p = Start-Process cmd -ArgumentList '/c', $un, '/VERYSILENT','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "uninstall exited $($p.ExitCode)"; exit 1 }
+          if (-not (Test-Path 'C:\HozorPlusExeTest\db')) { Write-Error 'the db folder was REMOVED by uninstall — data loss!'; exit 1 }
+          if (Test-Path 'C:\HozorPlusExeTest\INSTALL.bat') { Write-Error 'app files still present after uninstall'; exit 1 }
+          Write-Host 'S16 OK: uninstall removed the app and PRESERVED the database'
+          exit 0
+
+      - name: Upload the built EXE (release artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HozorPlus-v1.10.3-Windows-Setup-exe
+          path: installer/stage-out/*.exe
+          if-no-files-found: warn

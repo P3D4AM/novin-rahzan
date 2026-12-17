@@ -17,6 +17,7 @@ import { faDigits, faTime } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
 import { newDeviceFormDefaults, harmonizeTypeSelection, harmonizeProtocolSelection, serverPayloadFamilyFor, isNpProtocolFamily } from '@/lib/device-form-defaults'
+import { DeviceClockPanel } from './device-clock-panel'
 import { Plus, Trash2, Pencil, Loader2, Plug, RefreshCw, Users, Upload, Fingerprint, Wifi, WifiOff, RadioTower, Activity, Download } from 'lucide-react'
 
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
@@ -393,6 +394,10 @@ export function DevicesView({ user, boot, reloadBoot }: Props) {
                         ? 'دکمه «دانلود ترددها» کل حافظهٔ دستگاه را از طریق سرویس ارتباط داخلی نرم‌افزار می‌خواند و فقط رکوردهای جدید را ذخیره می‌کند (تکراری‌ها idempotent نادیده گرفته می‌شوند). «تست اتصال» فقط وضعیت/زمان پاسخ را می‌خواند و چیزی روی دستگاه تغییر نمی‌دهد.'
                         : 'ترددهای جدید به‌صورت لحظه‌ای (پوش) هم دریافت می‌شوند؛ دکمه «دانلود ترددها» اطلاعات ذخیره‌شده در حافظه دستگاه را می‌گیرد و دفعه بعد به‌صورت خودکار از همان‌جا ادامه می‌دهد.'}
                     </div>
+                    {/* v1.10.3 (§7.4): the NP756+ clock panel — FKATTEND devices only */}
+                    {d.protocolFamily === 'FKATTEND' && (
+                      <DeviceClockPanel deviceId={d.id} canManage={canManage} canSync={canSync} />
+                    )}
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-1.5 pt-1">

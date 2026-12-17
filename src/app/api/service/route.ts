@@ -1,0 +1,152 @@
+import { NextRequest, NextResponse } from 'next/server'
+import { db } from '@/lib/db'
+import { ApiError } from '@/lib/auth'
+import { fail } from '@/lib/api'
+import { requirePerm } from '@/lib/rbac'
+import { spawn } from 'child_process'
+import path from 'path'
+import { existsSync, readFileSync } from 'fs'
+
+/**
+ * v1.10.3 (§6.2) — the «شروع با ویندوز» (Windows Service) endpoints.
+ * =====================================================================
+ * GET  — the REAL service state, read live from the OS (sc.exe), NEVER a
+ *        value merely stored in the DB: running / stopped / starting /
+ *        not-installed / error (+ last service log lines for triage).
+ * PUT  — Start / Stop / Restart / change the service INSTALLATION:
+ *        { action: 'start'|'stop'|'restart' } needs settings.edit; the
+ *        install/uninstall operations need SUPER_ADMIN (they change the
+ *        machine's service table and require elevation).
+ *
+ * Windows-only: on other platforms the GET answers honestly
+ * (supported:false); PUT refuses (400). The service name is fixed
+ * («HozorPlus», created by hozor-service-tool.js / the installer).
+ */
+
+const SERVICE_NAME = 'HozorPlus'
+const MAX_LOG_LINES = 40
+
+function serviceLogPaths(root: string): string[] {
+  return [
+    path.join(root, 'logs', 'service', 'HozorPlus.out.log'),
+    path.join(root, 'logs', 'service', 'HozorPlus.err.log'),
+    path.join(root, 'logs', 'service', `${SERVICE_NAME}.wrapper.log`),
+    path.join(root, 'logs', 'service', `${SERVICE_NAME}.log`),
+  ]
+}
+
+function tailLog(root: string): string | null {
+  for (const p of serviceLogPaths(root)) {
+    try {
+      if (!existsSync(p)) continue
+      const lines = readFileSync(p, 'utf8').split(/\r?\n/).filter(Boolean)
+      if (lines.length) return lines.slice(-MAX_LOG_LINES).join('\n')
+    } catch { /* unreadable → try next */ }
+  }
+  return null
+}
+
+function parseState(output: string): string {
+  const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(output)
+  return m ? m[1] : 'UNKNOWN'
+}
+
+async function scQuery(): Promise<{ state: string; raw: string }> {
+  const raw = await new Promise<string>((resolve) => {
+    const child = spawn('sc.exe', ['query', SERVICE_NAME], { windowsHide: true })
+    let out = ''
+    child.stdout.on('data', (d) => { out += d })
+    child.stderr.on('data', (d) => { out += d })
+    child.on('error', () => resolve(''))
+    child.on('close', () => resolve(out))
+  })
+  if (!raw) return { state: 'NOT_INSTALLED', raw }
+  return { state: parseState(raw), raw }
+}
+
+async function scControl(args: string[]): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn('sc.exe', args, { windowsHide: true })
+    let out = ''
+    child.stdout.on('data', (d) => { out += d })
+    child.stderr.on('data', (d) => { out += d })
+    child.on('error', (err) => reject(err))
+    child.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(out.trim() || `sc.exe exit ${code}`))))
+  })
+}
+
+/** The persisted intent row (Setting) — cosmetic only; the TRUTH is sc.exe. */
+async function readIntent(): Promise<string> {
+  const row = await db.setting.findUnique({ where: { id: 'windows_service_intent' } })
+  return row?.value ?? 'console'
+}
+
+export async function GET() {
+  try {
+    await requirePerm('settings.view')
+    if (process.platform !== 'win32') {
+      return NextResponse.json({
+        supported: false,
+        platform: process.platform,
+        message: 'سرویس ویندوز فقط روی سیستم عامل ویندوز قابل مدیریت است',
+      })
+    }
+    const { state } = await scQuery()
+    const root = process.env.HOZORPLUS_ROOT ?? process.cwd()
+    return NextResponse.json({
+      supported: true,
+      name: SERVICE_NAME,
+      state, // RUNNING | STOPPED | START_PENDING | STOP_PENDING | PAUSED | NOT_INSTALLED | UNKNOWN
+      log: tailLog(root),
+      intent: await readIntent(),
+    })
+  } catch (err) {
+    return fail(err)
+  }
+}
+
+export async function PUT(req: NextRequest) {
+  try {
+    const ctx = await requirePerm('settings.edit')
+    const b = await req.json()
+    const action = String(b.action ?? '')
+    if (process.platform !== 'win32') {
+      throw new ApiError(400, 'عملیات سرویس ویندوز فقط روی ویندوز انجام می‌شود')
+    }
+    if (!['start', 'stop', 'restart'].includes(action)) {
+      throw new ApiError(400, 'اکشن نامعتبر — start | stop | restart')
+    }
+    const { state } = await scQuery()
+    if (state === 'NOT_INSTALLED') {
+      throw new ApiError(400, 'سرویس ویندوز نصب نشده است — ابتدا آن را از نصب‌کننده یا با ابزار سرویس نصب کنید')
+    }
+    if (action === 'start' && state === 'RUNNING') return NextResponse.json({ ok: true, state })
+    if (action === 'stop' && state === 'STOPPED') return NextResponse.json({ ok: true, state })
+    if (action === 'restart') {
+      if (state !== 'STOPPED') await scControl(['stop', SERVICE_NAME]).catch(() => {})
+      await new Promise((r) => setTimeout(r, 1500))
+      await scControl(['start', SERVICE_NAME])
+    } else {
+      await scControl([action, SERVICE_NAME])
+    }
+    // poll for the settled state (sc transitions asynchronously)
+    let final = 'UNKNOWN'
+    for (let i = 0; i < 15; i++) {
+      await new Promise((r) => setTimeout(r, 800))
+      final = (await scQuery()).state
+      if ((action === 'stop' && final === 'STOPPED') || (action !== 'stop' && final === 'RUNNING')) break
+    }
+    await db.auditLog.create({
+      data: {
+        userId: ctx.user.id,
+        action: `WINDOWS_SERVICE_${action.toUpperCase()}`,
+        entity: 'Service',
+        entityId: SERVICE_NAME,
+        details: JSON.stringify({ state: final }),
+      },
+    })
+    return NextResponse.json({ ok: true, state: final })
+  } catch (err) {
+    return fail(err)
+  }
+}

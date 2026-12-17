@@ -6,6 +6,7 @@ import { requirePerm, resolveScope, type AccessContext, type ScopeFilter } from 
 import { addDays } from '@/lib/jalali'
 import { parseDayParam } from '@/lib/time'
 import { recalcRange } from '@/lib/attendance'
+import { parseDayFilter, dayFilterWhere } from '@/lib/day-filter'
 
 /**
  * v1.10.0-audit (§1): the recalc's TARGET SET, bounded by the acting user's
@@ -67,7 +68,6 @@ export async function GET(req: NextRequest) {
     const to = parseDayParam(sp.get('to'))
     const departmentId = sp.get('departmentId') || ''
     const personId = sp.get('personId') || ''
-    const status = sp.get('status') || ''
     if (!from || !to) throw new ApiError(400, 'بازه تاریخ نامعتبر')
 
     // ---- v1.10.1 (final-audit §4-item14/15): demand-driven backfill ----------------
@@ -107,19 +107,27 @@ export async function GET(req: NextRequest) {
     }
 
     // ---- v1.10.0 (§5): server-side late/early-leave filters (full data, not page) ----
-    const late = sp.get('late') // '1' = only days with late; '0' = only days without
-    const early = sp.get('early') // '1' = only days with تعجیل; '0' = only days without
-    const review = sp.get('review') // '1' = only review-needed days
-    // v1.10.1 (final-audit §8-item5): OR combination — «دارای تأخیر یا تعجیل»
-    const anyFlag = sp.get('anyFlag') // '1' = days with late OR early
+    // v1.10.3 (§2): the GROUPED multi-select day filters — checkboxes in the
+    // ترددها tab, OR-within-group / AND-between-groups, all applied in the
+    // DB query (never on the current page). parseDayFilter accepts BOTH the
+    // new grouped payload and the legacy single-value params (status/late/
+    // early/anyFlag/review); unknown values → 400 (never silently ignored).
+    const spObj: Record<string, unknown> = {}
+    const repeated: Record<string, string[]> = {}
+    sp.forEach((v, k) => {
+      if (k in repeated) repeated[k].push(v)
+      else repeated[k] = [v]
+    })
+    for (const [k, vs] of Object.entries(repeated)) {
+      spObj[k] = vs.length > 1 ? vs : vs[0]
+    }
+    const parsed = parseDayFilter(spObj)
+    if (parsed.error) throw new ApiError(400, parsed.error)
+    const dayFilter = dayFilterWhere(parsed.sel)
     const where: Record<string, unknown> = {
       date: { gte: from, lte: to },
-      ...(late === '1' ? { lateMinutes: { gt: 0 } } : late === '0' ? { lateMinutes: 0 } : {}),
-      ...(early === '1' ? { earlyLeaveMinutes: { gt: 0 } } : early === '0' ? { earlyLeaveMinutes: 0 } : {}),
-      ...(review === '1' ? { reviewStatus: 'NEEDED' } : {}),
-      ...(anyFlag === '1' ? { OR: [{ lateMinutes: { gt: 0 } }, { earlyLeaveMinutes: { gt: 0 } }] } : {}),
+      ...(dayFilter ?? {}),
     }
-    if (status) where.status = status
 
     // ---- scope enforcement (v1.10.0 §2) ----
     if (scope.all) {

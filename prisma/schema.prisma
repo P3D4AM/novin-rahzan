@@ -581,6 +581,16 @@ model Device {
   rtEnabled     Boolean      @default(false)
   rtPollSec     Int          @default(30) // backend-validated 15..600 seconds
   rtLastPollAt  DateTime?
+  // ---- v1.10.3 (§7.4): NP756+ device-clock sync (FKATTEND only) ----
+  // Auto-sync ships DISABLED until the set-clock operation is verified on
+  // real hardware (§7.6); the manual button is always available.
+  clockSyncEnabled       Boolean   @default(false)
+  clockSyncThresholdSec  Int       @default(60)  // drift threshold (suggested default 60s)
+  clockSyncIntervalHours Int       @default(6)   // auto check interval (suggested default 6h)
+  clockLastCheckAt       DateTime? // last time the clock was read/compared
+  clockLastSyncAt        DateTime? // last time a sync was VERIFIED (SUCCESS)
+  clockLastStatus        String?   // SUCCESS | NO_CHANGE | FAILED | UNVERIFIED | UNSUPPORTED
+  clockLastError         String?   // sanitized last error (never the network password)
   createdAt     DateTime     @default(now())
   logs          DeviceLog[]
   rawPunches    RawPunch[]

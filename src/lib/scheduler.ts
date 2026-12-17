@@ -222,6 +222,34 @@ export function startDeviceScheduler(opts: SchedulerOptions = {}): SchedulerHand
         }
       }
 
+      // ---- v1.10.3 (§7.6): NP756+ device-clock auto-sync -----------------
+      // Per-device flag (Device.clockSyncEnabled, ships OFF) + interval;
+      // the §7.5 algorithm with its honest statuses runs via fk-clock and
+      // is fully audited. Failures never break the tick (bounded, guarded).
+      try {
+        const clockDue = devices.filter((d) => {
+          const dev = d as typeof d & { clockSyncEnabled?: boolean; clockSyncIntervalHours?: number; clockLastCheckAt?: Date | null }
+          if (!dev.clockSyncEnabled) return false
+          if (dev.protocolFamily !== 'FKATTEND') return false
+          const intervalMs = Math.max(1, dev.clockSyncIntervalHours ?? 6) * 3600_000
+          const last = dev.clockLastCheckAt?.getTime() ?? 0
+          return Date.now() - last >= intervalMs
+        })
+        for (const d of clockDue) {
+          const { syncDeviceClock, recordClockSync } = await import('@/lib/fk-clock')
+          const outcome = await syncDeviceClock(d, {
+            thresholdSec: (d as { clockSyncThresholdSec?: number }).clockSyncThresholdSec ?? 60,
+            trigger: 'auto',
+          })
+          await recordClockSync(d, outcome, null)
+          if (outcome.status === 'FAILED' || outcome.status === 'UNVERIFIED') {
+            console.error(`[scheduler] ${d.name}: clock-sync ${outcome.status} — ${outcome.error ?? ''}`)
+          }
+        }
+      } catch {
+        /* guarded — a clock-sync failure never breaks the tick */
+      }
+
       // ---- v1.9.3 (§9): SMS outbox dispatch ------------------------------
       // One bounded pass per tick: due messages get sent with backoff. The
       // dispatch never throws into the tick (internally guarded) and is

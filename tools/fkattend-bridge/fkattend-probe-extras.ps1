@@ -1,22 +1,34 @@
 ﻿<#
 .SYNOPSIS
-  Isolated FKAttend probe — reads serial number + device time (optional extras).
+  Isolated FKAttend probe — serial number + device time (read-only extras).
 
 .DESCRIPTION
-  Runs as a CHILD of fkattend-bridge.ps1 (always 32-bit). FK_GetSerialNumber
-  and FK_GetDeviceTime are NOT part of the call set recorded as successful on
-  the real NP756+, so this probe is crash-isolated: if a signature does not
-  match the actual DLL, ONLY this child dies and the bridge keeps serving.
+  Runs as a CHILD of fkattend-bridge.ps1 (always 32-bit). Reads its JSON
+  config from STDIN (never the command line → the network password is never
+  visible in any process list) and prints one JSON line to stdout.
 
-  Reads its JSON config from STDIN (never the command line → the network
-  password is never visible in any process list):
-    {"machine":1,"ip":"192.168.1.75","port":4238,"timeoutMs":5000,"password":123,"license":1261}
+  v1.10.3 (§7.1) — SIGNATURES ROOT-CAUSED FROM THE REAL DLLs:
+  The v1.5.x probe declared FK_GetDeviceTime(handle, ref int y, ref int mo,
+  ref int d, ref int h, ref int mi, ref int s) against **FKAttend.dll** —
+  that was WRONG twice over:
+    1. the 7-pointer signature belongs to FK_GetDeviceTime_1 (ordinal 10);
+       the plain FK_GetDeviceTime (ordinal 9) takes (handle, void* out) —
+       a machine WORD count / packed time, NOT six integers (its stdcall
+       epilogue is `ret 8` = 2 args, proven by disassembly of the shipped
+       DLL; the _1 variant ends `ret 0x20` = 8 args = handle + 7 values).
+    2. the connect handle in production is created by FK623Attend.dll
+       (the bridge's DLL); this probe called FK_ConnectNet on FKAttend.dll
+       — a DIFFERENT module. Both export the same names, but per the
+       mission's rule («Handle یک DLL را بدون اثبات سازگاری به DLL دیگر
+       منتقل نکن») a handle must stay with the DLL that created it.
+  This probe now uses the _1 variant with its EXACT documented signature
+  on the SAME FK623Attend.dll the bridge itself loads, so every handle and
+  every call stays inside one module.
 
-  Prints one JSON line to stdout:
-    {"serialNumber":"7561202505176","deviceTime":"2026-11-16 10:12:30"}
-
-  Exit code non-zero (or empty stdout) → extras unavailable; caller treats it
-  as "no serial" and continues.
+  Exit codes: 0 = result printed · 2 = connect failed · 3 = call failed.
+  A non-zero exit (or empty stdout) → extras unavailable; the caller
+  treats it as "no serial/time" and continues (probe-extras stays OFF the
+  critical path by default).
 #>
 param()
 $ErrorActionPreference = 'Stop'
@@ -25,22 +37,28 @@ $DllDir = (Get-Location).Path
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-// Unverified-signature extras — isolated on purpose (see .DESCRIPTION).
+// v1.10.3 (§7.1): the corrected, disassembly-verified signatures. The DLL
+// is FK623Attend.dll — the SAME module the bridge loads (never mix handles
+// across modules). FK_GetDeviceTime_1 is the 7-out-param variant (ordinal
+// 10; `ret 0x20`); FK_GetDeviceTime's 2-arg form returns a packed value
+// whose layout is NOT documented for this SDK — the _1 form is the
+// explicit, documented one and is used exclusively.
 public static class FKProbe {
-  [DllImport("FKAttend.dll", CharSet = CharSet.Ansi)]
+  [DllImport("FK623Attend.dll", CharSet = CharSet.Ansi)]
   public static extern int FK_ConnectNet(int machine, string ip, int port, int timeoutMs, int protocolType, int password, int license);
 
-  [DllImport("FKAttend.dll", CharSet = CharSet.Ansi)]
-  public static extern int FK_Disconnect(int handle);
+  [DllImport("FK623Attend.dll")]
+  public static extern int FK_EnableDevice(int handle, byte enable);
 
-  [DllImport("FKAttend.dll", CharSet = CharSet.Ansi)]
-  public static extern int FK_EnableDevice(int handle, int enable);
+  [DllImport("FK623Attend.dll", CharSet = CharSet.Ansi)]
+  public static extern int FK_DisConnect(int handle);
 
-  [DllImport("FKAttend.dll", CharSet = CharSet.Ansi)]
+  [DllImport("FK623Attend.dll", CharSet = CharSet.Ansi)]
   public static extern int FK_GetSerialNumber(int handle, ref long serial);
 
-  [DllImport("FKAttend.dll", CharSet = CharSet.Ansi)]
-  public static extern int FK_GetDeviceTime(int handle, ref int y, ref int mo, ref int d, ref int h, ref int mi, ref int s);
+  // EXACT _1 signature (7 ref ints AFTER the handle; ordinal 10)
+  [DllImport("FK623Attend.dll")]
+  public static extern int FK_GetDeviceTime_1(int handle, ref int y, ref int mo, ref int d, ref int h, ref int mi, ref int s);
 }
 "@
 
@@ -64,7 +82,7 @@ try {
   if ($ret -ne 1 -or $serial -le 0) { $serial = 0L }
 
   $y = 0; $mo = 0; $d = 0; $h = 0; $mi = 0; $s = 0
-  $ret2 = [FKProbe]::FK_GetDeviceTime($handle, [ref]$y, [ref]$mo, [ref]$d, [ref]$h, [ref]$mi, [ref]$s)
+  $ret2 = [FKProbe]::FK_GetDeviceTime_1($handle, [ref]$y, [ref]$mo, [ref]$d, [ref]$h, [ref]$mi, [ref]$s)
 
   $serialJson = 'null'
   if ($serial -gt 0) { $serialJson = '"{0}"' -f $serial }
@@ -72,8 +90,8 @@ try {
   if ($ret2 -eq 1 -and $y -ge 2000) {
     $timeJson = '"{0:d4}-{1:d2}-{2:d2} {3:d2}:{4:d2}:{5:d2}"' -f $y, $mo, $d, $h, $mi, $s
   }
-  Write-Output ('{{"serialNumber":{0},"deviceTime":{1}}}' -f $serialJson, $timeJson)
+  Write-Output ('{{"serialNumber":{0},"deviceTime":{1},"getTimeReturn":{2}}}' -f $serialJson, $timeJson, $ret2)
 } finally {
   [void][FKProbe]::FK_EnableDevice($handle, 1)
-  [void][FKProbe]::FK_Disconnect($handle)
+  [void][FKProbe]::FK_DisConnect($handle)
 }

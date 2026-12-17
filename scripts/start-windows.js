@@ -42,6 +42,33 @@ const env = Object.assign({}, process.env, {
   HOZORPLUS_ROOT: root,
 })
 
+// v1.10.3 (§6.1): single instance across console AND service modes. The
+// service entry (scripts/service/hozor-service-entry.js) holds the same
+// lock file; if IT is running, this console launcher refuses to start a
+// second stack (no duplicate schedulers/workers — the browser still works
+// against the service's web server).
+const fs = require('fs')
+const os = require('os')
+const lockPath = path.join(os.tmpdir(), 'hozorplus-service.lock')
+try {
+  const raw = fs.readFileSync(lockPath, 'utf8').trim()
+  const pid = Number(raw)
+  if (Number.isInteger(pid) && pid > 0) {
+    let alive = true
+    try { process.kill(pid, 0) } catch { alive = false }
+    if (alive && pid !== process.pid) {
+      console.log('==========================================================')
+      console.log('  HozorPlus is ALREADY RUNNING as the Windows service.')
+      console.log(`  (stack owner pid ${pid})`)
+      console.log('  Opening the web UI — use the service controls in')
+      console.log('  Settings to stop/restart it.')
+      console.log('==========================================================')
+      spawn('cmd', ['/c', 'start', '', `http://localhost:${port}`], { detached: true, stdio: 'ignore' }).unref()
+      process.exit(0)
+    }
+  }
+} catch { /* no lock file — normal console start */ }
+
 const children = []
 
 function tagged(buf, name) {

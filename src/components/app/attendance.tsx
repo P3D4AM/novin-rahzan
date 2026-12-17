@@ -20,6 +20,8 @@ import { Textarea } from '@/components/ui/textarea'
 import { useCalendar, CalendarDayBadge } from './calendar-ui'
 import { useTableSort, useServerSort, SortableHead } from './sort-utils'
 import { DAY_DISPLAY_COLOR, DAY_DISPLAY_FA, dayDisplayStatus, REVIEW_OUTCOME_FA, REVIEW_OUTCOMES } from './types'
+import { DayFilterPopover } from './day-filter-ui'
+import { EMPTY_DAY_FILTER, type DayFilterSelection } from '@/lib/day-filter'
 
 interface Props { user: SessionUser; boot: Bootstrap; reloadBoot: () => void }
 
@@ -97,9 +99,9 @@ function RangePresets({ value, onChange }: { value: RangeSel; onChange: (v: Rang
       {value.preset === 'custom' && (
         <>
           <span className="text-muted-foreground">از</span>
-          <div className="w-32"><JalaliDatePicker value={value.from} onChange={(from) => onChange({ ...value, from })} /></div>
+          <div className="w-40"><JalaliDatePicker value={value.from} onChange={(from) => onChange({ ...value, from })} /></div>
           <span className="text-muted-foreground">تا</span>
-          <div className="w-32"><JalaliDatePicker value={value.to} onChange={(to) => onChange({ ...value, to })} /></div>
+          <div className="w-40"><JalaliDatePicker value={value.to} onChange={(to) => onChange({ ...value, to })} /></div>
         </>
       )}
     </div>
@@ -108,18 +110,20 @@ function RangePresets({ value, onChange }: { value: RangeSel; onChange: (v: Rang
 
 function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionUser; dataVersion?: number }) {
   const today = boot.today
-  const [from, setFrom] = useState(tehranDaysAgoKey(6))
+  // v1.10.3 (§3): the DEFAULT range is the CURRENT Jalali month so far —
+  // first day of the running Persian month → today (e.g. ۱ آذر … ۲۶ آذر).
+  // Tehran-based via the central time module (never the browser timezone);
+  // at the turn of a new month the DEFAULT follows the new month, while a
+  // MANUALLY chosen range is never reset by other filter changes.
+  const [from, setFrom] = useState(() => rangeForPreset('month').from)
   const [to, setTo] = useState(tehranTodayKey())
   const [dept, setDept] = useState('all')
-  const [status, setStatus] = useState('all')
-  // v1.10.0 (§5): server-side تأخیر/تعجیل filters — '1' = only days with,
-  // '0' = only days without (wired into the /api/attendance query, never
-  // display-only; the page resets to 1 on change).
-  const [late, setLate] = useState('all')
-  const [early, setEarly] = useState('all')
-  // v1.10.1 (final-audit §8-item5/9): OR-combined problem-days filter + review filter
-  const [anyFlag, setAnyFlag] = useState('all')
-  const [review, setReview] = useState('all')
+  // v1.10.3 (§2): the GROUPED day filters (checkboxes; OR-in-group /
+  // AND-between-groups) — sent to /api/attendance as arrays, applied on the
+  // WHOLE dataset server-side. They replace the five single-value selects
+  // (status/late/early/anyFlag/review) and add اضافه‌کاری (§2.4: the
+  // engine's FINAL computed overtimeMinutes, never "left after shift end").
+  const [dayFilter, setDayFilter] = useState<DayFilterSelection>({ ...EMPTY_DAY_FILTER })
   const [q, setQ] = useState('')
   const [records, setRecords] = useState<DailyRecordT[]>([])
   // v1.10.1 (final-audit §8-item7): the API's TRUE totals — the honest
@@ -211,13 +215,24 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
   const load = async () => {
     setLoading(true)
     try {
-      const res = await api<{ records: DailyRecordT[]; total?: number; truncated?: boolean }>(`/api/attendance?from=${from}&to=${to}&departmentId=${dept === 'all' ? '' : dept}&status=${status === 'all' ? '' : status}&late=${late === 'all' ? '' : late}&early=${early === 'all' ? '' : early}&anyFlag=${anyFlag === '1' ? '1' : ''}&review=${review === '1' ? '1' : ''}`)
+      // v1.10.3 (§2.3): the grouped filters travel as REPEATED params →
+      // arrays on the server; the whole dataset is filtered by the DB query
+      // (pagination and the honest total all follow the SAME filter).
+      const qs = new URLSearchParams()
+      qs.set('from', from)
+      qs.set('to', to)
+      if (dept !== 'all') qs.set('departmentId', dept)
+      if (dayFilter.status.length) dayFilter.status.forEach((v) => qs.append('statusFilter', v))
+      if (dayFilter.flags.length) dayFilter.flags.forEach((v) => qs.append('flagFilter', v))
+      if (dayFilter.overtime.length) dayFilter.overtime.forEach((v) => qs.append('overtimeFilter', v))
+      if (dayFilter.review.length) dayFilter.review.forEach((v) => qs.append('reviewFilter', v))
+      const res = await api<{ records: DailyRecordT[]; total?: number; truncated?: boolean }>(`/api/attendance?${qs.toString()}`)
       setRecords(res.records)
       setResultTotal(typeof res.total === 'number' ? res.total : null)
       setTruncated(!!res.truncated)
     } finally { setLoading(false) }
   }
-  useEffect(() => { load()   }, [from, to, dept, status, late, early, anyFlag, review])
+  useEffect(() => { load(); setPage(1) }, [from, to, dept, dayFilter])
   // v1.4.3 (addendum P4): device-sync events refetch the report WITHOUT a
   // manual page refresh (role-scoped data comes from the API — no names are
   // broadcast over the socket)
@@ -285,56 +300,17 @@ function DailyTab({ boot, user, dataVersion }: { boot: Bootstrap; user: SessionU
             {boot.departments.map((d) => <SelectItem key={d.id} value={d.id}>{d.name}</SelectItem>)}
           </SelectContent>
         </Select>
-        <Select value={status} onValueChange={(v) => { setStatus(v); setPage(1) }}>
-          <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">همه وضعیت‌ها</SelectItem>
-            <ObjectEntries obj={STATUS_FA} />
-          </SelectContent>
-        </Select>
-        {/* v1.10.0 (§5): server-side تأخیر/تعجیل filters — wired into the
-            /api/attendance query string (page resets to 1 on change) */}
-        <Select value={late} onValueChange={(v) => { setLate(v); setPage(1) }}>
-          <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">تأخیر: همه</SelectItem>
-            <SelectItem value="1">دارای تأخیر</SelectItem>
-            <SelectItem value="0">بدون تأخیر</SelectItem>
-          </SelectContent>
-        </Select>
-        <Select value={early} onValueChange={(v) => { setEarly(v); setPage(1) }}>
-          <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">تعجیل: همه</SelectItem>
-            <SelectItem value="1">دارای تعجیل</SelectItem>
-            <SelectItem value="0">بدون تعجیل</SelectItem>
-          </SelectContent>
-        </Select>
-        {/* v1.10.1 (§8-item5): OR combination — «دارای تأخیر یا تعجیل» in one
-            server-side filter (the task's "show employees with late OR early
-            in the selected range" requirement). */}
-        <Select value={anyFlag} onValueChange={(v) => { setAnyFlag(v); setPage(1) }}>
-          <SelectTrigger className="w-36"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">تأخیر/تعجیل: همه</SelectItem>
-            <SelectItem value="1">دارای تأخیر یا تعجیل</SelectItem>
-          </SelectContent>
-        </Select>
-        {/* v1.10.1 (§8-item9): review-needed filter in the daily tab too */}
-        <Select value={review} onValueChange={(v) => { setReview(v); setPage(1) }}>
-          <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">بازبینی: همه</SelectItem>
-            <SelectItem value="1">نیازمند بازبینی</SelectItem>
-          </SelectContent>
-        </Select>
+        {/* v1.10.3 (§2): the grouped day-filter popover — checkboxes with
+            OR-in-group / AND-between-groups, server-side on the full dataset
+            (replaces the five single-value selects; اضافه‌کاری added §2.4) */}
+        <DayFilterPopover value={dayFilter} onChange={(v) => { setDayFilter(v); setPage(1) }} />
         <div className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">از</span>
           {/* v1.10.1 (§8-item12): a range change resets the page — page 3 of the
               old range must never land on an empty page of the new one */}
-          <div className="w-32"><JalaliDatePicker value={from} onChange={(v) => { setFrom(v); setPage(1) }} /></div>
+          <div className="w-40"><JalaliDatePicker value={from} onChange={(v) => { setFrom(v); setPage(1) }} /></div>
           <span className="text-muted-foreground">تا</span>
-          <div className="w-32"><JalaliDatePicker value={to} onChange={(v) => { setTo(v); setPage(1) }} /></div>
+          <div className="w-40"><JalaliDatePicker value={to} onChange={(v) => { setTo(v); setPage(1) }} /></div>
         </div>
         {canRecalc && (
           <Button variant="outline" size="sm" onClick={() => setRecalcOpen(true)} className="gap-1.5" title="بازمحاسبهٔ همهٔ روزهای بازه برای همهٔ پرسنل فعال — روزهای بدون تردد هم با وضعیت مناسب (غیبت/تعطیلی/مرخصی) ساخته می‌شوند">
@@ -696,7 +672,7 @@ function PunchesTab({ boot, user, reloadBoot, dataVersion }: { boot: Bootstrap; 
   const pageSize = 50
   // Phase 3 stage 3 (item 5): REAL date-range filter with presets — the range
   // is sent to /api/punches (server-side Tehran-day window), not just displayed
-  const [range, setRange] = useState<RangeSel>({ preset: 'd7', ...rangeForPreset('d7') })
+  const [range, setRange] = useState<RangeSel>({ preset: 'month', ...rangeForPreset('month') })
 
   useEffect(() => { api<{ personnel: Person[] }>('/api/personnel').then((r) => setPersons(r.personnel)).catch(() => {}) }, [])
 
@@ -1037,7 +1013,7 @@ function RawPunchTab({ dataVersion }: { dataVersion?: number }) {
   // v1.9.3 (§2): server-side sorting of the raw-punch table
   const { sortState: rawSort, onHeaderClick: onRawHeaderClick } = useServerSort('punchTime', 'desc')
   const { toast } = useToast()
-  const [range, setRange] = useState<RangeSel>({ preset: 'd7', ...rangeForPreset('d7') })
+  const [range, setRange] = useState<RangeSel>({ preset: 'month', ...rangeForPreset('month') })
   const [view, setView] = useState<'all' | 'unmatched' | 'ambiguous' | 'rejected' | 'deleted'>('all')
   const [serial, setSerial] = useState('')
   const [rows, setRows] = useState<RawPunchRow[]>([])

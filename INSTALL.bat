@@ -28,6 +28,15 @@ setlocal DisableDelayedExpansion
 title HozorPlus - Installer
 cd /d "%~dp0"
 
+REM ---- v1.10.3: /UNATTENDED flag (the EXE installer runs the same batch) ----
+REM The wizard-driven .exe installer invokes INSTALL.bat /UNATTENDED after
+REM copying the tree: every interactive prompt takes its SAFE default
+REM (existing data is KEPT, fresh DB starts EMPTY) so a silent install is
+REM deterministic. Everything else — backup, migrations, build — is
+REM identical to the interactive path.
+set "UNATTENDED="
+if /i "%~1"=="/UNATTENDED" set "UNATTENDED=1"
+
 REM ---- resolve install folder (parent of this script) ----
 for %%I in ("%~dp0.") do set "ROOT=%%~fI"
 
@@ -294,6 +303,15 @@ if errorlevel 1 (
     echo           and run INSTALL.bat again.
     goto :fail
 )
+node scripts\migrate-v1.10.3.mjs up
+if errorlevel 1 (
+    echo.
+    echo   [ERROR] Data migration v1.10.3 failed ^(stage 5b/8^).
+    echo           The migration output above names the exact cause. The
+    echo           database backup from stage 4b is untouched - fix the cause
+    echo           and run INSTALL.bat again.
+    goto :fail
+)
 REM v1.10.2: UPGRADE path only - converge the schema AFTER the migrations.
 REM Flagless and warning-free: the migrations already added every risky
 REM constraint safely, so the push has nothing left to warn about (proven
@@ -393,6 +411,11 @@ goto :fail
 echo.
 echo   An existing database was found ^(persons / punches / attendance^).
 echo   Default: your data is KEPT - nothing is deleted.
+if defined UNATTENDED (
+    echo   [unattended] Keeping the existing data untouched.
+    set "DBMODE=KEEP"
+    goto :afterdb
+)
 set "ASK="
 set /p "ASK=   Reset the database and load fresh DEMO data? [y/N]: "
 if /i "%ASK%"=="y" (
@@ -410,6 +433,11 @@ echo.
 echo   Choose the initial database content:
 echo     [1] Empty database  ^(recommended - schema ready, no sample data^)
 echo     [2] Demo data       ^(sample organization for trying the software^)
+if defined UNATTENDED (
+    echo   [unattended] Empty database ^(the recommended default^).
+    set "DBMODE=1"
+    goto :dbempty
+)
 set "DBMODE="
 set /p "DBMODE=   Enter 1 or 2 [default 1]: "
 if not defined DBMODE set "DBMODE=1"
@@ -515,7 +543,7 @@ echo     - just add the device ^(IP + port 4238 + network password^).
 echo       The connection service starts and manages itself - no scripts,
 echo       no windows, no tokens. See README.md for details.
 echo.
-pause
+if not defined UNATTENDED pause
 exit /b 0
 
 REM ================== path-safety failure labels (v1.9.2 hotfix) ==================
@@ -525,7 +553,7 @@ REM top of this file already proves the path echoes exactly from any folder.
 echo.
 echo   [ERROR] The install folder path could not be verified.
 echo.
-pause
+if not defined UNATTENDED pause
 exit /b 1
 
 :pathfail_nonascii
@@ -540,7 +568,7 @@ echo.
 echo           FIX: move the extracted folder to a simple English path,
 echo           for example:   C:\HozorPlus
 echo           then run INSTALL.bat again. Nothing was changed yet.
-pause
+if not defined UNATTENDED pause
 exit /b 1
 
 :fail
@@ -551,5 +579,5 @@ echo     - check your internet connection
 echo     - extract to a short path without spaces ^(C:\HozorPlus^)
 echo     - make sure Node.js 20+ is installed ^(node -v^)
 echo     - if a previous installation is RUNNING, close it first
-pause
+if not defined UNATTENDED pause
 exit /b 1

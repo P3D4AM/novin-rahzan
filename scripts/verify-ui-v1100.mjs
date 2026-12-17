@@ -521,6 +521,35 @@ main()
         check(`[${label}] راهنمای رنگ فقط در تب کارکرد روزانه است`, legendGone === 0, `count=${legendGone}`)
         const srcBadges = await page.locator('span:has-text("الگوریتم ترتیبی"), span:has-text("دستگاه")').count()
         check(`[${label}] برچسب منبع جهت در جدول ترددها`, srcBadges >= 1, `badges=${srcBadges}`)
+
+        // ==============================================================
+        // v1.10.3 (§7.4): the NP756+ clock panel on the FKATTEND device card
+        // (server reference, per-device settings, the «همگام‌سازی ساعت اکنون»
+        // button) + (§6.2) the Windows-service card in Settings.
+        // ==============================================================
+        await openNav('دستگاه‌ها و ورود داده')
+        await page.getByRole('tab', { name: 'دستگاه‌ها' }).click().catch(() => {})
+        await page.waitForTimeout(1800)
+        const clockPanel = await page.locator('text=همگام‌سازی ساعت دستگاه (NP756+)').count()
+        check(`[${label}] پنل همگام‌سازی ساعت روی کارت دستگاه FKATTEND`, clockPanel >= 1, `count=${clockPanel}`)
+        const clockRef = await page.locator('text=ساعت سرور (مرجع)').count()
+        check(`[${label}] پنل ساعت ساعت مرجع سرور را نشان می‌دهد (نه مرورگر)`, clockRef >= 1, `count=${clockRef}`)
+        const syncNowBtn = await page.locator('button:has-text("همگام‌سازی ساعت اکنون")').count()
+        check(`[${label}] دکمهٔ «همگام‌سازی ساعت اکنون» موجود است`, syncNowBtn >= 1, `count=${syncNowBtn}`)
+        const thresholdInput = await page.locator('text=آستانهٔ اختلاف (ثانیه)').count()
+        check(`[${label}] تنظیمات هر-دستگاه (آستانه/فاصله/خودکار) در پنل`, thresholdInput >= 1, `count=${thresholdInput}`)
+        // §7 scope rule: a non-FKATTEND device card carries NO clock UI at all
+        const anyClockPanel = await page.locator('text=همگام‌سازی ساعت دستگاه (NP756+)').count()
+        check(`[${label}] فقط کارت دستگاه FKATTEND پنل ساعت دارد (دستگاه دیگر ندارد — ZKTeco خارج از محدوده)`, anyClockPanel === 1, `panels=${anyClockPanel}`)
+        // §6.2: the Windows-service card (on Linux CI the honest unsupported
+        // message renders — the CARD and its live-state contract is the check)
+        await openNav('تنظیمات')
+        await page.getByRole('tab', { name: 'عمومی' }).click().catch(() => {})
+        await page.waitForTimeout(1500)
+        const svcCard = await page.locator('text=شروع با ویندوز (سرویس ویندوز)').count()
+        check(`[${label}] کارت «شروع با ویندوز» در تنظیمات عمومی (§6.2)`, svcCard >= 1, `count=${svcCard}`)
+        const svcHonest = await page.locator('text=فقط روی سیستم عامل ویندوز').count()
+        check(`[${label}] روی غیر-ویندوز پیام صادقانه (نه وضعیت جعلی)`, svcHonest >= 1, `count=${svcHonest}`)
       }
       // ================================================================
       // v1.10.1 (final-audit §11): FULL SORT SWEEP + 3-CLICK RESET +
@@ -577,23 +606,40 @@ main()
         check(`[${label}] صفحهٔ دوم ردیف‌های واقعی دارد (نه خالی)`, page2Rows > 0, `rows=${page2Rows}`)
         await page.locator('button:has-text("قبلی")').first().click().catch(() => {})
         await page.waitForTimeout(400)
-        // (d) FILTER + PAGINATION + SORT combination: «دارای تعجیل» → all rows
-        // have تعجیل AND the page indicator resets to page 1 of the FILTERED set
-        const earlySelect = page.locator('[role="combobox"]').filter({ hasText: 'تعجیل: همه' }).first()
-        await earlySelect.click().catch(() => {})
-        await page.getByRole('option', { name: 'دارای تعجیل' }).click().catch(() => {})
+        // (d) v1.10.3 (§2): the GROUPED day-filter popover — REAL filtering
+        // through the checkbox UI (replaces the removed تعجیل combobox):
+        // «دارای تعجیل» in the flags group → all remaining rows have تعجیل
+        // AND the page indicator resets to page 1 of the filtered set.
+        const filterBtn = page.locator('button:has-text("فیلتر وضعیت")').first()
+        await filterBtn.click().catch(() => {})
+        await page.waitForTimeout(600)
+        await page.getByRole('checkbox', { name: 'دارای تعجیل' }).click().catch(() => {})
         await page.waitForTimeout(1000)
         const earlyCells = await page.locator('tbody tr td:nth-child(9)').allTextContents()
-        check(`[${label}] فیلتر تعجیل: همهٔ ردیف‌های باقی‌مانده تعجیل دارند (${earlyCells.length} ردیف)`, earlyCells.length > 0 && earlyCells.every((t) => !t.includes('—')), earlyCells.slice(0, 3).join('|'))
+        check(`[${label}] فیلتر تعجیل (پاپ‌اور §2): همهٔ ردیف‌های باقی‌مانده تعجیل دارند (${earlyCells.length} ردیف)`, earlyCells.length > 0 && earlyCells.every((t) => !t.includes('—')), earlyCells.slice(0, 3).join('|'))
         const indAfter = (await page.locator('text=/صفحه ۱ از/').first().textContent().catch(() => '')).trim()
         check(`[${label}] فیلتر صفحه را به ۱ از مجموعهٔ فیلترشده بازگرداند (ترکیب فیلتر+صفحه‌بندی)`, indAfter.includes('از ۱') || !indAfter.includes('از ۲'), indAfter)
-        // reset the filter (the selected trigger shows the item's own label)
-        const earlyNow = page.locator('[role="combobox"]').filter({ hasText: 'دارای تعجیل' }).first()
-        if (await earlyNow.count()) {
-          await earlyNow.click().catch(() => {})
-          await page.getByRole('option', { name: 'تعجیل: همه' }).click().catch(() => {})
-          await page.waitForTimeout(800)
-        }
+        // v1.10.3 (§2): add «دارای اضافه‌کاری» (ANOTHER GROUP → AND) — every
+        // remaining row must now have BOTH تعجیل AND اضافه‌کاری (non-dash).
+        // The popover STAYS OPEN after a checkbox click — select both in one
+        // session (re-clicking the trigger would TOGGLE it closed).
+        await page.getByRole('checkbox', { name: 'دارای اضافه‌کاری' }).click().catch(() => {})
+        await page.waitForTimeout(1000)
+        const bothRows = await page.locator('tbody tr').count()
+        const otCells = await page.locator('tbody tr td:nth-child(10)').allTextContents()
+        const earlyCells2 = await page.locator('tbody tr td:nth-child(9)').allTextContents()
+        check(`[${label}] ترکیب گروه‌ها (و): ردیف‌ها هم تعجیل دارند هم اضافه‌کاری (${bothRows} ردیف)`, bothRows === 0 || (otCells.every((t) => !t.includes('—')) && earlyCells2.every((t) => !t.includes('—'))), `early=${earlyCells2.filter((t) => t.includes('—')).length} ot=${otCells.filter((t) => t.includes('—')).length}`)
+        // v1.10.3 (§2): «پاک‌کردن همه» restores the unfiltered view
+        await page.getByRole('button', { name: 'پاک‌کردن همه' }).click().catch(() => {})
+        await page.waitForTimeout(1000)
+        const clearedRows = await page.locator('tbody tr').count()
+        check(`[${label}] پاک‌کردن همهٔ فیلترها نما را بازمی‌گرداند`, clearedRows >= bothRows, `cleared=${clearedRows} filtered=${bothRows}`)
+        // v1.10.3 (§3): the default range = current Jalali month (the preset
+        // combobox of the punches tab shows «ماه جاری» on load)
+        await page.getByRole('tab', { name: 'ترددها (عملیاتی)' }).click().catch(() => {})
+        await page.waitForTimeout(1200)
+        const monthPresetSel = await page.locator('[role="combobox"]').filter({ hasText: 'ماه جاری' }).first().count()
+        check(`[${label}] بازهٔ پیش‌فرض تب ترددها = ماه جاری شمسی (§3)`, monthPresetSel >= 1, `preset combobox count=${monthPresetSel}`)
         // (e) PRINT MEDIA: the print area prints alone, chrome hides, legend rides along
         await openNav('گزارش‌ها')
         await page.getByRole('tab', { name: 'گزارش تردد' }).click().catch(() => {})
@@ -670,6 +716,75 @@ main()
     const empPost = await api(sec, '/api/attendance', { method: 'POST', data: { from: '2026-12-08', to: '2026-12-09' } })
     check('SEC-RECALC: کارمند بدون attendance.edit → ۴۰۳', empPost.status === 403, String(empPost.status))
     await sec.close()
+
+    // ================================================================
+    // v1.10.3 LIVE scenarios (real HTTP): the grouped day filters, the
+    // clock endpoints (honest errors without hardware), the service API.
+    // ================================================================
+    console.log('\n== v1.10.3 LIVE scenarios ==')
+    const adminV1103 = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+    r = await login(adminV1103, 'admin', 'admin123')
+    check('v1103: مدیر ارشد وارد شد', r.status === 200, String(r.status))
+    {
+      // --- the grouped filter params on /api/attendance (server-side §2.3) ---
+      const all = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13')
+      check('v1103: بازهٔ پایه رکورد واقعی دارد (فیکسچر)', all.status === 200 && (all.body?.records || []).length > 0, `status=${all.status} rows=${(all.body?.records || []).length}`)
+      const baseCount = (all.body?.records || []).length
+      const lateOnly = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&flagFilter=LATE')
+      const lateRows = (lateOnly.body?.records || [])
+      check('v1103: flagFilter=LATE فقط ردیف‌های دارای تأخیر (سمت سرور)', lateOnly.status === 200 && lateRows.length > 0 && lateRows.length <= baseCount && lateRows.every((x) => (x.lateMinutes ?? 0) > 0), `rows=${lateRows.length}/${baseCount}`)
+      const lateOt = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&flagFilter=LATE&overtimeFilter=OT')
+      const andRows = (lateOt.body?.records || [])
+      check('v1103: LATE+OT → AND بین گروه‌ها (هر ردیف هر دو شرط)', lateOt.status === 200 && andRows.every((x) => (x.lateMinutes ?? 0) > 0 && (x.overtimeMinutes ?? 0) > 0), `rows=${andRows.length}`)
+      const stOr = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&statusFilter=ABSENT&statusFilter=HOLIDAY')
+      const orRows = (stOr.body?.records || [])
+      check('v1103: statusFilter تکراری = OR داخل گروه (ABSENT یا HOLIDAY)', stOr.status === 200 && orRows.every((x) => x.status === 'ABSENT' || x.status === 'HOLIDAY'), `rows=${orRows.length}`)
+      check('v1103: total/truncated با فیلتر هماهنگ است', typeof (lateOnly.body?.total) === 'number' && lateOnly.body.total === lateRows.length)
+      const bad = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&statusFilter=GIBBERISH')
+      check('v1103: مقدار نامعتبر → ۴۰۰ (نه نادیده‌گرفتن خاموش)', bad.status === 400, String(bad.status))
+      // scope: the employee sees ONLY their own rows through the SAME filters
+      const empV1103 = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
+      await login(empV1103, 'emp1', 'emp-pass-1')
+      const empFiltered = await api(empV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&flagFilter=LATE')
+      check('v1103: فیلترها دامنهٔ کاربر را تنگ‌تر می‌کنند نه بازتر (scope حفظ)', empFiltered.status === 200 && (empFiltered.body?.records || []).every((x) => x.personId === mePerson), `rows=${(empFiltered.body?.records || []).length}`)
+      await empV1103.close()
+
+      // --- the clock endpoints (real HTTP, NO hardware → honest failure) ---
+      const devs = await api(adminV1103, '/api/devices')
+      const fkDev = (devs.body?.devices || []).find((d) => d.protocolFamily === 'FKATTEND')
+      const sbxDev = (devs.body?.devices || []).find((d) => d.protocolFamily === 'SBXPC')
+      check('v1103: دستگاه FKATTEND فیکسچر پیدا شد', !!fkDev)
+      if (fkDev) {
+        const cGet = await api(adminV1103, `/api/devices/${fkDev.id}/clock`)
+        check('v1103: GET clock وضعیت پنل + ساعت سرور را می‌دهد', cGet.status === 200 && cGet.body.supported === true && !!cGet.body.serverTime && cGet.body.settings.clockSyncEnabled === false, JSON.stringify(cGet.body).slice(0, 120))
+        // no hardware → the sync FAILS honestly (no fake success)
+        const cSync = await api(adminV1103, `/api/devices/${fkDev.id}/clock`, { method: 'POST' })
+        const outcome = cSync.body?.outcome
+        check('v1103: POST sync بدون سخت‌افزار → FAILED صادقانه (هرگز SUCCESS جعلی)', cSync.status === 200 && outcome && ['FAILED', 'UNVERIFIED'].includes(outcome.status), JSON.stringify(outcome ?? {}).slice(0, 140))
+        check('v1103: خطای شکست شامل توضیح فارسی است', typeof outcome?.error === 'string' && outcome.error.length > 5, outcome?.error)
+        // settings validation
+        const badThr = await api(adminV1103, `/api/devices/${fkDev.id}/clock`, { method: 'PUT', data: { clockSyncThresholdSec: 2 } })
+        check('v1103: آستانهٔ نامعتبر (۲ ثانیه) → ۴۰۰', badThr.status === 400, String(badThr.status))
+        const okThr = await api(adminV1103, `/api/devices/${fkDev.id}/clock`, { method: 'PUT', data: { clockSyncThresholdSec: 90, clockSyncIntervalHours: 12 } })
+        check('v1103: تنظیمات مجاز ذخیره می‌شوند (۹۰ث/۱۲س)', okThr.status === 200 && okThr.body?.settings?.clockSyncThresholdSec === 90, JSON.stringify(okThr.body).slice(0, 120))
+        // the audit trail exists for the manual attempt (the audit log rides
+        // on /api/users — the settings view's «گزارش فعالیت» source)
+        const auditRes = await api(adminV1103, '/api/users')
+        const auditRows = auditRes.body?.logs || []
+        const clockAudit = Array.isArray(auditRows) ? auditRows.find((l) => String(l.action).startsWith('DEVICE_CLOCK_SYNC_MANUAL')) : null
+        check('v1103: تلاش دستی همگام‌سازی ساعت در AuditLog ثبت شد (§7.7)', !!clockAudit, 'no DEVICE_CLOCK_SYNC_MANUAL row')
+      }
+      if (sbxDev) {
+        const cSbx = await api(adminV1103, `/api/devices/${sbxDev.id}/clock`, { method: 'POST' })
+        check('v1103: sync ساعت برای دستگاه غیر FKATTEND → ۴۰۰ (ZKTeco/خارج از محدوده)', cSbx.status === 400, String(cSbx.status))
+      }
+      // --- the service API (honest on Linux: supported=false, PUT refused) ---
+      const svcGet = await api(adminV1103, '/api/service')
+      check('v1103: GET /api/service پاسخ صادقانه می‌دهد (ویندوز: وضعیت واقعی؛ اینجا: پشتیبانی‌نشده)', svcGet.status === 200 && typeof svcGet.body.supported === 'boolean', JSON.stringify(svcGet.body).slice(0, 120))
+      const svcPut = await api(adminV1103, '/api/service', { method: 'PUT', data: { action: 'start' } })
+      check('v1103: PUT /api/service روی غیر-ویندوز ۴۰۰ می‌گیرد (عملیات واقعی فقط ویندوز)', svcPut.status === 400, String(svcPut.status))
+    }
+    await adminV1103.close()
 
     const adminCtx = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })
     r = await login(adminCtx, 'admin', 'admin123')

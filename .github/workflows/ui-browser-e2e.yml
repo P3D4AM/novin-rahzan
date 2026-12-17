@@ -124,6 +124,13 @@ jobs:
           npx tsx scripts/test-verify-native.ts
           npx tsx scripts/test-build-lock.ts
 
+      - name: v1.10.3 suites (day-filters + fk-clock + date-range + service/installer)
+        run: |
+          npx tsx scripts/test-day-filter.ts
+          npx tsx scripts/test-fk-clock.ts
+          npx tsx scripts/test-date-range.ts
+          npx tsx scripts/test-service-installer.ts
+
       - name: Production build (standalone)
         run: npm run build
 

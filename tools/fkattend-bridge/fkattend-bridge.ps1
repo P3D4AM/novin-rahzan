@@ -41,14 +41,18 @@
       Persian service/error strings on real Windows (the "parser" bug
       fixed in v1.5.1). The BOM pins UTF-8 for every codepage.
 
-  Guarantees (unchanged from v1.4.0):
-    * READ-ONLY: no destructive SDK call is EVER made; there is no endpoint
-      that could empty/delete logs or change the device clock.
-    * Keypad re-enable + disconnect happen in `finally` — a crash mid-read
-      cannot leave the device locked. Restore/disconnect errors are logged
-      distinctly and surfaced in the response.
-    * Requests are serialized (single HTTP loop) → one device operation at a
-      time; the device handle is never shared between requests.
+  Guarantees (v1.10.3 — one update from v1.4.0):
+    * LOG-DATA READ-ONLY: no endpoint empties/deletes the punch logs. The
+      ONLY write operation is the device CLOCK (/device/clock/set, §7.2) —
+      it changes the clock and nothing else; the log memory is untouched on
+      that path (no log-related SDK call exists there), and punch records
+      are never altered or deleted by any endpoint.
+    * Keypad re-enable + disconnect happen in `finally` on every device
+      operation — a crash mid-operation cannot leave the device locked.
+      Restore/disconnect errors are logged distinctly and surfaced.
+    * Requests are serialized (single HTTP loop) → one device operation at
+      a time; the device handle is never shared between requests (a natural
+      per-device mutex: clock ops can never interleave with a log read).
     * The network password arrives per request, is used for the single SDK
       connect call and is NEVER echoed, logged or written to disk.
     * Binds to 127.0.0.1 only.
@@ -88,7 +92,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:BridgeVersion = '2.1.0'
+$script:BridgeVersion = '2.2.0'
 $script:Root = $PSScriptRoot
 
 # ---------------------------------------------------------------- environment
@@ -149,6 +153,21 @@ public static class FKApi {
 
   [DllImport("FK623Attend.dll")]
   public static extern int FK_DisConnect(int handle);
+
+  // ---- v1.10.3 (§7.2): the device-clock operations -----------------------
+  // Signatures verified against the SHIPPED DLLs by ordinal + disassembly
+  // (FK623Attend.dll forwards ordinals 9/10/11/12 to FKAttend.dll):
+  //   FK_GetDeviceTime_1  ordinal 10 — `ret 0x20` (8 args): handle + 7 ref ints
+  //   FK_SetDeviceTime_1  ordinal 12 — `ret 0x20` (8 args): handle + 6 ints
+  //   (the plain FK_SetDeviceTime takes an OLE DATE double — the _1 integer
+  //    form is the explicit, documented one; NO packed/ambiguous layouts)
+  // All clock calls run on the SAME FK623Attend.dll that owns the handle —
+  // a handle is never passed to another module (mission §7.1 rule).
+  [DllImport("FK623Attend.dll")]
+  public static extern int FK_GetDeviceTime_1(int handle, ref int y, ref int mo, ref int d, ref int h, ref int mi, ref int s);
+
+  [DllImport("FK623Attend.dll")]
+  public static extern int FK_SetDeviceTime_1(int handle, int y, int mo, int d, int h, int mi, int s);
 }
 "@ -ErrorAction Stop
 [void][FKApi]::SetDllDirectory($DllDir)
@@ -388,6 +407,105 @@ function Invoke-DeviceReadLogs([object]$b) {
   }
 }
 
+# ------------------------------------------------ v1.10.3 (§7.2): clock ops
+# Read/set the device clock — independent, explicit operations with their own
+# connect/lock/disconnect lifecycle (never interleaved with a log read; the
+# single-threaded HTTP loop serializes them against every other device call).
+# READ-ONLY data guarantee: FK_SetDeviceTime_1 touches ONLY the clock — the
+# log memory is never cleared and no punch record is altered or deleted (no
+# log-related SDK call is made on these paths at all).
+function Get-ClockConfig([object]$b) {
+  $cfg = @{
+    machine  = Get-Num $b 'machine' 1
+    ip       = Get-Str $b 'ip' ''
+    port     = Get-Num $b 'port' 4238
+    timeoutMs = Get-Num $b 'timeoutMs' 5000
+    password = Get-Num $b 'password' 0
+    license  = Get-Num $b 'license' 1261
+  }
+  return $cfg
+}
+
+function Invoke-DeviceReadClock([object]$b) {
+  # READ the device clock: connect → read via FK_GetDeviceTime_1 → disconnect.
+  # No keypad lock needed for a pure read (the same rule as /device/test —
+  # a test never locks the keypad); the device time is returned EXACTLY as
+  # the device reported it (wall-clock "yyyy-MM-dd HH:mm:ss", device-local).
+  $cfg = Get-ClockConfig $b
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+  $handle = [FKApi]::FK_ConnectNet($cfg.machine, $cfg.ip, $cfg.port, $cfg.timeoutMs, 0, $cfg.password, $cfg.license)
+  if ($handle -le 0) {
+    return @{ ok = $false; error = "اتصال به دستگاه برقرار نشد (کد $handle از FK_ConnectNet) — IP، پورت و رمز شبکهٔ عددی را بررسی کنید"; code = 'CONNECT_FAILED' }
+  }
+  try {
+    $y = 0; $mo = 0; $d = 0; $h = 0; $mi = 0; $s = 0
+    $ret = [FKApi]::FK_GetDeviceTime_1($handle, [ref]$y, [ref]$mo, [ref]$d, [ref]$h, [ref]$mi, [ref]$s)
+    if ($ret -ne 1) {
+      return @{ ok = $false; error = "خواندن ساعت دستگاه ناموفق بود (کد $ret از FK_GetDeviceTime_1)"; code = 'TIME_READ_FAILED' }
+    }
+    $deviceTime = '{0:d4}-{1:d2}-{2:d2} {3:d2}:{4:d2}:{5:d2}' -f $y, $mo, $d, $h, $mi, $s
+    return @{
+      ok = $true
+      deviceTime = $deviceTime
+      deviceTimeRaw = @{ y = $y; mo = $mo; d = $d; h = $h; mi = $mi; s = $s }
+      latencyMs = [int]$sw.ElapsedMilliseconds
+      meta = $cfg
+    }
+  } finally {
+    try { [void][FKApi]::FK_DisConnect($handle) } catch { Write-BridgeLog "WARNING: clock-read disconnect threw: $($_.Exception.Message)" }
+  }
+}
+
+function Invoke-DeviceSetClock([object]$b) {
+  # SET the device clock to an EXPLICIT wall-clock value the SERVER computed
+  # (the server is the reference — mission §7.3; the bridge only transports
+  # the six integer components; NO local clock of this machine is used).
+  # Keypad is locked during the write exactly like a log read (vendor
+  # pattern: the device must not change under our hands), ALWAYS restored
+  # in finally. The write itself touches only the clock — logs are never
+  # cleared (no log SDK call exists on this path).
+  $cfg = Get-ClockConfig $b
+  $y = Get-Num $b 'y' 0
+  $mo = Get-Num $b 'mo' 0
+  $d = Get-Num $b 'd' 0
+  $h = Get-Num $b 'h' 0
+  $mi = Get-Num $b 'mi' 0
+  $s = Get-Num $b 's' 0
+  if ($y -lt 2000 -or $y -gt 2999 -or $mo -lt 1 -or $mo -gt 12 -or $d -lt 1 -or $d -gt 31 -or
+      $h -lt 0 -or $h -gt 23 -or $mi -lt 0 -or $mi -gt 59 -or $s -lt 0 -or $s -gt 59) {
+    return @{ ok = $false; error = 'مقادیر زمان ارسالی نامعتبر است'; code = 'BAD_TIME' }
+  }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+  $handle = [FKApi]::FK_ConnectNet($cfg.machine, $cfg.ip, $cfg.port, $cfg.timeoutMs, 0, $cfg.password, $cfg.license)
+  if ($handle -le 0) {
+    return @{ ok = $false; error = "اتصال به دستگاه برقرار نشد (کد $handle از FK_ConnectNet) — IP، پورت و رمز شبکهٔ عددی را بررسی کنید"; code = 'CONNECT_FAILED' }
+  }
+  $restoreOk = $true
+  try {
+    $enable = [FKApi]::FK_EnableDevice($handle, 0)
+    if ($enable -ne 1) {
+      return @{ ok = $false; error = "قفل‌کردن صفحه‌کلید دستگاه پیش از تنظیم ساعت ناموفق بود (کد $enable) — تنظیم انجام نشد"; code = 'ENABLE_FAILED' }
+    }
+    $ret = [FKApi]::FK_SetDeviceTime_1($handle, $y, $mo, $d, $h, $mi, $s)
+    if ($ret -ne 1) {
+      return @{ ok = $false; error = "تنظیم ساعت دستگاه ناموفق بود (کد $ret از FK_SetDeviceTime_1)"; code = 'TIME_SET_FAILED' }
+    }
+    return @{ ok = $true; setReturn = $ret; latencyMs = [int]$sw.ElapsedMilliseconds; meta = $cfg }
+  } finally {
+    try {
+      $restore = [FKApi]::FK_EnableDevice($handle, 1)
+      if ($restore -ne 1) { $restoreOk = $false; Write-BridgeLog "WARNING: keypad re-enable after clock-set returned $restore (expected 1)" }
+    } catch {
+      $restoreOk = $false
+      Write-BridgeLog "WARNING: keypad re-enable after clock-set threw: $($_.Exception.Message)"
+    }
+    try { [void][FKApi]::FK_DisConnect($handle) } catch { Write-BridgeLog "WARNING: clock-set disconnect threw: $($_.Exception.Message)" }
+    if (-not $restoreOk) { Write-BridgeLog 'clock-set restore/degradation warning — see WARNING lines above' }
+  }
+}
+
 # ------------------------------------------------------------- HTTP server
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add("http://127.0.0.1:$Port/")
@@ -466,6 +584,37 @@ try {
           }
           Send-Json $ctx 200 $r.json
           Write-BridgeLog ('read-logs ip={0} port={1} records={2} endCode={3} {4}ms' -f (Get-Str $b 'ip' '?'), (Get-Num $b 'port' 0), $r.recordCount, $r.endCode, [int]$sw.ElapsedMilliseconds)
+        }
+        '/device/clock/get' {
+          # v1.10.3 (§7.2): READ the device clock (independent of log reads)
+          if ($req.HttpMethod -ne 'POST') { Send-Json $ctx 405 '{"ok":false,"error":"method not allowed","code":"METHOD"}'; continue }
+          $b = Read-RequestBody $ctx
+          $r = Invoke-DeviceReadClock $b
+          if ($r.ok) {
+            $out = '{{"ok":true,"deviceTime":{0},"latencyMs":{1},"meta":{2}}}' -f `
+              ($r.deviceTime | ConvertTo-Json -Compress), $r.latencyMs, ($r.meta | ConvertTo-Json -Compress)
+            Send-Json $ctx 200 $out
+          } else {
+            Send-Json $ctx 200 ('{{"ok":false,"error":{0},"code":"{1}"}' -f ($r.error | ConvertTo-Json -Compress), $r.code)
+          }
+          Write-BridgeLog ('clock-get ip={0} ok={1} {2}ms' -f (Get-Str $b 'ip' '?'), $r.ok, [int]$sw.ElapsedMilliseconds)
+        }
+        '/device/clock/set' {
+          # v1.10.3 (§7.2): SET the device clock to the SERVER-computed time.
+          # The set is ONLY the write; verification (read-back + compare) is
+          # owned by the caller (src/lib/fk-clock.ts) — a bare success of the
+          # write is NEVER reported as a verified sync.
+          if ($req.HttpMethod -ne 'POST') { Send-Json $ctx 405 '{"ok":false,"error":"method not allowed","code":"METHOD"}'; continue }
+          $b = Read-RequestBody $ctx
+          $r = Invoke-DeviceSetClock $b
+          if ($r.ok) {
+            $out = '{{"ok":true,"setReturn":{0},"latencyMs":{1},"meta":{2}}}' -f `
+              $r.setReturn, $r.latencyMs, ($r.meta | ConvertTo-Json -Compress)
+            Send-Json $ctx 200 $out
+          } else {
+            Send-Json $ctx 200 ('{{"ok":false,"error":{0},"code":"{1}"}' -f ($r.error | ConvertTo-Json -Compress), $r.code)
+          }
+          Write-BridgeLog ('clock-set ip={0} ok={1} {2}ms' -f (Get-Str $b 'ip' '?'), $r.ok, [int]$sw.ElapsedMilliseconds)
         }
         default {
           Send-Json $ctx 404 '{"ok":false,"error":"مسیر یافت نشد","code":"NOT_FOUND"}'
