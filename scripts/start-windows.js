@@ -56,7 +56,11 @@ if (!lock.acquired) {
   console.log('  Opening the web UI — to stop or restart the app use')
   console.log('  STOP.bat / the service controls in Settings.')
   console.log('==========================================================')
-  spawn('cmd', ['/c', 'start', '', `http://localhost:${port}`], { detached: true, stdio: 'ignore' }).unref()
+  if (process.platform === 'win32') {
+    spawn('cmd', ['/c', 'start', '', `http://localhost:${port}`], { detached: true, stdio: 'ignore' }).unref()
+  } else {
+    console.log(`[hozor] open http://localhost:${port} in your browser`)
+  }
   process.exit(0)
 }
 const releaseLock = lock.release

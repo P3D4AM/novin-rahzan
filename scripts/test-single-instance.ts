@@ -110,6 +110,19 @@ async function main() {
   console.log(`single-instance: ${passed} تایید شد، ${failed} شکست خورد`)
   console.log('— تست واقعی Stop/Start از Windows SCM و Boot بدون Login روی ویندوزِ CI انجام می‌شود (workflow windows-service job).')
   if (failed) { failures.forEach((f) => console.log('  ✘ ' + f)); process.exit(1) }
+  // final sweep: remove any lock this suite still owns (the CI job's NEXT
+  // phase boots the real launcher — a leftover LIVE-pid lock would defer it
+  // and its linux spawn('cmd') browser-open would crash the boot check)
+  try {
+    const holder = readLockHolder()
+    if (holder === process.pid) {
+      const l = acquireSingleInstanceLock() // same-pid re-acquire (idempotent)
+      if (l.acquired) l.release()
+    } else if (holder) {
+      // a foreign live holder should not exist here; if it does, leave it
+      console.log(`note: a foreign live holder (pid ${holder}) still holds the lock`)
+    }
+  } catch { /* best effort */ }
   // hard exit: the holder helper's detached interval (or tsx's pooled handle
   // from the timed-out spawn) can keep the event loop alive after the suite
   process.exit(0)
