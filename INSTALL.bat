@@ -32,7 +32,7 @@ REM ---- v1.10.3: /UNATTENDED flag (the EXE installer runs the same batch) ----
 REM The wizard-driven .exe installer invokes INSTALL.bat /UNATTENDED after
 REM copying the tree: every interactive prompt takes its SAFE default
 REM (existing data is KEPT, fresh DB starts EMPTY) so a silent install is
-REM deterministic. Everything else — backup, migrations, build — is
+REM deterministic. Everything else - backup, migrations, build - is
 REM identical to the interactive path.
 set "UNATTENDED="
 if /i "%~1"=="/UNATTENDED" set "UNATTENDED=1"

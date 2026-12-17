@@ -188,9 +188,19 @@ section('وضعیت‌های دیتابیس — تطبیق صریح با goto (v
   // the fresh-choice label must be reachable ONLY from the known-fresh states
   check('برچسب :freshdb فقط پس از شاخه‌های شناخته‌شدهٔ تازه است', bat.includes(':freshdb') && !bat.includes('else (\n    goto :freshdb'))
   const dataBranch = bat.slice(bat.indexOf(':statedata'), bat.indexOf('goto :afterdb'))
+  // v1.10.3 note: the :statedata block ALSO holds the unattended early-exit;
+  // the INTERACTIVE set /p must sit in THIS branch (after the unattended return).
   check('برچسب :statedata موجود است (شاخهٔ DATA بدون بلوک تودرتو)', bat.indexOf(':statedata') >= 0)
   check('شاخهٔ DATA پس از انتخاب پیش‌فرض به :afterdb می‌رسد', bat.includes('goto :afterdb'))
-  check('prompt بازنشانی فقط در شاخهٔ DATA است (نه در دیتابیس تازه)', (batMsg.match(/Reset the database and load fresh DEMO data/g) ?? []).length === 1 && dataBranch.includes('Reset the database'))
+  // v1.10.3: the SAME prompt string appears twice — the interactive DATA prompt
+  // AND the unattended auto-answer echo ('[unattended] Keeping the existing data'
+  // lives right under it). The contract: the set /p RESET prompt exists ONLY in
+  // the :statedata branch, never in the fresh-db path.
+  const resetPrompts = (batRaw.replace(/\r\n/g, '\n').match(/set \/p "ASK=   Reset the database/g) ?? []).length
+  // v1.10.3: the ASK prompt lives AFTER the unattended early-exit inside the
+  // :statedata block (correct flow); slice to the real branch end (:dbempty).
+  const statedataBranch = bat.slice(bat.indexOf(':statedata'), bat.indexOf(':dbempty'))
+  check('prompt بازنشانی فقط در شاخهٔ DATA است (نه در دیتابیس تازه)', resetPrompts === 1 && statedataBranch.includes('set /p "ASK=   Reset the database'))
   // v1.9.1: the interactive prompt must use %ASK% (no !ASK!) so the answer
   // cannot be corrupted by an exclamation mark typed by the user
   check('جواب prompt بازنشانی با %ASK% خوانده می‌شود (بدون !ASK!)', bat.includes('if /i "%ASK%"=="y"'))
