@@ -585,7 +585,10 @@ jobs:
       - name: Stage the installer payload (verified manifest pipeline)
         shell: bash
         run: |
-          bash scripts/build-installer-exe.sh origin/main 2>/dev/null || bash scripts/build-installer-exe.sh $(git rev-parse HEAD)
+          # the runner's checkout is a SHALLOW single-sha clone — the stage
+          # script's pushed-SHA guard needs the branch refs, fetch them first
+          git fetch origin develop main --depth=1 || true
+          bash scripts/build-installer-exe.sh "$(git rev-parse HEAD)"
           # the stage-only mode is enough here; ISCC compiles from installer/stage
 
       - name: Build the EXE
@@ -749,6 +752,7 @@ jobs:
       - name: Build the NEW EXE from THIS develop SHA
         shell: bash
         run: |
+          git fetch origin develop main --depth=1 || true
           bash scripts/build-installer-exe.sh "$(git rev-parse HEAD)" | tail -4
           ls -la installer/stage-out/
 
@@ -842,7 +846,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           node scripts\service\hozor-service-tool.js install "$env:GITHUB_WORKSPACE"
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $svc = Get-Service HozorPlus -ErrorAction Stop
+          # node-windows registration is ASYNC (WinSW) — poll for the service
+          $svc = $null
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $deadline) {
+            $svc = Get-Service HozorPlus -ErrorAction SilentlyContinue
+            if ($svc) { break }
+            Start-Sleep 3
+          }
+          if (-not $svc) { Write-Error 'service HozorPlus never appeared (async install failed)'; exit 1 }
           Write-Host "service exists: $($svc.Status), StartType=$($svc.StartType)"
           if ($svc.StartType -ne 'Automatic') { Write-Error 'expected AUTO_START (boot, no login)'; exit 1 }
           exit 0
