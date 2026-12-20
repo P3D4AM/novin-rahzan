@@ -963,6 +963,19 @@ jobs:
             ForEach-Object { Write-Host "--- $($_.Name) (last 50 lines) ---"; Get-Content $_.FullName -Tail 50 -ErrorAction SilentlyContinue }
           Write-Host '--- hozorplus.xml (the winsw config) ---'
           Get-Content "$env:GITHUB_WORKSPACE\scripts\service\hozorplus.xml" -ErrorAction SilentlyContinue
+          Write-Host '--- daemon real dir: node_modules\node-windows\lib (exe/xml/wrapper logs live here) ---'
+          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib" -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String -Width 200
+          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib" -Filter *.log -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "--- $($_.Name) (last 60 lines) ---"; Get-Content $_.FullName -Tail 60 -ErrorAction SilentlyContinue }
+          Get-Content "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\hozorplus.xml" -ErrorAction SilentlyContinue
+          Write-Host '--- service PathName + binary presence ---'
+          $svcInfo = Get-CimInstance Win32_Service -Filter "Name='HozorPlus'" -ErrorAction SilentlyContinue
+          if ($svcInfo) {
+            Write-Host "PathName: $($svcInfo.PathName)"
+            Write-Host "State: $($svcInfo.State) StartMode: $($svcInfo.StartMode) StartName: $($svcInfo.StartName)"
+            $exePath = ($svcInfo.PathName -replace '^"([^"]+)".*','$1')
+            Write-Host "binary exists: $(Test-Path $exePath) ($exePath)"
+          } else { Write-Host 'service already uninstalled (post-cleanup)' }
           Write-Host '=== Windows Event Log — System, last service errors ==='
           Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2; StartTime=(Get-Date).AddMinutes(-15)} -MaxEvents 30 -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'HozorPlus|winsw|hozorplus' -or $_.ProviderName -match 'Service Control' } |

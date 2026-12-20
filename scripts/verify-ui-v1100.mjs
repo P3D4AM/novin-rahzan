@@ -727,20 +727,28 @@ main()
     check('v1103: مدیر ارشد وارد شد', r.status === 200, String(r.status))
     {
       // --- the grouped filter params on /api/attendance (server-side §2.3) ---
-      const all = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13')
+      // v1.10.3 fix: the KIOSK fixture rows are seeded RELATIVE TO TODAY
+      // (dayAt offsets 0..6) — a hardcoded 2026-11-01..2026-12-13 window
+      // rotted as the clock moved past it (rows=0 → false failure). Build the
+      // window from the fixture reality: today-7 .. today.
+      const ymd = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+      const now = new Date()
+      const F = ymd(new Date(now.getTime() - 8 * 86400000))
+      const T = ymd(now)
+      const all = await api(adminV1103, `/api/attendance?from=${F}&to=${T}`)
       check('v1103: بازهٔ پایه رکورد واقعی دارد (فیکسچر)', all.status === 200 && (all.body?.records || []).length > 0, `status=${all.status} rows=${(all.body?.records || []).length}`)
       const baseCount = (all.body?.records || []).length
-      const lateOnly = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&flagFilter=LATE')
+      const lateOnly = await api(adminV1103, `/api/attendance?from=${F}&to=${T}&flagFilter=LATE`)
       const lateRows = (lateOnly.body?.records || [])
       check('v1103: flagFilter=LATE فقط ردیف‌های دارای تأخیر (سمت سرور)', lateOnly.status === 200 && lateRows.length > 0 && lateRows.length <= baseCount && lateRows.every((x) => (x.lateMinutes ?? 0) > 0), `rows=${lateRows.length}/${baseCount}`)
-      const lateOt = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&flagFilter=LATE&overtimeFilter=OT')
+      const lateOt = await api(adminV1103, `/api/attendance?from=${F}&to=${T}&flagFilter=LATE&overtimeFilter=OT`)
       const andRows = (lateOt.body?.records || [])
       check('v1103: LATE+OT → AND بین گروه‌ها (هر ردیف هر دو شرط)', lateOt.status === 200 && andRows.every((x) => (x.lateMinutes ?? 0) > 0 && (x.overtimeMinutes ?? 0) > 0), `rows=${andRows.length}`)
-      const stOr = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&statusFilter=ABSENT&statusFilter=HOLIDAY')
+      const stOr = await api(adminV1103, `/api/attendance?from=${F}&to=${T}&statusFilter=ABSENT&statusFilter=HOLIDAY`)
       const orRows = (stOr.body?.records || [])
       check('v1103: statusFilter تکراری = OR داخل گروه (ABSENT یا HOLIDAY)', stOr.status === 200 && orRows.every((x) => x.status === 'ABSENT' || x.status === 'HOLIDAY'), `rows=${orRows.length}`)
       check('v1103: total/truncated با فیلتر هماهنگ است', typeof (lateOnly.body?.total) === 'number' && lateOnly.body.total === lateRows.length)
-      const bad = await api(adminV1103, '/api/attendance?from=2026-11-01&to=2026-12-13&statusFilter=GIBBERISH')
+      const bad = await api(adminV1103, `/api/attendance?from=${F}&to=${T}&statusFilter=GIBBERISH`)
       check('v1103: مقدار نامعتبر → ۴۰۰ (نه نادیده‌گرفتن خاموش)', bad.status === 400, String(bad.status))
       // scope: the employee sees ONLY their own rows through the SAME filters
       const empV1103 = await browser.newContext({ viewport: { width: 1366, height: 768 }, locale: 'fa-IR' })

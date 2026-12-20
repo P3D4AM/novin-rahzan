@@ -155,10 +155,13 @@ if [ -n "${ISCC:-}" ]; then
     # EXACTLY ONE .iss argument, properly quoted.
     # CRITICAL: git-bash/MSYS rewrites arguments that LOOK like absolute paths
     # ("/DAppVersion=1.10.3" -> "D:/AppVersion=1.10.3"), which ISCC then sees
-    # as a SECOND script filename ("You may not specify more than one script
-    # filename"). Disable the conversion for this invocation.
-    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
-      "$ISCC_POSIX" "/DAppVersion=1.10.3" "$SRC_ROOT/installer/hozorplus.iss"
+    # as a SECOND script filename. Fix: exclude ONLY the /D define from the
+    # conversion (MSYS2_ARG_CONV_EXCL matches by prefix) and hand ISCC the
+    # .iss path as a WINDOWS path (cygpath -w) — a POSIX path is invisible
+    # to the native compiler.
+    ISS_WIN="$(cygpath -w "$SRC_ROOT/installer/hozorplus.iss")"
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='/D' \
+      "$ISCC_POSIX" "/DAppVersion=1.10.3" "$ISS_WIN"
     EXE_OUT="$SRC_ROOT/installer/stage-out/${NAME}.exe"
     if [ ! -s "$EXE_OUT" ]; then
       echo "FATAL: ISCC exited 0 but $EXE_OUT is missing/empty" >&2
