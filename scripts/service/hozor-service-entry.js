@@ -95,6 +95,23 @@ function bye(code) {
 }
 process.on('SIGTERM', () => bye(0))
 process.on('SIGINT', () => bye(0))
-rt.on('exit', (code) => { console.error(`[hozor-service] realtime exited (${code})`); bye(code || 1) })
-app.on('exit', (code) => { console.error(`[hozor-service] web server exited (${code})`); bye(code == null ? 1 : code) })
+// fix §2: a child dying instantly (port busy, missing file, bad env) is the
+// top cause of "installed but never reaches RUNNING" — capture the child's
+// LAST stderr lines and print them so the service log shows the real reason.
+const lastErr = { realtime: [], web: [] }
+function captureErr(name) {
+  return (d) => { lastErr[name].push(String(d)); if (lastErr[name].length > 40) lastErr[name].shift() }
+}
+rt.stderr.on('data', captureErr('realtime'))
+app.stderr.on('data', captureErr('web'))
+function dumpErr(name, code) {
+  const lines = lastErr[name].join('').split(/\r?\n/).filter(Boolean).slice(-12)
+  if (lines.length) console.error(`[hozor-service] last ${name} stderr:\n  ${lines.join('\n  ')}`)
+}
+rt.on('exit', (code) => { console.error(`[hozor-service] realtime exited (${code})`); dumpErr('realtime', code); bye(code || 1) })
+app.on('exit', (code) => { console.error(`[hozor-service] web server exited (${code})`); dumpErr('web', code); bye(code == null ? 1 : code) })
+// a crash WITHOUT any child event (entry itself throwing) must still hit the
+// service log — WinSW keeps stdout/err in the logpath
+process.on('uncaughtException', (e) => { console.error('[hozor-service] UNCAUGHT', e && e.stack ? e.stack : e); bye(1) })
+process.on('unhandledRejection', (e) => { console.error('[hozor-service] UNHANDLED', e); bye(1) })
 process.on('exit', () => { try { releaseLock() } catch { /* ignore */ } })

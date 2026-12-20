@@ -144,12 +144,27 @@ du -sh "$STAGE" || true
 # ---------------------------------------------------------------------------
 # exe build (Windows + ISCC available); otherwise the stage is the artifact
 # ---------------------------------------------------------------------------
-if [ -n "${ISCC:-}" ] && command -v "$ISCC" >/dev/null 2>&1; then
-  mkdir -p "$SRC_ROOT/download" "$SRC_ROOT/installer/stage-out"
-  "$ISCC" "/DAppVersion=1.10.3" "$SRC_ROOT/installer/hozorplus.iss"
-  cp "$SRC_ROOT/installer/stage-out/${NAME}.exe" "$SRC_ROOT/download/"
-  (cd "$SRC_ROOT/download" && sha256sum "${NAME}.exe" | tee "${NAME}.exe.sha256")
-  echo "EXE built: download/${NAME}.exe"
+# fix-mission §1: ISCC may be given as a WINDOWS path (C:\Program Files (x86)\...)
+# — git-bash splits backslashed multiword paths into several arguments, which
+# ISCC rejects as "You may not specify more than one script filename". Convert
+# the path to POSIX form first (cygpath) and verify the EXE really exists.
+if [ -n "${ISCC:-}" ]; then
+  ISCC_POSIX="$(cygpath -u "$ISCC" 2>/dev/null || echo "$ISCC")"
+  if [ -x "$ISCC_POSIX" ]; then
+    mkdir -p "$SRC_ROOT/download" "$SRC_ROOT/installer/stage-out"
+    # EXACTLY ONE .iss argument, properly quoted
+    "$ISCC_POSIX" "/DAppVersion=1.10.3" "$SRC_ROOT/installer/hozorplus.iss"
+    EXE_OUT="$SRC_ROOT/installer/stage-out/${NAME}.exe"
+    if [ ! -s "$EXE_OUT" ]; then
+      echo "FATAL: ISCC exited 0 but $EXE_OUT is missing/empty" >&2
+      exit 1
+    fi
+    cp "$EXE_OUT" "$SRC_ROOT/download/"
+    (cd "$SRC_ROOT/download" && sha256sum "${NAME}.exe" | tee "${NAME}.exe.sha256")
+    echo "EXE built: download/${NAME}.exe ($(stat -c%s "$EXE_OUT") bytes)"
+  else
+    echo "ISCC set but not executable at '$ISCC' (posix: '$ISCC_POSIX') — stage only."
+  fi
 else
-  echo "ISCC not set/not executable here — stage only (the Windows runner builds the exe)."
+  echo "ISCC not set — stage only (the Windows runner builds the exe)."
 fi

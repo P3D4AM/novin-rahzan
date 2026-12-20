@@ -582,7 +582,21 @@ jobs:
           }
           if (-not $iscc) { Write-Error 'ISCC.exe not found after detection+install'; exit 1 }
           # record the COMPILER VERSION in the log (mission: report it)
-          $ver = (Get-Item $iscc).VersionInfo.ProductVersion
+          # ISCC.exe carries no file version (0.0.0.0) — take the REAL version
+          # from the compiler banner /? (first line: "Inno Setup 6 Command-Line
+          # Compiler" + the Inno Setup 6.x.y in the compile.log); most reliable:
+          # the file version of Compile.exe's neighbor SetupLdr/ISPP or the
+          # registry. Simplest robust source: ISCC /? stderr banner parses to
+          # nothing numeric — use the isetup registry key instead.
+          $ver = $null
+          try { $ver = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1' -ErrorAction Stop).DisplayVersion } catch {}
+          if (-not $ver) { try { $ver = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1' -ErrorAction Stop).DisplayVersion } catch {} }
+          if (-not $ver) {
+            # last resort: run the compiler banner and parse 'Inno Setup 6.x.y'
+            $banner = & $iscc /? 2>&1 | Out-String
+            if ($banner -match 'Inno Setup (6[\.\d]+)') { $ver = $Matches[1] }
+          }
+          if (-not $ver) { $ver = 'unknown' }
           Write-Host "Using Inno Setup compiler: $iscc (version $ver)"
           "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "ISCC_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -596,12 +610,16 @@ jobs:
           bash scripts/build-installer-exe.sh "$(git rev-parse HEAD)"
           # the stage-only mode is enough here; ISCC compiles from installer/stage
 
-      - name: Build the EXE
+      - name: Build the EXE (single .iss, quoted)
         shell: cmd
         run: |
           cd installer
-          "%ISCC%" /DAppVersion=1.10.3 hozorplus.iss
+          "%ISCC%" /DAppVersion=1.10.3 "hozorplus.iss"
           if errorlevel 1 exit /b 1
+          if not exist "stage-out\HozorPlus-v1.10.3-Windows-Setup.exe" (
+            echo FATAL: expected EXE missing after ISCC build
+            exit /b 1
+          )
           dir stage-out
 
       - name: S13 — real UNATTENDED install from the EXE (fresh path)
@@ -659,7 +677,7 @@ jobs:
         with:
           name: HozorPlus-v1.10.3-Windows-Setup-exe
           path: installer/stage-out/*.exe
-          if-no-files-found: warn
+          if-no-files-found: error
 
   # =====================================================================
   # v1.10.3 fix (§3): the REAL data-preservation upgrade scenario.
@@ -867,6 +885,27 @@ jobs:
           if (-not $svc) { Write-Error 'service HozorPlus never appeared (async install failed)'; exit 1 }
           Write-Host "service exists: $($svc.Status), StartType=$($svc.StartType)"
           if ($svc.StartType -ne 'Automatic') { Write-Error 'expected AUTO_START (boot, no login)'; exit 1 }
+          exit 0
+
+      - name: Diagnose — dump service logs + WinSW logs + Event Log (on any failure)
+        if: failure()
+        shell: powershell
+        run: |
+          Write-Host '=== logs\service (*.log — the stack log) ==='
+          Get-ChildItem "$env:GITHUB_WORKSPACE\logs\service" -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "--- $($_.Name) (last 40 lines) ---"; Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue }
+          Write-Host '=== daemon dir scripts\service (winsw exe/xml/out/err logs) ==='
+          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts\service" -File -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String -Width 200
+          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts\service" -Filter *.log -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "--- $($_.Name) (last 40 lines) ---"; Get-Content $_.FullName -Tail 40 -ErrorAction SilentlyContinue }
+          Get-Content "$env:GITHUB_WORKSPACE\scripts\service\hozorplus.xml" -ErrorAction SilentlyContinue
+          Write-Host '=== Windows Event Log — System, last service errors ==='
+          Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2; StartTime=(Get-Date).AddMinutes(-15)} -MaxEvents 20 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'HozorPlus|winsw|hozorplus' -or $_.ProviderName -match 'Service Control' } |
+            ForEach-Object { Write-Host "$($_.TimeCreated) [$($_.ProviderName)] $($_.Message.Substring(0,[Math]::Min(300,$_.Message.Length)))" }
+          Write-Host '=== sc query + qc ==='
+          sc.exe query HozorPlus
+          sc.exe qc HozorPlus
           exit 0
 
       - name: SVC2 — SCM STOP then START of the real service
