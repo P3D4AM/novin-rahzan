@@ -710,7 +710,21 @@ jobs:
           if (-not $bat) { Write-Error 'INSTALL.bat not found in the v1.10.2 zip'; exit 1 }
           $root = $bat.DirectoryName
           "V1102_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          $p = Start-Process cmd -ArgumentList '/c', "`"$root\INSTALL.bat`" /UNATTENDED" -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
+          # v1.10.2's INSTALL.bat has NO /UNATTENDED mode (it was added in
+          # 1.10.3) — passing the flag is a no-op there and the batch BLOCKS
+          # FOREVER on its interactive `set /p` database prompts, which is
+          # exactly why this job hung on every previous run. Feed the answers
+          # through stdin instead: on a fresh install the only prompt is
+          # "Enter 1 or 2 [default 1]" → answer 1 (empty database). A hard
+          # 40-minute cap turns any future hang into a visible failure.
+          $answers = "$env:RUNNER_TEMP\v1102-answers.txt"
+          "1`r`n" | Out-File -FilePath $answers -Encoding ascii
+          $p = Start-Process cmd -ArgumentList '/c', "`"$root\INSTALL.bat`" < `"$answers`"" -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
+          if (-not $p.WaitForExit(40 * 60 * 1000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            & taskkill /PID $p.Id /T /F 2>&1 | Out-Host
+            Write-Error 'v1.10.2 INSTALL.bat did not finish within 40 minutes (hung on a prompt?)'; exit 1
+          }
           if ($p.ExitCode -ne 0) { Write-Error "v1.10.2 INSTALL.bat exited $($p.ExitCode)"; exit 1 }
           if (-not (Test-Path "$root\db\custom.db")) { Write-Error 'v1.10.2 install did not create the database'; exit 1 }
           Write-Host "v1.10.2 installed at $root"
