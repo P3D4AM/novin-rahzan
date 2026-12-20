@@ -97,8 +97,24 @@ function main() {
       // spawn the stack). Never report success on a service that never ran.
       const { execFileSync } = require('child_process')
       const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+      // node-windows fires 'install' after a fixed sleep(2) — the async WinSW
+      // registration may STILL be in flight (observed on the runner: sc start
+      // got 1060 three seconds BEFORE the install eventlog entry). Poll SCM
+      // for the service to actually exist before touching it.
+      let registered = false
+      for (let i = 0; i < 15; i++) {
+        sleepSync(2000)
+        try {
+          execFileSync('sc.exe', ['query', SERVICE_KEY], { encoding: 'utf8', windowsHide: true })
+          registered = true
+          break
+        } catch { /* not registered yet */ }
+      }
+      if (!registered) {
+        fail('service did not appear in SCM within 30s of install (async WinSW registration)')
+      }
       try {
-        execFileSync('sc.exe', ['start', SERVICE_NAME], { encoding: 'utf8', windowsHide: true })
+        execFileSync('sc.exe', ['start', SERVICE_KEY], { encoding: 'utf8', windowsHide: true })
       } catch (e) {
         // "already running" is fine; anything else is fatal
         const out = String((e.stdout || '') + (e.stderr || '') + (e.message || ''))
@@ -111,7 +127,7 @@ function main() {
       for (let i = 0; i < 30; i++) {
         sleepSync(2000)
         try {
-          const q = execFileSync('sc.exe', ['query', SERVICE_NAME], { encoding: 'utf8', windowsHide: true })
+          const q = execFileSync('sc.exe', ['query', SERVICE_KEY], { encoding: 'utf8', windowsHide: true })
           const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(q)
           if (m) state = m[1]
         } catch { /* keep polling */ }
