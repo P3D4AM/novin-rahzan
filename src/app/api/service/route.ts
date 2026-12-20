@@ -55,6 +55,16 @@ function tailLog(root: string): string | null {
   return null
 }
 
+// v1.10.3 fix: sc.exe emits UTF-16LE (NUL between characters) when its
+// stdout is a pipe owned by a non-console parent — without decoding, the
+// STATE/START_TYPE regexes silently never match. Decode accordingly.
+function decodeScOutput(bufs: Buffer[]): string {
+  const raw = Buffer.concat(bufs)
+  const asUtf16 = raw.toString('utf16le').replace(/\u0000/g, '')
+  if (asUtf16.includes('STATE') || asUtf16.includes('START_TYPE') || asUtf16.includes('1060')) return asUtf16
+  return raw.toString('utf8').replace(/\u0000/g, '')
+}
+
 function parseState(output: string): string {
   const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(output)
   return m ? m[1] : 'UNKNOWN'
@@ -63,11 +73,11 @@ function parseState(output: string): string {
 async function scQuery(): Promise<{ state: string; startType: string | null; raw: string }> {
   const raw = await new Promise<string>((resolve) => {
     const child = spawn('sc.exe', ['query', SERVICE_KEY], { windowsHide: true })
-    let out = ''
-    child.stdout.on('data', (d) => { out += d })
-    child.stderr.on('data', (d) => { out += d })
+    const bufs: Buffer[] = []
+    child.stdout.on('data', (d: Buffer) => { bufs.push(d) })
+    child.stderr.on('data', (d: Buffer) => { bufs.push(d) })
     child.on('error', () => resolve(''))
-    child.on('close', () => resolve(out))
+    child.on('close', () => resolve(decodeScOutput(bufs)))
   })
   if (!raw) return { state: 'NOT_INSTALLED', startType: null, raw }
   return { state: parseState(raw), startType: await scStartType(), raw }
@@ -77,11 +87,11 @@ async function scQuery(): Promise<{ state: string; startType: string | null; raw
 async function scStartType(): Promise<string | null> {
   const raw = await new Promise<string>((resolve) => {
     const child = spawn('sc.exe', ['qc', SERVICE_KEY], { windowsHide: true })
-    let out = ''
-    child.stdout.on('data', (d) => { out += d })
-    child.stderr.on('data', (d) => { out += d })
+    const bufs: Buffer[] = []
+    child.stdout.on('data', (d: Buffer) => { bufs.push(d) })
+    child.stderr.on('data', (d: Buffer) => { bufs.push(d) })
     child.on('error', () => resolve(''))
-    child.on('close', () => resolve(out))
+    child.on('close', () => resolve(decodeScOutput(bufs)))
   })
   const m = /START_TYPE\s+:\s+\d+\s+([A-Z_]+)/.exec(raw)
   return m ? m[1] : null

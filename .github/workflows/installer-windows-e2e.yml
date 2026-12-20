@@ -732,9 +732,13 @@ jobs:
             & taskkill /PID $p.Id /T /F 2>&1 | Out-Host
             Write-Error 'v1.10.2 INSTALL.bat did not finish within 40 minutes (hung on a prompt?)'; exit 1
           }
-          Write-Host "--- v1.10.2 INSTALL.bat output (last 60 lines) ---"
+          Write-Host '--- v1.10.2 INSTALL.bat output (last 60 lines) ---'
           Get-Content $outLog -Tail 60 -ErrorAction SilentlyContinue | Out-Host
-          if ($p.ExitCode -ne 0) { Write-Error "v1.10.2 INSTALL.bat exited $($p.ExitCode) — see the output above"; exit 1 }
+          if ($p.ExitCode -ne 0) {
+            $code = $p.ExitCode
+            Write-Error ("v1.10.2 INSTALL.bat exited " + $code + " - see the output above")
+            exit 1
+          }
           if (-not (Test-Path "$root\db\custom.db")) { Write-Error 'v1.10.2 install did not create the database'; exit 1 }
           Write-Host "v1.10.2 installed at $root"
           exit 0

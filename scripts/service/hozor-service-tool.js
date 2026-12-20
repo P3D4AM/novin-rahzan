@@ -101,11 +101,12 @@ function main() {
       // registration may STILL be in flight (observed on the runner: sc start
       // got 1060 three seconds BEFORE the install eventlog entry). Poll SCM
       // for the service to actually exist before touching it.
+      const scOut = (args) => execFileSync('sc.exe', args, { windowsHide: true }).toString('utf16le').replace(/\u0000/g, '')
       let registered = false
       for (let i = 0; i < 15; i++) {
         sleepSync(2000)
         try {
-          execFileSync('sc.exe', ['query', SERVICE_KEY], { encoding: 'utf8', windowsHide: true })
+          scOut(['query', SERVICE_KEY])
           registered = true
           break
         } catch { /* not registered yet */ }
@@ -114,7 +115,7 @@ function main() {
         fail('service did not appear in SCM within 30s of install (async WinSW registration)')
       }
       try {
-        execFileSync('sc.exe', ['start', SERVICE_KEY], { encoding: 'utf8', windowsHide: true })
+        scOut(['start', SERVICE_KEY])
       } catch (e) {
         // "already running" is fine; anything else is fatal
         const out = String((e.stdout || '') + (e.stderr || '') + (e.message || ''))
@@ -130,7 +131,7 @@ function main() {
       for (let i = 0; i < 60; i++) {
         sleepSync(2000)
         try {
-          const q = execFileSync('sc.exe', ['query', SERVICE_KEY], { encoding: 'utf8', windowsHide: true })
+          const q = scOut(['query', SERVICE_KEY])
           const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(q)
           if (m) state = m[1]
           lastQueryErr = ''
@@ -172,7 +173,12 @@ function main() {
   // dance needed) — deterministic output for the UI/API to parse.
   const { execFileSync } = require('child_process')
   const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  const q = (args) => execFileSync('sc.exe', args, { encoding: 'utf8', windowsHide: true })
+  // v1.10.3 fix: sc.exe emits UTF-16LE (a NUL between every character) when
+  // its stdout is a pipe owned by a non-console process — plain-string
+  // regexes silently never match and every state read came back UNKNOWN
+  // while the service was verifiably RUNNING. Strip the NULs (the ASCII
+  // payload becomes readable) before parsing.
+  const q = (args) => execFileSync('sc.exe', args, { windowsHide: true }).toString('utf16le').replace(/\u0000/g, '')
   const stateOf = () => {
     const out = q(['query', SERVICE_KEY])
     const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(out)
