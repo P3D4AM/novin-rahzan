@@ -719,13 +719,22 @@ jobs:
           # 40-minute cap turns any future hang into a visible failure.
           $answers = "$env:RUNNER_TEMP\v1102-answers.txt"
           "1`r`n" | Out-File -FilePath $answers -Encoding ascii
-          $p = Start-Process cmd -ArgumentList '/c', "`"$root\INSTALL.bat`" < `"$answers`"" -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
+          # capture ALL output — a hidden Start-Process swallows it and a
+          # failed stage-7/8 build would be invisible. The redirects must be
+          # INSIDE the /c command string (as a separate ArgumentList element
+          # cmd treats '<' as a literal argument and the stdin feed never
+          # happens — that is what produced 'exited 1' with no output).
+          $outLog = "$env:RUNNER_TEMP\v1102-install.log"
+          $cmdline = "/c `"`"$root\INSTALL.bat`" < `"$answers`" > `"$outLog`" 2>&1`""
+          $p = Start-Process cmd -ArgumentList $cmdline -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
           if (-not $p.WaitForExit(40 * 60 * 1000)) {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             & taskkill /PID $p.Id /T /F 2>&1 | Out-Host
             Write-Error 'v1.10.2 INSTALL.bat did not finish within 40 minutes (hung on a prompt?)'; exit 1
           }
-          if ($p.ExitCode -ne 0) { Write-Error "v1.10.2 INSTALL.bat exited $($p.ExitCode)"; exit 1 }
+          Write-Host "--- v1.10.2 INSTALL.bat output (last 60 lines) ---"
+          Get-Content $outLog -Tail 60 -ErrorAction SilentlyContinue | Out-Host
+          if ($p.ExitCode -ne 0) { Write-Error "v1.10.2 INSTALL.bat exited $($p.ExitCode) — see the output above"; exit 1 }
           if (-not (Test-Path "$root\db\custom.db")) { Write-Error 'v1.10.2 install did not create the database'; exit 1 }
           Write-Host "v1.10.2 installed at $root"
           exit 0

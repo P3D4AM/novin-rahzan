@@ -122,19 +122,35 @@ function main() {
           fail(`sc start after install failed: ${out.trim().split('\n')[0]}`)
         }
       }
-      // wait for RUNNING (up to 60s — the stack boots node, realtime, web)
+      // wait for RUNNING (up to 120s — the stack boots node, realtime, web;
+      // the observed boot is fast but SCM's START_PENDING can outlast 60s on a
+      // cold runner). Log each poll so a failure always shows WHY.
       let state = 'UNKNOWN'
-      for (let i = 0; i < 30; i++) {
+      let lastQueryErr = ''
+      for (let i = 0; i < 60; i++) {
         sleepSync(2000)
         try {
           const q = execFileSync('sc.exe', ['query', SERVICE_KEY], { encoding: 'utf8', windowsHide: true })
           const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(q)
           if (m) state = m[1]
-        } catch { /* keep polling */ }
+          lastQueryErr = ''
+        } catch (e) {
+          lastQueryErr = String((e.stdout || '') + (e.stderr || '') + (e.message || '')).trim().split('\n')[0]
+        }
         if (state === 'RUNNING') break
       }
       if (state !== 'RUNNING') {
-        fail(`service installed but never reached RUNNING (state=${state}) — see logs/service and the Windows eventlog`)
+        // dump the stack's own log — it boots fast, so if SCM still disagrees
+        // the reason is in here (or in the last sc query error)
+        try {
+          const logDir = path.join(root, 'logs', 'service')
+          const files = fs.readdirSync(logDir).filter((f) => f.endsWith('.log'))
+          for (const f of files) {
+            const tail = fs.readFileSync(path.join(logDir, f), 'utf8').split(/\r?\n/).slice(-15).join('\n')
+            console.log(`--- ${f} (tail) ---\n${tail}`)
+          }
+        } catch { /* no logs — the stack never even started writing */ }
+        fail(`service installed but never reached RUNNING (state=${state}${lastQueryErr ? `, last sc error: ${lastQueryErr}` : ''})`)
       }
       done(`service installed, started and RUNNING (${SERVICE_NAME})`)
     })
