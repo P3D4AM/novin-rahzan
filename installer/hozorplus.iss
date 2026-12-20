@@ -105,7 +105,7 @@ Filename: "{cmd}"; Parameters: "/c """"{app}\INSTALL.bat"" /UNATTENDED"""; Worki
 ; 2) the Windows service (optional task) — installed AFTER the app is built
 Filename: "{cmd}"; Parameters: "/c node ""{app}\scripts\service\hozor-service-tool.js"" install ""{app}"""; WorkingDir: "{app}"; Flags: runhidden; Tasks: service; StatusMsg: "نصب سرویس ویندوز…"; Check: ServiceTaskSelected
 ; 3) open the readme on first install (optional, user can skip)
-Filename: "{app}\README.md"; Flags: postinstall shellexec skipifsilent unchecked; Description: "نمایش راهنمای شروع"
+Filename: "{app}\README.md"; Flags: shellexec skipifsilent unchecked; Description: "نمایش راهنمای شروع"
 
 [UninstallRun]
 ; stop the service FIRST (if it exists), then the console stack

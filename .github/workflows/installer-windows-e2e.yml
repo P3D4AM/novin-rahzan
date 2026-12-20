@@ -963,11 +963,19 @@ jobs:
             ForEach-Object { Write-Host "--- $($_.Name) (last 50 lines) ---"; Get-Content $_.FullName -Tail 50 -ErrorAction SilentlyContinue }
           Write-Host '--- hozorplus.xml (the winsw config) ---'
           Get-Content "$env:GITHUB_WORKSPACE\scripts\service\hozorplus.xml" -ErrorAction SilentlyContinue
-          Write-Host '--- daemon real dir: node_modules\node-windows\lib (exe/xml/wrapper logs live here) ---'
-          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib" -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String -Width 200
-          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib" -Filter *.log -ErrorAction SilentlyContinue |
-            ForEach-Object { Write-Host "--- $($_.Name) (last 60 lines) ---"; Get-Content $_.FullName -Tail 60 -ErrorAction SilentlyContinue }
-          Get-Content "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\hozorplus.xml" -ErrorAction SilentlyContinue
+          Write-Host '--- daemon real dir: node_modules\node-windows\lib\daemon (exe/xml/logs live HERE) ---'
+          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\daemon" -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String -Width 200
+          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\daemon" -Filter *.log -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "--- $($_.Name) (last 80 lines) ---"; Get-Content $_.FullName -Tail 80 -ErrorAction SilentlyContinue }
+          Write-Host '--- hozorplus.xml (winsw config) ---'
+          Get-Content "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\daemon\hozorplus.xml" -ErrorAction SilentlyContinue
+          Write-Host '--- try direct start + capture eventlog for 60s ---'
+          sc.exe start HozorPlus 2>&1 | Out-Host
+          Start-Sleep -Seconds 45
+          sc.exe query HozorPlus | Out-Host
+          Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-3)} -MaxEvents 40 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'HozorPlus|hozorplus' -or $_.ProviderName -match 'Service Control' } |
+            ForEach-Object { Write-Host "$($_.TimeCreated) [$($_.ProviderName)] $($_.Message.Substring(0,[Math]::Min(400,$_.Message.Length)))" }
           Write-Host '--- service PathName + binary presence ---'
           $svcInfo = Get-CimInstance Win32_Service -Filter "Name='HozorPlus'" -ErrorAction SilentlyContinue
           if ($svcInfo) {
