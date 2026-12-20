@@ -868,6 +868,26 @@ jobs:
           if ($p.ExitCode -ne 0) { Write-Error "INSTALL.bat exited $($p.ExitCode)"; exit 1 }
           exit 0
 
+      - name: PreSVC — dry-run the service entry AS THE SERVICE WOULD (diagnostic)
+        shell: powershell
+        run: |
+          # Run the exact command the WinSW service runs, as a normal child, and
+          # capture the first seconds of output. If THIS dies, the service death
+          # reason is in the entry/tree — visible immediately, no eventlog needed.
+          $env:HOZORPLUS_ROOT = $env:GITHUB_WORKSPACE
+          $p = Start-Process -FilePath "node" -ArgumentList "--harmony","node_modules\node-windows\lib\wrapper.js","--file","scripts\service\hozor-service-entry.js","--scriptoptions=","--log","HozorPlus wrapper","--grow","0.25","--wait","1","--maxrestarts","3","--abortonerror","n" -WorkingDirectory $env:GITHUB_WORKSPACE -PassThru -WindowStyle Hidden -RedirectStandardOutput "$env:RUNNER_TEMP\presvc-out.log" -RedirectStandardError "$env:RUNNER_TEMP\presvc-err.log"
+          Start-Sleep -Seconds 20
+          $alive = -not $p.HasExited
+          if ($alive) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          Write-Host "--- presvc-out.log (first 40 lines) ---"
+          Get-Content "$env:RUNNER_TEMP\presvc-out.log" -ErrorAction SilentlyContinue | Select-Object -First 40
+          Write-Host "--- presvc-err.log (first 40 lines) ---"
+          Get-Content "$env:RUNNER_TEMP\presvc-err.log" -ErrorAction SilentlyContinue | Select-Object -First 40
+          Write-Host "wrapper alive after 20s: $alive"
+          # the wrapper must survive; a dead wrapper = the entry is crashing
+          if (-not $alive) { Write-Error 'PRE-SVC dry run: the wrapper/entry died — see logs above'; exit 1 }
+          exit 0
+
       - name: SVC1 — install the service (tool) and query it via SCM
         shell: powershell
         run: |
@@ -930,6 +950,31 @@ jobs:
           }
           Write-Host 'SVC2 OK — SCM stop + start proven'
           exit 0
+      - name: Diagnose after SVC2 — dump service/WinSW/event logs
+        if: failure()
+        shell: powershell
+        run: |
+          Write-Host '=== logs\service (*.log — the stack log) ==='
+          Get-ChildItem "$env:GITHUB_WORKSPACE\logs\service" -File -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "--- $($_.Name) (last 50 lines) ---"; Get-Content $_.FullName -Tail 50 -ErrorAction SilentlyContinue }
+          Write-Host '=== daemon dir scripts\service (winsw exe/xml/out/err logs) ==='
+          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts\service" -File -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String -Width 200
+          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts\service" -Filter *.log -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Host "--- $($_.Name) (last 50 lines) ---"; Get-Content $_.FullName -Tail 50 -ErrorAction SilentlyContinue }
+          Write-Host '--- hozorplus.xml (the winsw config) ---'
+          Get-Content "$env:GITHUB_WORKSPACE\scripts\service\hozorplus.xml" -ErrorAction SilentlyContinue
+          Write-Host '=== Windows Event Log — System, last service errors ==='
+          Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2; StartTime=(Get-Date).AddMinutes(-15)} -MaxEvents 30 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'HozorPlus|winsw|hozorplus' -or $_.ProviderName -match 'Service Control' } |
+            ForEach-Object { Write-Host "$($_.TimeCreated) [$($_.ProviderName)] $($_.Message.Substring(0,[Math]::Min(400,$_.Message.Length)))" }
+          Write-Host '=== sc query + qc ==='
+          sc.exe query HozorPlus
+          sc.exe qc HozorPlus
+          Write-Host '=== node exe probe ==='
+          $nodeExe = (Get-CimInstance Win32_Service -Filter "Name='HozorPlus'").PathName
+          Write-Host "service PathName: $nodeExe"
+          exit 0
+
 
       - name: "SVC3 — single instance: console launcher defers while the service runs"
         shell: powershell

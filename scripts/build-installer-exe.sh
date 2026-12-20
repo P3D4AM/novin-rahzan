@@ -152,8 +152,13 @@ if [ -n "${ISCC:-}" ]; then
   ISCC_POSIX="$(cygpath -u "$ISCC" 2>/dev/null || echo "$ISCC")"
   if [ -x "$ISCC_POSIX" ]; then
     mkdir -p "$SRC_ROOT/download" "$SRC_ROOT/installer/stage-out"
-    # EXACTLY ONE .iss argument, properly quoted
-    "$ISCC_POSIX" "/DAppVersion=1.10.3" "$SRC_ROOT/installer/hozorplus.iss"
+    # EXACTLY ONE .iss argument, properly quoted.
+    # CRITICAL: git-bash/MSYS rewrites arguments that LOOK like absolute paths
+    # ("/DAppVersion=1.10.3" -> "D:/AppVersion=1.10.3"), which ISCC then sees
+    # as a SECOND script filename ("You may not specify more than one script
+    # filename"). Disable the conversion for this invocation.
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+      "$ISCC_POSIX" "/DAppVersion=1.10.3" "$SRC_ROOT/installer/hozorplus.iss"
     EXE_OUT="$SRC_ROOT/installer/stage-out/${NAME}.exe"
     if [ ! -s "$EXE_OUT" ]; then
       echo "FATAL: ISCC exited 0 but $EXE_OUT is missing/empty" >&2
