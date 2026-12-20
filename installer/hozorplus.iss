@@ -101,7 +101,7 @@ Name: "{autodesktop}\شروع حضور+"; Filename: "{app}\{#AppExeName}"; Worki
 ; 1) ALWAYS run the verified installer chain (npm/node check → packages →
 ;    prisma → backup-if-upgrade → migrations → build). Unattended (/VERYSILENT)
 ;    still runs it — the batch answers its prompts automatically there.
-Filename: "{cmd}"; Parameters: "/c """"{app}\INSTALL.bat"" /UNATTENDED"""; WorkingDir: "{app}"; Flags: runhidden postskipifdoesntexist; StatusMsg: "اجرای مراحل نصب (نصب بسته‌ها، آماده‌سازی دیتابیس، بیلد)… این مرحله چند دقیقه طول می‌کشد"
+Filename: "{cmd}"; Parameters: "/c """"{app}\INSTALL.bat"" /UNATTENDED"""; WorkingDir: "{app}"; Flags: runhidden skipifdoesntexist; StatusMsg: "اجرای مراحل نصب (نصب بسته‌ها، آماده‌سازی دیتابیس، بیلد)… این مرحله چند دقیقه طول می‌کشد"
 ; 2) the Windows service (optional task) — installed AFTER the app is built
 Filename: "{cmd}"; Parameters: "/c node ""{app}\scripts\service\hozor-service-tool.js"" install ""{app}"""; WorkingDir: "{app}"; Flags: runhidden; Tasks: service; StatusMsg: "نصب سرویس ویندوز…"; Check: ServiceTaskSelected
 ; 3) open the readme on first install (optional, user can skip)

@@ -26,6 +26,12 @@ const path = require('path')
 const fs = require('fs')
 
 const SERVICE_NAME = 'HozorPlus'
+// v1.10.3 fix (§2): node-windows registers the service under the KEY
+// '<id>' = name.replace(/[^\w]/g,'').toLowerCase()+'.exe' (the XML <id>);
+// 'HozorPlus' is only the DISPLAY name. sc.exe needs the KEY (Get-Service
+// matches display names, sc.exe does not — the tool's sc calls returned
+// 1060 "service does not exist" against a healthy install).
+const SERVICE_KEY = SERVICE_NAME.replace(/[^\w]/g, '').toLowerCase() + '.exe'
 
 function fail(msg) {
   console.error(`[hozor-service] ERROR: ${msg}`)
@@ -100,7 +106,7 @@ function main() {
   const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
   const q = (args) => execFileSync('sc.exe', args, { encoding: 'utf8', windowsHide: true })
   const stateOf = () => {
-    const out = q(['query', SERVICE_NAME])
+    const out = q(['query', SERVICE_KEY])
     const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(out)
     return m ? m[1] : 'UNKNOWN'
   }
@@ -109,7 +115,7 @@ function main() {
     let startType = null
     try {
       state = stateOf()
-      const qc = q(['qc', SERVICE_NAME])
+      const qc = q(['qc', SERVICE_KEY])
       const m = /START_TYPE\s+:\s+\d+\s+([A-Z_]+)/.exec(qc)
       startType = m ? m[1] : null // AUTO_START | DEMAND_START | DISABLED
     } catch { state = 'NOT_INSTALLED' }
@@ -120,8 +126,8 @@ function main() {
     // STARTUP TYPE only — this NEVER stops a running service (the mission
     // rule: pausing the service must not be confused with disabling autostart)
     try {
-      q(['config', SERVICE_NAME, 'start=', cmd === 'enable-autostart' ? 'auto' : 'demand'])
-      const qc = q(['qc', SERVICE_NAME])
+      q(['config', SERVICE_KEY, 'start=', cmd === 'enable-autostart' ? 'auto' : 'demand'])
+      const qc = q(['qc', SERVICE_KEY])
       const m = /START_TYPE\s+:\s+\d+\s+([A-Z_]+)/.exec(qc)
       done(`${cmd} done — startup type: ${m ? m[1] : 'UNKNOWN'}`)
     } catch (e) {
@@ -130,9 +136,9 @@ function main() {
     return
   }
   try {
-    if (cmd === 'start') q(['start', SERVICE_NAME])
-    if (cmd === 'stop') q(['stop', SERVICE_NAME])
-    if (cmd === 'restart') { try { q(['stop', SERVICE_NAME]) } catch { /* not running */ }; sleepSync(1500); q(['start', SERVICE_NAME]) }
+    if (cmd === 'start') q(['start', SERVICE_KEY])
+    if (cmd === 'stop') q(['stop', SERVICE_KEY])
+    if (cmd === 'restart') { try { q(['stop', SERVICE_KEY]) } catch { /* not running */ }; sleepSync(1500); q(['start', SERVICE_KEY]) }
     let state = 'UNKNOWN'
     for (let i = 0; i < 15; i++) {
       state = stateOf()

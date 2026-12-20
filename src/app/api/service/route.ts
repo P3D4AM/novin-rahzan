@@ -24,6 +24,11 @@ import { existsSync, readFileSync } from 'fs'
  */
 
 const SERVICE_NAME = 'HozorPlus'
+// v1.10.3 fix (§2): sc.exe addresses the service by its KEY (node-windows
+// id = '<name-lowered>.exe'), NOT the display name — 'HozorPlus' returned
+// 1060 against a healthy install (Get-Service matches display names; sc.exe
+// does not).
+const SERVICE_KEY = SERVICE_NAME.replace(/[^\w]/g, '').toLowerCase() + '.exe'
 const MAX_LOG_LINES = 40
 
 function serviceLogPaths(root: string): string[] {
@@ -53,7 +58,7 @@ function parseState(output: string): string {
 
 async function scQuery(): Promise<{ state: string; startType: string | null; raw: string }> {
   const raw = await new Promise<string>((resolve) => {
-    const child = spawn('sc.exe', ['query', SERVICE_NAME], { windowsHide: true })
+    const child = spawn('sc.exe', ['query', SERVICE_KEY], { windowsHide: true })
     let out = ''
     child.stdout.on('data', (d) => { out += d })
     child.stderr.on('data', (d) => { out += d })
@@ -67,7 +72,7 @@ async function scQuery(): Promise<{ state: string; startType: string | null; raw
 /** the REAL startup type from `sc qc` (AUTO_START | DEMAND_START | DISABLED). */
 async function scStartType(): Promise<string | null> {
   const raw = await new Promise<string>((resolve) => {
-    const child = spawn('sc.exe', ['qc', SERVICE_NAME], { windowsHide: true })
+    const child = spawn('sc.exe', ['qc', SERVICE_KEY], { windowsHide: true })
     let out = ''
     child.stdout.on('data', (d) => { out += d })
     child.stderr.on('data', (d) => { out += d })
@@ -138,17 +143,17 @@ export async function PUT(req: NextRequest) {
     if (action === 'enable-autostart' || action === 'disable-autostart') {
       // STARTUP TYPE only — sc config NEVER stops a running service (pausing
       // and disabling autostart are completely separate operations).
-      await scControl(['config', SERVICE_NAME, 'start=', action === 'enable-autostart' ? 'auto' : 'demand'])
+      await scControl(['config', SERVICE_KEY, 'start=', action === 'enable-autostart' ? 'auto' : 'demand'])
       return NextResponse.json({ ok: true, state, startType: await scStartType() })
     }
     if (action === 'start' && state === 'RUNNING') return NextResponse.json({ ok: true, state })
     if (action === 'stop' && state === 'STOPPED') return NextResponse.json({ ok: true, state })
     if (action === 'restart') {
-      if (state !== 'STOPPED') await scControl(['stop', SERVICE_NAME]).catch(() => {})
+      if (state !== 'STOPPED') await scControl(['stop', SERVICE_KEY]).catch(() => {})
       await new Promise((r) => setTimeout(r, 1500))
-      await scControl(['start', SERVICE_NAME])
+      await scControl(['start', SERVICE_KEY])
     } else {
-      await scControl([action, SERVICE_NAME])
+      await scControl([action, SERVICE_KEY])
     }
     // poll for the settled state (sc transitions asynchronously)
     let final = 'UNKNOWN'
