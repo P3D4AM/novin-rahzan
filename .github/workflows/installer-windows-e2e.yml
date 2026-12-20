@@ -949,6 +949,12 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          # the SCM KEY is 'hozorplus.exe' (verified via sc getkeyname);
+          # Get-Service matches the display name — normalize both up front.
+          $KEY = 'HozorPlus'
+          $gk = sc.exe getkeyname HozorPlus 2>$null
+          if ($gk -match 'Name\s*=\s*(\S+)') { $KEY = $Matches[1] }
+          Write-Host "SCM key resolved: $KEY"
           # wait for RUNNING (install starts it)
           $deadline = (Get-Date).AddSeconds(120)
           while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }

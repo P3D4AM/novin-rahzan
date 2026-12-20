@@ -29,7 +29,10 @@ const SERVICE_NAME = 'HozorPlus'
 // that exact name (the earlier '.exe' key hypothesis was disproven by the
 // install eventlog: "Service Name: HozorPlus"). Kept as a named constant so
 // the single source of truth stays obvious.
-const SERVICE_KEY = SERVICE_NAME
+// VERIFIED via `sc.exe getkeyname HozorPlus` on the runner: the SCM KEY is
+// 'hozorplus.exe' (the WinSW XML <id>); 'HozorPlus' is only the display name
+// that Get-Service matches. Raw sc.exe calls MUST use the key.
+const SERVICE_KEY = SERVICE_NAME.replace(/[^\w]/g, '').toLowerCase() + '.exe'
 const MAX_LOG_LINES = 40
 
 function serviceLogPaths(root: string): string[] {

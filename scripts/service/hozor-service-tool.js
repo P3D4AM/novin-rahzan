@@ -34,7 +34,12 @@ const SERVICE_NAME = 'HozorPlus'
 // <id>), which does NOT match the registered name, so the service never
 // actually starts after install. Every control path here uses the REAL
 // SCM name via sc.exe / NET START explicitly.
-const SERVICE_KEY = SERVICE_NAME
+// VERIFIED on the real runner via `sc.exe getkeyname HozorPlus`:
+// Name = hozorplus.exe — the SCM KEY is the XML <id> ('<name>.exe'), while
+// 'HozorPlus' is the DISPLAY name (Get-Service matches it; raw sc.exe does
+// NOT). The diagnostics' direct `sc start hozorplus.exe` reached RUNNING,
+// proving both the key and the service itself are correct.
+const SERVICE_KEY = SERVICE_NAME.replace(/[^\w]/g, '').toLowerCase() + '.exe'
 
 function fail(msg) {
   console.error(`[hozor-service] ERROR: ${msg}`)
