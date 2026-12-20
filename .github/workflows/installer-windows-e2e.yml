@@ -878,7 +878,24 @@ jobs:
           $p = Start-Process -FilePath "node" -ArgumentList "--harmony","node_modules\node-windows\lib\wrapper.js","--file","scripts\service\hozor-service-entry.js","--scriptoptions=","--log","HozorPlus wrapper","--grow","0.25","--wait","1","--maxrestarts","3","--abortonerror","n" -WorkingDirectory $env:GITHUB_WORKSPACE -PassThru -WindowStyle Hidden -RedirectStandardOutput "$env:RUNNER_TEMP\presvc-out.log" -RedirectStandardError "$env:RUNNER_TEMP\presvc-err.log"
           Start-Sleep -Seconds 20
           $alive = -not $p.HasExited
-          if ($alive) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          if ($alive) {
+            # kill the ENTIRE tree (wrapper -> entry -> web/realtime children):
+            # Stop-Process on the parent alone orphans the node children which
+            # keep ports 3000/3003/5005 bound and break the NEXT service start.
+            Write-Host 'killing the PreSVC process tree...'
+            & taskkill /PID $p.Id /T /F 2>&1 | Out-Host
+          }
+          # belt and suspenders: anything still holding the app ports dies too
+          foreach ($port in 3000,3003,5005) {
+            $conns = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+            foreach ($c in $conns) {
+              $proc = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
+              if ($proc -and $proc.ProcessName -match 'node') {
+                Write-Host "killing orphan $($proc.ProcessName) pid $($proc.Id) on port $port"
+                & taskkill /PID $proc.Id /T /F 2>&1 | Out-Host
+              }
+            }
+          }
           Write-Host "--- presvc-out.log (first 40 lines) ---"
           Get-Content "$env:RUNNER_TEMP\presvc-out.log" -ErrorAction SilentlyContinue | Select-Object -First 40
           Write-Host "--- presvc-err.log (first 40 lines) ---"
@@ -928,14 +945,26 @@ jobs:
           sc.exe qc HozorPlus
           exit 0
 
-      - name: SVC2 — SCM STOP then START of the real service
+      - name: SVC2 — SCM STOP then START of the real service (with HTTP proof)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           # wait for RUNNING (install starts it)
           $deadline = (Get-Date).AddSeconds(120)
           while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
-          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'service did not reach RUNNING'; exit 1 }
+          if ((Get-Service HozorPlus).Status -ne 'Running') {
+            Write-Host '--- service stack log tail (why it died) ---'
+            Get-ChildItem "$env:GITHUB_WORKSPACE\logs\service" -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Tail 40 }
+            Write-Error 'service did not reach RUNNING'; exit 1
+          }
+          Write-Host 'SVC2a: service is RUNNING via SCM'
+          # HTTP proof: the web server inside the service must answer
+          $httpOk = $false
+          foreach ($i in 1..30) {
+            try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/api/auth' -UseBasicParsing -TimeoutSec 4; if ($r.StatusCode -eq 200) { $httpOk = $true; break } } catch { Start-Sleep 2 }
+          }
+          if (-not $httpOk) { Write-Error 'service RUNNING but the web server never answered HTTP 200 on :3000'; exit 1 }
+          Write-Host 'SVC2b: HTTP 200 from the service web server (:3000)'
           Stop-Service HozorPlus -Force
           $deadline = (Get-Date).AddSeconds(90)
           while ((Get-Service HozorPlus).Status -ne 'Stopped' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
@@ -963,16 +992,21 @@ jobs:
             ForEach-Object { Write-Host "--- $($_.Name) (last 50 lines) ---"; Get-Content $_.FullName -Tail 50 -ErrorAction SilentlyContinue }
           Write-Host '--- hozorplus.xml (the winsw config) ---'
           Get-Content "$env:GITHUB_WORKSPACE\scripts\service\hozorplus.xml" -ErrorAction SilentlyContinue
-          Write-Host '--- daemon real dir: node_modules\node-windows\lib\daemon (exe/xml/logs live HERE) ---'
-          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\daemon" -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String -Width 200
-          Get-ChildItem "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\daemon" -Filter *.log -ErrorAction SilentlyContinue |
+          Write-Host '--- daemon real dir: scripts\service\daemon (exe/xml/logs live HERE — proven by the install eventlog) ---'
+          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts\service\daemon" -ErrorAction SilentlyContinue | Select-Object Name,Length | Format-Table | Out-String -Width 200
+          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts\service\daemon" -Filter *.log -ErrorAction SilentlyContinue |
             ForEach-Object { Write-Host "--- $($_.Name) (last 80 lines) ---"; Get-Content $_.FullName -Tail 80 -ErrorAction SilentlyContinue }
           Write-Host '--- hozorplus.xml (winsw config) ---'
-          Get-Content "$env:GITHUB_WORKSPACE\node_modules\node-windows\lib\daemon\hozorplus.xml" -ErrorAction SilentlyContinue
+          Get-Content "$env:GITHUB_WORKSPACE\scripts\service\daemon\hozorplus.xml" -ErrorAction SilentlyContinue
+          Write-Host '--- real SCM key resolution ---'
+          sc.exe getkeyname HozorPlus 2>&1 | Out-Host
+          $realKey = (sc.exe getkeyname HozorPlus 2>$null | Select-String -Pattern 'Name\s*=\s*(\S+)').Matches.Groups[1].Value
+          if (-not $realKey) { $realKey = 'HozorPlus' }
+          Write-Host "resolved real SCM service name: $realKey"
           Write-Host '--- try direct start + capture eventlog for 60s ---'
-          sc.exe start HozorPlus 2>&1 | Out-Host
+          sc.exe start $realKey 2>&1 | Out-Host
           Start-Sleep -Seconds 45
-          sc.exe query HozorPlus | Out-Host
+          sc.exe query $realKey | Out-Host
           Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-3)} -MaxEvents 40 -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'HozorPlus|hozorplus' -or $_.ProviderName -match 'Service Control' } |
             ForEach-Object { Write-Host "$($_.TimeCreated) [$($_.ProviderName)] $($_.Message.Substring(0,[Math]::Min(400,$_.Message.Length)))" }

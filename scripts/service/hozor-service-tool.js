@@ -26,12 +26,15 @@ const path = require('path')
 const fs = require('fs')
 
 const SERVICE_NAME = 'HozorPlus'
-// v1.10.3 fix (§2): node-windows registers the service under the KEY
-// '<id>' = name.replace(/[^\w]/g,'').toLowerCase()+'.exe' (the XML <id>);
-// 'HozorPlus' is only the DISPLAY name. sc.exe needs the KEY (Get-Service
-// matches display names, sc.exe does not — the tool's sc calls returned
-// 1060 "service does not exist" against a healthy install).
-const SERVICE_KEY = SERVICE_NAME.replace(/[^\w]/g, '').toLowerCase() + '.exe'
+// v1.10.3 fix (§2, verified on a real Windows runner): WinSW registers the
+// service in SCM under the <name> element = 'HozorPlus' (the install
+// eventlog shows "Service Name: HozorPlus", binary
+// scripts\service\daemon\hozorplus.exe). node-windows' INTERNAL
+// svc.start() is still broken — it runs NET START "HozorPlus.exe" (the
+// <id>), which does NOT match the registered name, so the service never
+// actually starts after install. Every control path here uses the REAL
+// SCM name via sc.exe / NET START explicitly.
+const SERVICE_KEY = SERVICE_NAME
 
 function fail(msg) {
   console.error(`[hozor-service] ERROR: ${msg}`)
@@ -83,8 +86,36 @@ function main() {
       fail('the app is not built yet (.next/standalone/server.js missing) — run the installer/build first')
     }
     svc.on('install', () => {
-      svc.start()
-      done(`service installed and started (${SERVICE_NAME})`)
+      // node-windows' own start() is broken for this registration (NET START
+      // "<id>.exe" ≠ the registered name) — start via sc.exe with the REAL
+      // SCM name, then WAIT for RUNNING (the wrapper needs a few seconds to
+      // spawn the stack). Never report success on a service that never ran.
+      const { execFileSync } = require('child_process')
+      const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+      try {
+        execFileSync('sc.exe', ['start', SERVICE_NAME], { encoding: 'utf8', windowsHide: true })
+      } catch (e) {
+        // "already running" is fine; anything else is fatal
+        const out = String((e.stdout || '') + (e.stderr || '') + (e.message || ''))
+        if (!/1062|already|running/i.test(out)) {
+          fail(`sc start after install failed: ${out.trim().split('\n')[0]}`)
+        }
+      }
+      // wait for RUNNING (up to 60s — the stack boots node, realtime, web)
+      let state = 'UNKNOWN'
+      for (let i = 0; i < 30; i++) {
+        sleepSync(2000)
+        try {
+          const q = execFileSync('sc.exe', ['query', SERVICE_NAME], { encoding: 'utf8', windowsHide: true })
+          const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(q)
+          if (m) state = m[1]
+        } catch { /* keep polling */ }
+        if (state === 'RUNNING') break
+      }
+      if (state !== 'RUNNING') {
+        fail(`service installed but never reached RUNNING (state=${state}) — see logs/service and the Windows eventlog`)
+      }
+      done(`service installed, started and RUNNING (${SERVICE_NAME})`)
     })
     svc.on('alreadyinstalled', () => fail('the service is already installed — uninstall first (or use restart)'))
     svc.on('error', (e) => fail(`service install failed: ${e && e.message ? e.message : e}`))

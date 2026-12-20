@@ -24,11 +24,12 @@ import { existsSync, readFileSync } from 'fs'
  */
 
 const SERVICE_NAME = 'HozorPlus'
-// v1.10.3 fix (§2): sc.exe addresses the service by its KEY (node-windows
-// id = '<name-lowered>.exe'), NOT the display name — 'HozorPlus' returned
-// 1060 against a healthy install (Get-Service matches display names; sc.exe
-// does not).
-const SERVICE_KEY = SERVICE_NAME.replace(/[^\w]/g, '').toLowerCase() + '.exe'
+// v1.10.3 fix (§2, verified on a real Windows runner): WinSW registers the
+// service in SCM under the <name> element = 'HozorPlus' — sc.exe works with
+// that exact name (the earlier '.exe' key hypothesis was disproven by the
+// install eventlog: "Service Name: HozorPlus"). Kept as a named constant so
+// the single source of truth stays obvious.
+const SERVICE_KEY = SERVICE_NAME
 const MAX_LOG_LINES = 40
 
 function serviceLogPaths(root: string): string[] {

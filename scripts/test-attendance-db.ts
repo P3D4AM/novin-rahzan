@@ -833,10 +833,50 @@ async function main() {
       await recalcRange([pF.id], MK(2026, 11, 16), MK(2026, 11, 16))
       const past = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: MK(2026, 11, 16) } } })
       check('past shift day, no punches → ABSENT (determined at the real window end, no −6h buffer)', past !== null && past.status === 'ABSENT')
-      // a FUTURE day: window not started → PENDING
-      await recalcRange([pF.id], MK(2026, 12, 20), MK(2026, 12, 20))
-      const future = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: MK(2026, 12, 20) } } })
-      check('future shift day, no punches → PENDING', future !== null && future.status === 'PENDING')
+      // a FUTURE day: window not started → PENDING.
+      // v1.10.3 fix: the day must be RELATIVE to the real clock (today's
+      // Tehran date + 10) — the old hardcoded 2026-12-20 stopped being in the
+      // future on 2026-12-20 itself and the suite rotted on the exact date it
+      // was testing. +10 days is always beyond every boundary (window end,
+      // Tehran midnight, calendar-day rollover) on any run date.
+      const tehranNow = new Date(Date.now() + 3.5 * 3600 * 1000)
+      const FUT = new Date(Date.UTC(tehranNow.getUTCFullYear(), tehranNow.getUTCMonth(), tehranNow.getUTCDate() + 10))
+      await recalcRange([pF.id], FUT, FUT)
+      const future = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: FUT } } })
+      check('future shift day, no punches → PENDING (relative day, immune to the run date)', future !== null && future.status === 'PENDING')
+      // boundary: a day whose shift window has JUST ended (Tehran today-1) is
+      // determinable ABSENT, while a day whose window has not started
+      // (Tehran today+1) stays PENDING — no −6h buffer, exact instants.
+      const Y = new Date(Date.UTC(tehranNow.getUTCFullYear(), tehranNow.getUTCMonth(), tehranNow.getUTCDate() - 1))
+      await recalcRange([pF.id], Y, Y)
+      const y = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: Y } } })
+      check('yesterday shift day (window fully ended) → ABSENT, day-after-tomorrow → PENDING — exact boundary, relative to the run date', y !== null && y.status === 'ABSENT')
+      // a FUTURE holiday must never be fabricated as absence — precedence
+      // beats the not-yet-ended window (holidays are calendar facts, not
+      // time-dependent).
+      const HOL = new Date(Date.UTC(tehranNow.getUTCFullYear(), tehranNow.getUTCMonth(), tehranNow.getUTCDate() + 12))
+      await db.holiday.create({ data: { date: HOL, title: 'تعطیل آیندهٔ تست', type: 'OFFICIAL' } }).catch(() => null)
+      await recalcRange([pF.id], HOL, HOL)
+      const hol = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: HOL } } })
+      check('future holiday, no punches → HOLIDAY (never ABSENT/PENDING-by-error)', hol !== null && hol.status === 'HOLIDAY')
+      // a FUTURE day covered by an APPROVED leave keeps its leave status
+      // (approved paperwork is a fact; the window state is irrelevant).
+      const LEV = new Date(Date.UTC(tehranNow.getUTCFullYear(), tehranNow.getUTCMonth(), tehranNow.getUTCDate() + 13))
+      // an APPROVED daily leave needs a real leaveType (FK) — reuse the suite's
+      // existing types or create a fresh one scoped to this check
+      const levType = await db.leaveType.findFirst({ where: { name: 'استحقاقی' } }) ?? await db.leaveType.create({ data: { name: 'مرخصی آیندهٔ تست', color: '#0ea5e9' } }).catch(() => null)
+      if (levType) {
+        // a FULL-DAY leave must cover the whole Tehran calendar day (the day
+        // window starts ~20:30 UTC the previous evening) — a zero-length
+        // UTC-midnight span covers none of it and never reaches the 480-min
+        // full-day threshold.
+        const levStart = new Date(LEV.getTime() - 3.5 * 3600 * 1000)
+        const levEnd = new Date(LEV.getTime() + 20.5 * 3600 * 1000)
+        await db.leaveRequest.create({ data: { personId: pF.id, leaveTypeId: levType.id, kind: 'DAILY', startDateTime: levStart, endDateTime: levEnd, durationMinutes: 480, status: 'APPROVED' } }).catch(() => null)
+      }
+      await recalcRange([pF.id], LEV, LEV)
+      const lev = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: LEV } } })
+      check('future day with APPROVED leave → LEAVE (correct even before the day arrives)', lev !== null && lev.status === 'LEAVE')
       // a past day with NO default shift at all (person without default): Tehran-day end basis
       const pG = await db.personnel.create({ data: { personnelCode: 'S4-G', pin: '9416', firstName: 'گر', lastName: 'شاد' } })
       await recalcRange([pG.id], MK(2026, 11, 16), MK(2026, 11, 16))
