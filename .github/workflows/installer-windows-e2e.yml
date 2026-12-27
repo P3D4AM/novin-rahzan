@@ -606,7 +606,11 @@ jobs:
         run: |
           # the runner's checkout is a SHALLOW single-sha clone — the stage
           # script's pushed-SHA guard needs the branch refs, fetch them first
-          git fetch origin develop main --depth=1 || true
+          # full history, NOT --depth=1: a depth-1 fetch of a MOVED develop
+          # has no ancestry link to this SHA and the pushed-SHA guard then
+          # refuses a legitimate build (observed: REFUSING ... while a newer
+          # push landed mid-run). Unshallow keeps containment verifiable.
+          git fetch --unshallow origin || true
           bash scripts/build-installer-exe.sh "$(git rev-parse HEAD)"
           # the stage-only mode is enough here; ISCC compiles from installer/stage
 
@@ -826,7 +830,11 @@ jobs:
       - name: Build the NEW EXE from THIS develop SHA
         shell: bash
         run: |
-          git fetch origin develop main --depth=1 || true
+          # full history, NOT --depth=1: a depth-1 fetch of a MOVED develop
+          # has no ancestry link to this SHA and the pushed-SHA guard then
+          # refuses a legitimate build (observed: REFUSING ... while a newer
+          # push landed mid-run). Unshallow keeps containment verifiable.
+          git fetch --unshallow origin || true
           bash scripts/build-installer-exe.sh "$(git rev-parse HEAD)" | tail -4
           ls -la installer/stage-out/
 
@@ -1092,7 +1100,12 @@ jobs:
           if ((Get-Service HozorPlus).Status -ne 'Running') { Start-Service HozorPlus }
           $out = cmd /c "node scripts\start-windows.js 2>&1"
           Write-Host $out
-          if ($out -notmatch 'ALREADY RUNNING') { Write-Error 'console launcher did NOT defer to the running service'; exit 1 }
+          # NB: $out is an ARRAY of lines — `-notmatch` on an array FILTERS
+          # (returns the non-matching lines, e.g. the ==== banner) and a
+          # non-empty array is truthy. Join to a scalar FIRST (this exact bug
+          # reported a working defer as a failure).
+          $outText = ($out -join "`n")
+          if ($outText -notmatch 'ALREADY RUNNING') { Write-Error 'console launcher did NOT defer to the running service'; exit 1 }
           # exactly ONE web server listening on :3000 (no duplicate stack)
           $conn = Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue
           $owners = $conn | Select-Object -ExpandProperty OwningProcess -Unique
