@@ -207,7 +207,10 @@ if (-not $iscc) {
 }
 if (-not $iscc) { $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source }
 if (-not $iscc) { throw "ISCC.exe not found (choco install innosetup)" }
-& $iscc (Join-Path $Root 'installer\offline.iss') "/DAppVersion=$Version" "/DStageDir=$Stage" "/O$OutDir" "/F$ExeName" 2>&1 | Select-Object -Last 4 | Out-Host
+# NB: Inno's /F (OutputBaseFilename override) takes the name WITHOUT the
+# extension — ISCC appends .exe itself (/F$name.exe produced name.exe.exe).
+$ExeBase = "HozorPlus-v$Version-Windows-Offline-Setup"
+& $iscc (Join-Path $Root 'installer\offline.iss') "/DAppVersion=$Version" "/DStageDir=$Stage" "/O$OutDir" "/F$ExeBase" 2>&1 | Select-Object -Last 4 | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 $exe = Join-Path $OutDir $ExeName
 if (-not (Test-Path $exe)) { throw "exe not produced at $exe" }
