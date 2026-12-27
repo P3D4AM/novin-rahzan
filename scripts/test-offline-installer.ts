@@ -57,7 +57,8 @@ if (cjs) {
   while ((m = localIWR.exec(code)) !== null) if (!/127\.0\.0\.1|localhost/.test(m[0])) iwrOk = false
   check('Invoke-WebRequest is used ONLY against loopback', iwrOk)
   check('install-offline.cjs uses process.execPath (the bundled runtime)', code.includes('process.execPath'))
-  check('install-offline.cjs backs up before an upgrade', /db-admin\.cjs.*backup/.test(code.replace(/\n/g, ' ')))
+  // the backup runs through the DB_ADMIN_CJS helper with the 'backup' arg
+  check('install-offline.cjs backs up before an upgrade', /DB_ADMIN_CJS, 'backup'/.test(code))
   check('install-offline.cjs refuses an unknown DB state', /DB_STATE|is an ERROR state/.test(code))
 }
 
