@@ -1140,7 +1140,10 @@ jobs:
           Write-Host 'SVC3c OK — console-first: service deferred, still 1 listener, no double scheduler'
           # cleanup: kill the console TREE (leaves a stale lock — taken over
           # atomically by the next service start) and bring the service back
-          & taskkill /PID $p2.Id /T /F 2>&1 | Out-Host
+          # cmd swallows taskkill's stderr ("process not found" when the tree
+          # already exited) — under PS 5.1 + EAP=Stop the bare 2>&1 redirect
+          # turned it into a terminating NativeCommandError
+          cmd /c "taskkill /PID $p2.Id /T /F 2>nul & exit 0" | Out-Host
           Start-Sleep 2
           Start-Service HozorPlus
           $deadline = (Get-Date).AddSeconds(120)

@@ -119,7 +119,7 @@ jobs:
           netsh advfirewall set allprofiles logging droppedconnections=yes | Out-Null
           netsh advfirewall set allprofiles logging maxfilesize=4096 | Out-Null
           Write-Host '--- installing (VERYSILENT, path WITH a space) ---'
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$app" -Wait -PassThru
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$app`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Write-Error "offline install exited $($p.ExitCode)"; exit 1 }
           Write-Host "offline install finished with exit 0 into '$app'"
           exit 0
@@ -323,7 +323,7 @@ jobs:
           $log = "$env:TEMP\ozp-upg-pfirewall.log"
           netsh advfirewall set allprofiles logging filename="$log" | Out-Null
           netsh advfirewall set allprofiles logging droppedconnections=yes | Out-Null
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$root" -Wait -PassThru
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=`"$root`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Write-Error "offline upgrade exited $($p.ExitCode)"; exit 1 }
           Write-Host "offline upgrade installed over $root"
           exit 0
