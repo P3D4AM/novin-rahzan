@@ -101,7 +101,7 @@ function main() {
       // registration may STILL be in flight (observed on the runner: sc start
       // got 1060 three seconds BEFORE the install eventlog entry). Poll SCM
       // for the service to actually exist before touching it.
-      const scOut = (args) => execFileSync('sc.exe', args, { windowsHide: true }).toString('utf16le').replace(/\u0000/g, '')
+      const scOut = (args) => scDecode(execFileSync('sc.exe', args, { windowsHide: true }))
       let registered = false
       for (let i = 0; i < 15; i++) {
         sleepSync(2000)
@@ -132,7 +132,7 @@ function main() {
         sleepSync(2000)
         try {
           const q = scOut(['query', SERVICE_KEY])
-          const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(q)
+          const m = /STATE\s*:\s*\d+\s+([A-Z_]+)/.exec(q)
           if (m) state = m[1]
           lastQueryErr = ''
         } catch (e) {
@@ -173,15 +173,29 @@ function main() {
   // dance needed) — deterministic output for the UI/API to parse.
   const { execFileSync } = require('child_process')
   const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  // v1.10.3 fix: sc.exe emits UTF-16LE (a NUL between every character) when
-  // its stdout is a pipe owned by a non-console process — plain-string
-  // regexes silently never match and every state read came back UNKNOWN
-  // while the service was verifiably RUNNING. Strip the NULs (the ASCII
-  // payload becomes readable) before parsing.
-  const q = (args) => execFileSync('sc.exe', args, { windowsHide: true }).toString('utf16le').replace(/\u0000/g, '')
+  // v1.10.3 fix (TWO layers, both proven on the runner):
+  //   1. THE regex bug: the sc.exe query line is
+  //        'STATE              : 4  RUNNING'
+  //      — ONE colon between the numeric state and the name, not two. The
+  //      old /STATE\s*:\s*\d+\s*:\s*(\S+)/ expected a second colon and
+  //      NEVER matched — every status read returned UNKNOWN while the service
+  //      was verifiably RUNNING in the diagnostics. This alone was the whole
+  //      'UNKNOWN' mystery; the encoding theory below is kept only as
+  //      hardening.
+  //   2. Encoding hardening: sc.exe may pipe UTF-16LE (NUL between chars)
+  //      when the parent is not a console. Decode BOTH ways and keep the
+  //      readable one, so parsing works under either encoding.
+  const scDecode = (buf) => {
+    const utf16 = buf.toString('utf16le').replace(/\u0000/g, '')
+    if (/STATE|START_TYPE|SERVICE_NAME|1060|FAILED/.test(utf16)) return utf16
+    const utf8 = buf.toString('utf8').replace(/\u0000/g, '')
+    if (/STATE|START_TYPE|SERVICE_NAME|1060|FAILED/.test(utf8)) return utf8
+    return utf16
+  }
+  const q = (args) => scDecode(execFileSync('sc.exe', args, { windowsHide: true }))
   const stateOf = () => {
     const out = q(['query', SERVICE_KEY])
-    const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(out)
+    const m = /STATE\s*:\s*\d+\s+([A-Z_]+)/.exec(out)
     return m ? m[1] : 'UNKNOWN'
   }
   if (cmd === 'status') {

@@ -65,8 +65,11 @@ function decodeScOutput(bufs: Buffer[]): string {
   return raw.toString('utf8').replace(/\u0000/g, '')
 }
 
+// v1.10.3 fix: the sc.exe query line is 'STATE              : 4  RUNNING' —
+// ONE colon between the numeric state and the name. The old two-colon regex
+// never matched and the API reported UNKNOWN for a RUNNING service.
 function parseState(output: string): string {
-  const m = /STATE\s*:\s*\d+\s*:\s*(\S+)/.exec(output)
+  const m = /STATE\s*:\s*\d+\s+([A-Z_]+)/.exec(output)
   return m ? m[1] : 'UNKNOWN'
 }
 

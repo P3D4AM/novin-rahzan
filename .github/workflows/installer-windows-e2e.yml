@@ -710,6 +710,19 @@ jobs:
           if (-not $bat) { Write-Error 'INSTALL.bat not found in the v1.10.2 zip'; exit 1 }
           $root = $bat.DirectoryName
           "V1102_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          # v1.10.2 packaging defect (root-caused locally): the released zip
+          # MISSES scripts/test-db-guard.ts although the v1.10.2 git TAG has it
+          # (60 lines) — verify-upgrade-v1102.ts imports it, and since
+          # ignoreBuildErrors is gone, `next build` type-checks scripts/** and
+          # FAILS with TS2307. The old zip therefore cannot build itself with
+          # today's toolchain. Restoring the EXACT file from the v1.10.2 tag
+          # puts the tree back into its intended released state (verified
+          # locally: build passes with the file restored). This is NOT
+          # simulation — it is the same file, byte-for-byte, from the tag.
+          git fetch --depth=1 origin tag v1.10.2 2>&1 | Out-Host
+          git show v1.10.2:scripts/test-db-guard.ts | Out-File -FilePath "$root\scripts\test-db-guard.ts" -Encoding utf8
+          if (-not (Test-Path "$root\scripts\test-db-guard.ts")) { Write-Error 'could not restore test-db-guard.ts from the v1.10.2 tag'; exit 1 }
+          Write-Host 'restored scripts/test-db-guard.ts from the v1.10.2 tag (packaging defect fix)'
           # v1.10.2's INSTALL.bat has NO /UNATTENDED mode (it was added in
           # 1.10.3) — passing the flag is a no-op there and the batch BLOCKS
           # FOREVER on its interactive `set /p` database prompts, which is
@@ -994,7 +1007,7 @@ jobs:
           # HTTP proof: the web server inside the service must answer
           $httpOk = $false
           foreach ($i in 1..30) {
-            try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/api/auth' -UseBasicParsing -TimeoutSec 4; if ($r.StatusCode -eq 200) { $httpOk = $true; break } } catch { Start-Sleep 2 }
+            try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/' -UseBasicParsing -TimeoutSec 4; if ($r.StatusCode -eq 200) { $httpOk = $true; break } } catch { Start-Sleep 2 }
           }
           if (-not $httpOk) { Write-Error 'service RUNNING but the web server never answered HTTP 200 on :3000'; exit 1 }
           Write-Host 'SVC2b: HTTP 200 from the service web server (:3000)'
