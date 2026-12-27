@@ -50,7 +50,9 @@ async function main() {
   }
 
   console.log('— service entry: single-instance lock (real process) —')
-  const lockPath = require('./service/single-instance.cjs').LOCK_PATH
+  // keep in sync with scripts/service/single-instance.cjs (the app-root
+  // lock — importing the .cjs from TS is forbidden by no-require-imports)
+  const lockPath = path.join(__dirname, '..', '.hozorplus-service.lock')
   // a LIVE holder: this very process
   writeFileSync(lockPath, String(process.pid))
   const entry = run('node', [path.join(root, 'scripts/service/hozor-service-entry.js')])
