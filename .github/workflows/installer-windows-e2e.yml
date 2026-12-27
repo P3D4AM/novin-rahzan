@@ -719,7 +719,10 @@ jobs:
           # puts the tree back into its intended released state (verified
           # locally: build passes with the file restored). This is NOT
           # simulation — it is the same file, byte-for-byte, from the tag.
-          git fetch --depth=1 origin tag v1.10.2 2>&1 | Out-Host
+          # (no `2>&1` here: under EAP=Stop PS 5.1 promotes git's stderr
+          # progress into a terminating RemoteException)
+          git fetch -q --depth=1 origin tag v1.10.2
+          if ($LASTEXITCODE -ne 0) { Write-Error 'git fetch of tag v1.10.2 failed'; exit 1 }
           git show v1.10.2:scripts/test-db-guard.ts | Out-File -FilePath "$root\scripts\test-db-guard.ts" -Encoding utf8
           if (-not (Test-Path "$root\scripts\test-db-guard.ts")) { Write-Error 'could not restore test-db-guard.ts from the v1.10.2 tag'; exit 1 }
           Write-Host 'restored scripts/test-db-guard.ts from the v1.10.2 tag (packaging defect fix)'
@@ -745,8 +748,8 @@ jobs:
             & taskkill /PID $p.Id /T /F 2>&1 | Out-Host
             Write-Error 'v1.10.2 INSTALL.bat did not finish within 40 minutes (hung on a prompt?)'; exit 1
           }
-          Write-Host '--- v1.10.2 INSTALL.bat output (last 60 lines) ---'
-          Get-Content $outLog -Tail 60 -ErrorAction SilentlyContinue | Out-Host
+          Write-Host '--- v1.10.2 INSTALL.bat output (last 120 lines) ---'
+          Get-Content $outLog -Tail 120 -ErrorAction SilentlyContinue | Out-Host
           if ($p.ExitCode -ne 0) {
             $code = $p.ExitCode
             Write-Error ("v1.10.2 INSTALL.bat exited " + $code + " - see the output above")
@@ -992,8 +995,11 @@ jobs:
           # the SCM KEY is 'hozorplus.exe' (verified via sc getkeyname);
           # Get-Service matches the display name — normalize both up front.
           $KEY = 'HozorPlus'
-          $gk = sc.exe getkeyname HozorPlus 2>$null
-          if ($gk -match 'Name\s*=\s*(\S+)') { $KEY = $Matches[1] }
+          # NB: `-match` on an ARRAY (sc.exe returns multiple lines) never
+          # populates $Matches — $Matches[1] then threw NullArray under
+          # EAP=Stop and killed SVC2 instantly. Select-String instead.
+          $gkLine = sc.exe getkeyname HozorPlus 2>$null | Select-String -Pattern 'Name\s*=\s*(\S+)'
+          if ($gkLine) { $KEY = $gkLine.Matches[0].Groups[1].Value }
           Write-Host "SCM key resolved: $KEY"
           # wait for RUNNING (install starts it)
           $deadline = (Get-Date).AddSeconds(120)
