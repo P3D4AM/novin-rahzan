@@ -86,6 +86,28 @@ function main() {
 
   const done = (msg) => { console.log(`[hozor-service] ${msg}`); process.exit(0) }
 
+  // v1.10.3 fix (TWO layers, both proven on the runner):
+  //   1. THE regex bug: the sc.exe query line is
+  //        'STATE              : 4  RUNNING'
+  //      — ONE colon between the numeric state and the name, not two. The
+  //      old two-colon regex NEVER matched — every status read returned
+  //      UNKNOWN while the service was verifiably RUNNING. This alone was
+  //      the whole 'UNKNOWN' mystery; the encoding layer below is kept only
+  //      as hardening.
+  //   2. Encoding hardening: sc.exe may pipe UTF-16LE (NUL between chars)
+  //      when the parent is not a console. Decode BOTH ways and keep the
+  //      readable one, so parsing works under either encoding.
+  // NOTE: defined BEFORE the cmd branches — the install/uninstall branches
+  // return early, and their ASYNC callbacks would otherwise hit an
+  // uninitialized (TDZ) binding below.
+  const scDecode = (buf) => {
+    const utf16 = buf.toString('utf16le').replace(/\u0000/g, '')
+    if (/STATE|START_TYPE|SERVICE_NAME|1060|FAILED/.test(utf16)) return utf16
+    const utf8 = buf.toString('utf8').replace(/\u0000/g, '')
+    if (/STATE|START_TYPE|SERVICE_NAME|1060|FAILED/.test(utf8)) return utf8
+    return utf16
+  }
+
   if (cmd === 'install') {
     if (!fs.existsSync(path.join(root, '.next', 'standalone', 'server.js'))) {
       fail('the app is not built yet (.next/standalone/server.js missing) — run the installer/build first')
@@ -173,25 +195,6 @@ function main() {
   // dance needed) — deterministic output for the UI/API to parse.
   const { execFileSync } = require('child_process')
   const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-  // v1.10.3 fix (TWO layers, both proven on the runner):
-  //   1. THE regex bug: the sc.exe query line is
-  //        'STATE              : 4  RUNNING'
-  //      — ONE colon between the numeric state and the name, not two. The
-  //      old /STATE\s*:\s*\d+\s*:\s*(\S+)/ expected a second colon and
-  //      NEVER matched — every status read returned UNKNOWN while the service
-  //      was verifiably RUNNING in the diagnostics. This alone was the whole
-  //      'UNKNOWN' mystery; the encoding theory below is kept only as
-  //      hardening.
-  //   2. Encoding hardening: sc.exe may pipe UTF-16LE (NUL between chars)
-  //      when the parent is not a console. Decode BOTH ways and keep the
-  //      readable one, so parsing works under either encoding.
-  const scDecode = (buf) => {
-    const utf16 = buf.toString('utf16le').replace(/\u0000/g, '')
-    if (/STATE|START_TYPE|SERVICE_NAME|1060|FAILED/.test(utf16)) return utf16
-    const utf8 = buf.toString('utf8').replace(/\u0000/g, '')
-    if (/STATE|START_TYPE|SERVICE_NAME|1060|FAILED/.test(utf8)) return utf8
-    return utf16
-  }
   const q = (args) => scDecode(execFileSync('sc.exe', args, { windowsHide: true }))
   const stateOf = () => {
     const out = q(['query', SERVICE_KEY])
