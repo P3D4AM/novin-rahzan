@@ -18,10 +18,18 @@
  */
 'use strict'
 const fs = require('fs')
-const os = require('os')
 const path = require('path')
 
-const LOCK_PATH = path.join(os.tmpdir(), 'hozorplus-service.lock')
+// v1.10.3 fix (§2/SVC3 — the EADDRINUSE second-stack bug): the lock used to
+// live in os.tmpdir(), which is PER-USER — the Windows service runs as
+// LocalSystem (C:\Windows\Temp / systemprofile temp) while the console
+// launcher runs as the logged-in user (their own temp). Two different lock
+// files meant the launcher NEVER saw the service's live lock, started a
+// second stack and died on EADDRINUSE :3003. The lock must live at the APP
+// ROOT — the one path shared by BOTH contexts (LocalSystem has full access;
+// the user owns the install dir). Resolved from this module's own location,
+// never from cwd (the standalone server chdirs into .next/standalone).
+const LOCK_PATH = path.join(path.resolve(__dirname, '..', '..'), '.hozorplus-service.lock')
 
 /** Is a process with this pid alive? (signal-0 probe; own pid counts) */
 function isPidAlive(pid) {

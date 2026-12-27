@@ -17,7 +17,6 @@
  */
 import { execFileSync, spawnSync } from 'child_process'
 import { readFileSync, writeFileSync, unlinkSync, existsSync } from 'fs'
-import os from 'os'
 import path from 'path'
 
 let passed = 0
@@ -51,7 +50,7 @@ async function main() {
   }
 
   console.log('— service entry: single-instance lock (real process) —')
-  const lockPath = path.join(os.tmpdir(), 'hozorplus-service.lock')
+  const lockPath = require('./service/single-instance.cjs').LOCK_PATH
   // a LIVE holder: this very process
   writeFileSync(lockPath, String(process.pid))
   const entry = run('node', [path.join(root, 'scripts/service/hozor-service-entry.js')])
