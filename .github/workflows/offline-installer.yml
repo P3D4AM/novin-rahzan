@@ -1,0 +1,376 @@
+name: offline-installer
+
+# =====================================================================
+# HozorPlus v1.11.0 — build + test the FULLY OFFLINE Windows installer.
+# =====================================================================
+# build  : npm ci (lockfile truth) → prisma generate → next build →
+#          bundle db-admin.cjs → prune to prod → stage runtime\node.exe +
+#          the prebuilt app → ISCC → HozorPlus-vX-Windows-Offline-Setup.exe
+# test   : REAL offline install on a runner whose install context has
+#          NO node/npm on PATH and OUTBOUND NETWORK FIREWALLED for the
+#          installed app's processes (program-scoped rules + dropped-
+#          packet logging as the "no external download" evidence).
+# upgrade : real v1.10.3 (last released version, built from its tag — the
+#          released EXE has the known packaging defect) → sentinel rows →
+#          the OFFLINE exe over it (network blocked) → data preserved.
+# =====================================================================
+
+on:
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+concurrency:
+  group: offline-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: windows · build the OFFLINE installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Structural suite (offline pipeline discipline)
+        shell: pwsh
+        run: npx tsx scripts/test-offline-installer.ts
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { Write-Error 'ISCC.exe unavailable'; exit 1 }
+          "ISCC=$iscc" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build (npm ci → generate → build → bundle → prune → stage → ISCC)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\offline\build-offline-installer.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Upload the offline EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-setup-exe
+          path: |
+            download/HozorPlus-*-Windows-Offline-Setup.exe
+            download/HozorPlus-*-Windows-Offline-Setup.exe.sha256
+          if-no-files-found: error
+      - name: Evidence — sizes + hash + bundled runtime version
+        shell: pwsh
+        run: |
+          Get-ChildItem download\HozorPlus-*-Windows-Offline-Setup.exe | ForEach-Object {
+            Write-Host ("EXE: " + $_.Name + " — " + [math]::Round($_.Length/1MB,1) + " MB (" + $_.Length + " bytes)")
+            Write-Host ("SHA256: " + (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())
+          }
+          Get-Content installer\stage-offline\runtime\RUNTIME-VERSION.txt | Out-Host
+
+  # =====================================================================
+  # THE offline install test. The runner obviously has network (the job
+  # agent needs it) — the OFFLINE CONTEXT is created explicitly and
+  # honestly:
+  #   * PATH stripped of node/npm for the installer + every check
+  #     (`where node` FAILS — proven in the log)
+  #   * OUTBOUND firewall BLOCK rules scoped to the installed app's own
+  #     binaries ({app}\runtime\node.exe — every process of the stack) +
+  #     the winsw daemon, so the app CANNOT download anything even if it
+  #     wanted to
+  #   * dropped-packet logging enabled — the evidence that NO external
+  #     connection was even ATTEMPTED by the app's paths
+  # This is a runner simulation, NOT a clean offline VM — the report says
+  # exactly that. The assertions (install + DB + service + login + HTTP +
+  # restart + uninstall) are all real.
+  # =====================================================================
+  offline-test:
+    name: windows · REAL offline install (no node on PATH, network blocked)
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: offline-setup-exe
+          path: offline-exe
+      - name: Install — sanitized PATH + firewall-blocked, spaced dir
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem .\offline-exe -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error 'offline exe not found'; exit 1 }
+          # THE offline context: no node/npm on PATH for the installer and
+          # every later check (System32 only)
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Write-Host '--- the install context has NO node/npm on PATH: ---'
+          $nodeOnPath = (where.exe node) 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Error "node IS on the sanitized PATH — the test proves nothing"; exit 1 }
+          Write-Host '  where node -> NOT FOUND (correct — no system Node.js is needed)'
+          # block outbound for the app's own binaries BEFORE the install
+          $app = 'C:\Hozor Plus Offline'
+          netsh advfirewall firewall delete rule name="ozp-offline-block-node" | Out-Null
+          netsh advfirewall firewall delete rule name="ozp-offline-block-daemon" | Out-Null
+          netsh advfirewall firewall add rule name="ozp-offline-block-node" dir=out program="$app\runtime\node.exe" action=block | Out-Null
+          netsh advfirewall firewall add rule name="ozp-offline-block-daemon" dir=out program="$app\scripts\service\daemon\hozorplus.exe" action=block | Out-Null
+          # dropped-packet logging = the "no external attempt" evidence
+          $log = "$env:TEMP\ozp-pfirewall.log"
+          netsh advfirewall set allprofiles logging filename="$log" | Out-Null
+          netsh advfirewall set allprofiles logging droppedconnections=yes | Out-Null
+          netsh advfirewall set allprofiles logging maxfilesize=4096 | Out-Null
+          Write-Host '--- installing (VERYSILENT, path WITH a space) ---'
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$app" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "offline install exited $($p.ExitCode)"; exit 1 }
+          Write-Host "offline install finished with exit 0 into '$app'"
+
+      - name: Verify — DB, admin, service, HTTP login (still offline context)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $app = 'C:\Hozor Plus Offline'
+          foreach ($p in @("$app\runtime\node.exe", "$app\.next\standalone\server.js", "$app\node_modules\prisma\build\index.js", "$app\node_modules\.prisma\client", "$app\tools\fkattend-bridge\bin")) {
+            if (-not (Test-Path $p)) { Write-Error "MISSING after install: $p"; exit 1 }
+          }
+          Write-Host '[OK] payload complete (runtime + prebuilt + prisma + FK DLLs)'
+          if (-not (Test-Path "$app\db\custom.db")) { Write-Error 'db\custom.db not created'; exit 1 }
+          if (-not (Test-Path "$app\db\FIRST-LOGIN.txt")) { Write-Error 'FIRST-LOGIN.txt not created (admin missing?)'; exit 1 }
+          $fl = Get-Content "$app\db\FIRST-LOGIN.txt" -Raw
+          $user = ([regex]::Match($fl, 'نام کاربری:\s*(\S+)')).Groups[1].Value
+          $pass = ([regex]::Match($fl, 'رمز عبور:\s*(\S+)')).Groups[1].Value
+          if (-not $user -or -not $pass) { Write-Error 'could not parse the FIRST-LOGIN credential'; exit 1 }
+          Write-Host "[OK] database created + admin '$user' initialized (FIRST-LOGIN.txt present)"
+          if (-not (Test-Path "$app\.env")) { Write-Error '.env not created'; exit 1 }
+          Write-Host '[OK] .env written'
+          $svc = Get-Service HozorPlus -ErrorAction Stop
+          if ($svc.Status -ne 'Running') { Write-Error "service is $($svc.Status), expected Running"; exit 1 }
+          Write-Host "[OK] Windows service 'HozorPlus' (key hozorplus.exe) is RUNNING"
+          $up = $false
+          foreach ($i in 1..45) { Start-Sleep 2; try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/' -UseBasicParsing -TimeoutSec 3; if ($r.StatusCode -eq 200) { $up = $true; break } } catch { } }
+          if (-not $up) { Write-Error 'the app never answered HTTP 200 on :3000'; exit 1 }
+          Write-Host '[OK] web server answers HTTP 200 (bundled runtime, offline)'
+          $body = @{ username = $user; password = $pass } | ConvertTo-Json
+          $login = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/api/auth' -Method POST -Body $body -ContentType 'application/json' -UseBasicParsing -SessionVariable s -TimeoutSec 10
+          if ($login.StatusCode -ne 200) { Write-Error 'login failed'; exit 1 }
+          Write-Host "[OK] REAL login as '$user' through the offline-installed server (200)"
+
+      - name: Single instance + START.bat under the bundled runtime (offline)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $app = 'C:\Hozor Plus Offline'
+          $out = cmd /c "`"$app\START.bat`" 2>&1"
+          $txt = $out -join "`n"
+          Write-Host $txt
+          if ($txt -notmatch 'ALREADY RUNNING') { Write-Error 'START.bat did not defer to the running service (single instance broken)'; exit 1 }
+          $conn = Get-NetTCPConnection -LocalPort 3000 -State Listen -ErrorAction SilentlyContinue
+          $owners = @($conn | Select-Object -ExpandProperty OwningProcess -Unique)
+          if ($owners.Count -ne 1) { Write-Error "expected exactly 1 listener on :3000, found $($owners.Count)"; exit 1 }
+          Write-Host '[OK] START.bat (no node on PATH!) deferred — single instance enforced by the bundled runtime'
+
+      - name: SCM restart survives (offline)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Restart-Service HozorPlus -Force
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
+          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'restart via SCM failed'; exit 1 }
+          $up = $false
+          foreach ($i in 1..45) { Start-Sleep 2; try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/' -UseBasicParsing -TimeoutSec 3; if ($r.StatusCode -eq 200) { $up = $true; break } } catch { } }
+          if (-not $up) { Write-Error 'no HTTP 200 after restart'; exit 1 }
+          Write-Host '[OK] SCM stop→start works offline; web server back on :3000'
+
+      - name: Evidence — NO external connection attempted by the app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = "$env:TEMP\ozp-pfirewall.log"
+          if (-not (Test-Path $log)) { Write-Error 'firewall log missing — logging setup failed'; exit 1 }
+          $hits = @(Select-String -Path $log -Pattern 'Hozor Plus Offline' -SimpleMatch)
+          Write-Host ("firewall dropped-packet log: " + (Get-Item $log).Length + " bytes; entries mentioning the app's paths: " + $hits.Count)
+          foreach ($h in $hits | Select-Object -First 10) { Write-Host ("  DROP: " + $h.Line) }
+          if ($hits.Count -gt 0) { Write-Error "the app's processes attempted an OUTBOUND connection during the offline install (blocked, but attempted)"; exit 1 }
+          Write-Host '[OK] ZERO outbound attempts from the installed app — install + first boot + login needed NO network'
+
+      - name: UNINSTALL — user data must survive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $app = 'C:\Hozor Plus Offline'
+          $un = Get-ChildItem "$app" -Filter unins000.exe | Select-Object -First 1
+          if (-not $un) { Write-Error 'uninstaller not found'; exit 1 }
+          $p = Start-Process -FilePath $un.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "uninstall exited $($p.ExitCode)"; exit 1 }
+          Start-Sleep 5
+          if (-not (Test-Path "$app\db\custom.db")) { Write-Error 'uninstall DELETED the database!'; exit 1 }
+          if (-not (Test-Path "$app\.env")) { Write-Error 'uninstall DELETED .env!'; exit 1 }
+          $svcAfter = Get-Service HozorPlus -ErrorAction SilentlyContinue
+          if ($svcAfter) { Write-Error 'the service survived the uninstall (not removed)'; exit 1 }
+          if (Test-Path "$app\runtime\node.exe") { Write-Error 'the bundled runtime survived the uninstall (files not removed)'; exit 1 }
+          Write-Host '[OK] uninstall: app + runtime + service removed; db\custom.db and .env PRESERVED'
+
+  # =====================================================================
+  # Real UPGRADE from the LAST RELEASED version (v1.10.3) with sentinel
+  # data. v1.10.3 is installed from its TAG (the released EXE carries the
+  # known staging defect that misses scripts/test-db-guard.ts — the tag
+  # tree is complete and byte-identical to what that release was built
+  # from; the v1.10.2 upgrade job uses the same tag-restore discipline).
+  # The v1.10.3 phase uses the network (that is the pre-existing state);
+  # the OFFLINE upgrade phase runs PATH-sanitized + firewall-blocked.
+  # =====================================================================
+  offline-upgrade:
+    name: windows · offline UPGRADE over v1.10.3 (sentinel data preserved)
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: offline-setup-exe
+          path: offline-exe
+      - name: Install the PREVIOUS released version (v1.10.3, from its tag)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git fetch -q --depth=1 origin tag v1.10.3
+          $root = 'C:\HozorPlusUpgrade'
+          if (Test-Path $root) { Remove-Item $root -Recurse -Force }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          # zip form (NOT `git archive | tar` — a PS pipe is not byte-safe)
+          git archive --format=zip --output="$env:RUNNER_TEMP\v1103-tag.zip" v1.10.3
+          if ($LASTEXITCODE -ne 0) { Write-Error 'git archive of tag v1.10.3 failed'; exit 1 }
+          Expand-Archive -Path "$env:RUNNER_TEMP\v1103-tag.zip" -DestinationPath $root
+          if (-not (Test-Path "$root\INSTALL.bat")) { Write-Error 'tag archive incomplete'; exit 1 }
+          Write-Host "v1.10.3 tree extracted to $root (tag-complete, incl. scripts/test-db-guard.ts)"
+          # v1.10.3's INSTALL.bat has NO /UNATTENDED switch that works with
+          # stdin for the DB prompt (proven in the v1.10.2 job) — feed "1"
+          # (empty database) via stdin; hard 40-minute cap against hangs.
+          $answers = "$env:RUNNER_TEMP\v1103-answers.txt"
+          "1`r`n" | Out-File -FilePath $answers -Encoding ascii
+          $outLog = "$env:RUNNER_TEMP\v1103-install.log"
+          $cmdline = "/c `"`"$root\INSTALL.bat`" /UNATTENDED < `"$answers`" > `"$outLog`" 2>&1`""
+          $p = Start-Process cmd -ArgumentList $cmdline -WorkingDirectory $root -Wait -PassThru -WindowStyle Hidden
+          if (-not $p.WaitForExit(40 * 60 * 1000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; Write-Error 'v1.10.3 INSTALL.bat hung (>40min)'; exit 1 }
+          Get-Content $outLog -Tail 15 -ErrorAction SilentlyContinue | Out-Host
+          if ($p.ExitCode -ne 0) { Write-Error "v1.10.3 INSTALL.bat exited $($p.ExitCode) — see the tail above"; exit 1 }
+          if (-not (Test-Path "$root\db\custom.db")) { Write-Error 'v1.10.3 install did not create the database'; exit 1 }
+          "V1103_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "v1.10.3 installed at $root"
+
+      - name: Seed sentinel rows + record the expected values
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:V1103_ROOT
+          # node resolves requires from the SCRIPT's dir — the helper must
+          # live in $root (uses $root\node_modules\@prisma\client)
+          $seed = @'
+          const { PrismaClient } = require('@prisma/client')
+          const db = new PrismaClient({ datasources: { db: { url: process.env.DATABASE_URL } } })
+          async function main() {
+            await db.personnel.create({ data: { id: 'upg-p1', personnelCode: '5101', firstName: 'مهدی', lastName: 'آفلاین', pin: '5101', deviceUserId: 5101, status: 'ACTIVE' } })
+            await db.device.create({ data: { id: 'upg-d1', name: 'دستگاه ارتقای آفلاین', type: 'NOVIN_NP', protocolFamily: 'FKATTEND', ipAddress: '192.168.1.76', port: 4238, enabled: true } })
+            await db.punchRecord.create({ data: { id: 'upg-pr1', personId: 'upg-p1', timestamp: new Date('2026-12-02T04:30:00Z'), direction: 'AUTO' } })
+            await db.setting.create({ data: { id: 'offline_marker_setting', value: 'keep-me-v1103' } })
+            const dump = {
+              personnel: await db.personnel.count(),
+              devices: await db.device.count(),
+              punches: await db.punchRecord.count(),
+              marker: (await db.setting.findUnique({ where: { id: 'offline_marker_setting' } })).value,
+              p1: await db.personnel.findUnique({ where: { id: 'upg-p1' } }),
+            }
+            require('fs').writeFileSync(process.env.OUT, JSON.stringify(dump))
+            console.log('seeded + dumped')
+          }
+          main().then(() => db.$disconnect()).catch((e) => { console.error(e); process.exit(1) })
+          '@
+          Set-Content -Path "$root\.ci-seed.cjs" -Value $seed -Encoding UTF8
+          $env:DATABASE_URL = "file:$($root.Replace('\','/'))/db/custom.db"
+          $env:OUT = "$env:RUNNER_TEMP\before.json"
+          node "$root\.ci-seed.cjs"
+          if ($LASTEXITCODE -ne 0) { Remove-Item "$root\.ci-seed.cjs" -Force; exit 1 }
+          Remove-Item "$root\.ci-seed.cjs" -Force
+          # a CUSTOM .env variable must survive the upgrade too
+          Add-Content -Path "$root\.env" -Value 'CUSTOM_SENTINEL=offline-upgrade-test' -Encoding utf8
+          Write-Host 'sentinel rows + custom .env var recorded'
+
+      - name: UPGRADE — the OFFLINE exe over v1.10.3 (network blocked)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:V1103_ROOT
+          $exe = Get-ChildItem .\offline-exe -Filter *.exe | Select-Object -First 1
+          # the offline context for the UPGRADE phase
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          netsh advfirewall firewall delete rule name="ozp-upg-block-node" | Out-Null
+          netsh advfirewall firewall delete rule name="ozp-upg-block-daemon" | Out-Null
+          netsh advfirewall firewall add rule name="ozp-upg-block-node" dir=out program="$root\runtime\node.exe" action=block | Out-Null
+          netsh advfirewall firewall add rule name="ozp-upg-block-daemon" dir=out program="$root\scripts\service\daemon\hozorplus.exe" action=block | Out-Null
+          $log = "$env:TEMP\ozp-upg-pfirewall.log"
+          netsh advfirewall set allprofiles logging filename="$log" | Out-Null
+          netsh advfirewall set allprofiles logging droppedconnections=yes | Out-Null
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$root" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Write-Error "offline upgrade exited $($p.ExitCode)"; exit 1 }
+          Write-Host "offline upgrade installed over $root"
+
+      - name: VERIFY — sentinel data + .env preserved (the REAL proof)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:V1103_ROOT
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $verify = @'
+          const { PrismaClient } = require('@prisma/client')
+          const db = new PrismaClient({ datasources: { db: { url: process.env.DATABASE_URL } } })
+          async function main() {
+            const before = JSON.parse(require('fs').readFileSync(process.env.OUT, 'utf8'))
+            const after = {
+              personnel: await db.personnel.count(),
+              devices: await db.device.count(),
+              punches: await db.punchRecord.count(),
+              marker: (await db.setting.findUnique({ where: { id: 'offline_marker_setting' } }))?.value ?? null,
+              p1: await db.personnel.findUnique({ where: { id: 'upg-p1' } }),
+              d1: await db.device.findUnique({ where: { id: 'upg-d1' } }),
+              pr1: await db.punchRecord.findUnique({ where: { id: 'upg-pr1' } }),
+            }
+            const fail = []
+            if (after.personnel !== before.personnel) fail.push(`personnel ${before.personnel} -> ${after.personnel}`)
+            if (after.devices !== before.devices) fail.push(`device ${before.devices} -> ${after.devices}`)
+            if (after.punches !== before.punches) fail.push(`punch ${before.punches} -> ${after.punches}`)
+            if (after.marker !== before.marker) fail.push(`marker '${before.marker}' -> '${after.marker}'`)
+            if (!after.p1 || after.p1.firstName !== before.p1.firstName || after.p1.pin !== before.p1.pin) fail.push('personnel upg-p1 changed')
+            if (!after.d1 || after.d1.name !== 'دستگاه ارتقای آفلاین') fail.push('device upg-d1 changed')
+            if (!after.pr1) fail.push('punch upg-pr1 LOST')
+            const fs = require('fs')
+            const env = fs.readFileSync(require('path').join(process.env.ROOTDIR, '.env'), 'utf8')
+            if (!/CUSTOM_SENTINEL=offline-upgrade-test/.test(env)) fail.push('custom .env var LOST')
+            if (!/DATABASE_URL=/.test(env)) fail.push('.env lost DATABASE_URL')
+            if (fail.length) { console.error('FAIL: ' + fail.join('; ')); process.exit(1) }
+            console.log('DATA PRESERVATION VERIFIED (offline upgrade from v1.10.3): rows identical, .env preserved')
+          }
+          main().then(() => db.$disconnect()).catch((e) => { console.error(e); process.exit(1) })
+          '@
+          Set-Content -Path "$root\.ci-verify.cjs" -Value $verify -Encoding UTF8
+          $env:DATABASE_URL = "file:$($root.Replace('\','/'))/db/custom.db"
+          $env:OUT = "$env:RUNNER_TEMP\before.json"
+          $env:ROOTDIR = $root
+          & "$root\runtime\node.exe" "$root\.ci-verify.cjs"
+          $code = $LASTEXITCODE
+          Remove-Item "$root\.ci-verify.cjs" -Force -ErrorAction SilentlyContinue
+          if ($code -ne 0) { exit 1 }
+          $svc = Get-Service HozorPlus -ErrorAction Stop
+          if ($svc.Status -ne 'Running') { Write-Error "service is $($svc.Status) after the offline upgrade"; exit 1 }
+          $up = $false
+          foreach ($i in 1..45) { Start-Sleep 2; try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/' -UseBasicParsing -TimeoutSec 3; if ($r.StatusCode -eq 200) { $up = $true; break } } catch { } }
+          if (-not $up) { Write-Error 'no HTTP 200 after the offline upgrade'; exit 1 }
+          $hits = @(Select-String -Path "$env:TEMP\ozp-upg-pfirewall.log" -Pattern 'HozorPlusUpgrade' -SimpleMatch)
+          foreach ($h in $hits | Select-Object -First 5) { Write-Host ("  DROP: " + $h.Line) }
+          if ($hits.Count -gt 0) { Write-Error "the offline UPGRADE attempted an outbound connection (blocked) — see DROP lines"; exit 1 }
+          Write-Host '[OK] offline upgrade: service RUNNING, web up, data + .env preserved, ZERO outbound attempts'

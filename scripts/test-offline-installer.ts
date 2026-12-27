@@ -1,0 +1,114 @@
+#!/usr/bin/env npx tsx
+/**
+ * Structural suite for the OFFLINE installer (v1.11.0).
+ * =====================================================================
+ * Pins the offline pipeline's discipline on every platform (runs in CI):
+ *   1. scripts/offline/install-offline.cjs exists, is valid CJS and NEVER
+ *      touches the network (no npm/npx/winget/curl/Invoke-WebRequest
+ *      download commands, no `--accept-data-loss`)
+ *   2. its data-migration list is EXACTLY INSTALL.bat's list (a new
+ *      migration in one file without the other = a failed check)
+ *   3. installer/offline.iss: same AppId as the online installer
+ *      (in-place upgrade), runs install-offline.cjs with runtime\node.exe
+ *      (never a PATH node), preserves db/ and .env on uninstall
+ *   4. START.bat prefers the bundled runtime, falls back to PATH node
+ *      (the online/source flow is unchanged)
+ *   5. package-lock.json exists (the offline build's `npm ci` truth)
+ *   6. the payload include-list in the builder covers the files
+ *      install-offline.cjs checks at runtime
+ */
+import { readFileSync, existsSync } from 'fs'
+import { execFileSync } from 'child_process'
+import path from 'path'
+
+const ROOT = path.resolve(__dirname, '..')
+let passed = 0
+let failed = 0
+function check(name: boolean | string, ok: boolean) {
+  if (ok) { passed++; console.log(`  ✓ ${name}`) } else { failed++; console.log(`  ✗ ${name}`) }
+}
+function must(file: string): string {
+  const p = path.join(ROOT, file)
+  if (!existsSync(p)) { failed++; console.log(`  ✗ MISSING FILE: ${file}`); return '' }
+  return readFileSync(p, 'utf8')
+}
+
+console.log('— offline installer: structure —')
+
+// 1. install-offline.cjs: valid CJS + no network commands + safety
+const cjs = must('scripts/offline/install-offline.cjs')
+check('install-offline.cjs exists', cjs !== '')
+if (cjs) {
+  execFileSync(process.execPath, ['--check', path.join(ROOT, 'scripts/offline/install-offline.cjs')], { stdio: 'pipe' })
+  check('install-offline.cjs parses (node --check)', true)
+  // scan EXECUTABLE code only: comments (where we explain what we DON'T do)
+  // must not false-positive the network-command scan
+  const code = cjs
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')   // block comments
+    .replace(/(^|\s)\/\/[^\n]*/g, ' ')     // line comments
+  const banned = [/\bnpm\s+(install|ci)\b/, /\bnpx\s+/, /\bwinget\b/, /\bcurl\b/,
+    /Invoke-RestMethod/, /--accept-data-loss/]
+  for (const re of banned) check(`install-offline.cjs code has no network/install command (${re})`, !re.test(code))
+  // any URL must be loopback; Invoke-WebRequest is allowed ONLY for 127.0.0.1
+  check('install-offline.cjs has no external URL', !/https?:\/\/(?!127\.0\.0\.1|localhost)/.test(code))
+  const localIWR = /Invoke-WebRequest[\s\S]{0,120}/g
+  let m: RegExpExecArray | null
+  let iwrOk = true
+  while ((m = localIWR.exec(code)) !== null) if (!/127\.0\.0\.1|localhost/.test(m[0])) iwrOk = false
+  check('Invoke-WebRequest is used ONLY against loopback', iwrOk)
+  check('install-offline.cjs uses process.execPath (the bundled runtime)', code.includes('process.execPath'))
+  check('install-offline.cjs backs up before an upgrade', /db-admin\.cjs.*backup/.test(code.replace(/\n/g, ' ')))
+  check('install-offline.cjs refuses an unknown DB state', /DB_STATE|is an ERROR state/.test(code))
+}
+
+// 2. the migration list must be IDENTICAL to INSTALL.bat's
+const bat = must('INSTALL.bat')
+if (cjs && bat) {
+  const batMigs = [...bat.matchAll(/node scripts\\(migrate-v[0-9.]+\.mjs) up/g)].map(m => m[1]).sort()
+  const cjsMigsMatch = /const MIGRATIONS = \[([^\]]+)\]/.exec(cjs)
+  const cjsMigs = cjsMigsMatch ? cjsMigsMatch[1].split(',').map(s => s.trim().replace(/['"]/g, '')).filter(Boolean).sort() : []
+  check(`migration lists match INSTALL.bat (${batMigs.join(', ')})`, JSON.stringify(batMigs) === JSON.stringify(cjsMigs) && batMigs.length > 0)
+}
+
+// 3. offline.iss discipline
+const iss = must('installer/offline.iss')
+const onlineIss = must('installer/hozorplus.iss')
+if (iss && onlineIss) {
+  // the AppId is set via a #define in BOTH iss files
+  const appId = (s: string) => /#define\s+AppId\s+"(\{\{[^"]+\})"/.exec(s)?.[1]
+  check('offline.iss AppId === online AppId (in-place upgrade)', appId(iss) === appId(onlineIss) && !!appId(iss))
+  check('offline.iss runs install-offline.cjs via the bundled runtime\\node.exe',
+    iss.includes('runtime\\node.exe') && iss.includes('install-offline.cjs'))
+  check('offline.iss never invokes a PATH node (no bare `node` for the app)',
+    !/Parameters: "[^"]*\bnode\b/.test(iss))
+  check('offline.iss preserves db\\ on uninstall (uninsneveruninstall)', iss.includes('uninsneveruninstall'))
+  check('offline.iss output name is the Offline-Setup convention', /Windows-Offline-Setup/.test(iss))
+  check('offline.iss stops the service BEFORE copying files (ssInstall)', /ssInstall/.test(iss) && /sc\.exe.*stop HozorPlus/.test(iss.replace(/'/g, "'")))
+}
+
+// 4. START.bat: bundled runtime preferred, PATH fallback (online unchanged)
+const startBat = must('START.bat')
+if (startBat) {
+  check('START.bat prefers runtime\\node.exe when present', /if exist "runtime\\node\.exe"/.test(startBat))
+  check('START.bat still falls back to the system node', /set "NODE_EXE=node"/.test(startBat))
+}
+
+// 5. the lockfile is the offline build's truth
+check('package-lock.json exists (npm ci truth)', existsSync(path.join(ROOT, 'package-lock.json')))
+
+// 6. the builder's include-list covers what install-offline verifies
+const builder = must('scripts/offline/build-offline-installer.ps1')
+if (builder && cjs) {
+  const runtimeFiles = ['start-windows.js', 'dburl-from-path.mjs', 'env-ensure.js', 'db-admin.cjs',
+    'hozor-service-tool.js', 'hozor-service-entry.js', 'single-instance.cjs', 'install-offline.cjs']
+  for (const f of runtimeFiles) check(`builder stages ${f}`, builder.includes(f))
+  check('builder bundles the node runtime (node.exe)', /node\.exe/.test(builder))
+  check('builder runs npm ci (never on the user machine)', /npm ci/.test(builder))
+  check('builder runs next build at BUILD time', /build-with-lock\.js/.test(builder))
+  check('builder prunes to production deps', /npm prune --omit=dev/.test(builder))
+  check('builder transpiles db-admin.ts to .cjs', /db-admin\.cjs/.test(builder) && /esbuild/.test(builder))
+}
+
+console.log('────────────────────────────────────────────────────')
+console.log(`offline-installer: ${passed} تایید شد، ${failed} شکست خورد`)
+if (failed > 0) process.exit(1)

@@ -28,7 +28,6 @@ node_modules
 db/.rt-secret
 
 # npm lockfile is generated in this dev sandbox only; the repo ships bun.lock
-package-lock.json
 
 # debug
 npm-debug.log*

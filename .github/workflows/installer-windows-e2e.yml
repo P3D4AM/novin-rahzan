@@ -620,7 +620,7 @@ jobs:
           cd installer
           "%ISCC%" /DAppVersion=1.10.3 "hozorplus.iss"
           if errorlevel 1 exit /b 1
-          if not exist "stage-out\HozorPlus-v1.10.3-Windows-Setup.exe" (
+          if not exist "stage-out\HozorPlus-v1.11.0-Windows-Setup.exe" (
             echo FATAL: expected EXE missing after ISCC build
             exit /b 1
           )
@@ -679,7 +679,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HozorPlus-v1.10.3-Windows-Setup-exe
+          name: HozorPlus-v1.11.0-Windows-Setup-exe
           path: installer/stage-out/*.exe
           if-no-files-found: error
 

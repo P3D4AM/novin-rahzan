@@ -20,7 +20,7 @@ set -euo pipefail
 SRC_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMMIT="${1:-$(git -C "$SRC_ROOT" rev-parse origin/main)}"
 STAGE="$SRC_ROOT/installer/stage"
-NAME="HozorPlus-v1.10.3-Windows-Setup"
+NAME="HozorPlus-v1.11.0-Windows-Setup"
 
 cd "$SRC_ROOT"
 # v1.10.3 fix (§2): the installer can be built from ANY pushed SHA (default:
