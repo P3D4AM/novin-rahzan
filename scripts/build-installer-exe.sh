@@ -160,8 +160,9 @@ if [ -n "${ISCC:-}" ]; then
     # .iss path as a WINDOWS path (cygpath -w) — a POSIX path is invisible
     # to the native compiler.
     ISS_WIN="$(cygpath -w "$SRC_ROOT/installer/hozorplus.iss")"
+    APPVER_ISS="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$SRC_ROOT/package.json" | head -1)"
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='/D' \
-      "$ISCC_POSIX" "/DAppVersion=1.10.3" "$ISS_WIN"
+      "$ISCC_POSIX" "/DAppVersion=$APPVER_ISS" "$ISS_WIN"
     EXE_OUT="$SRC_ROOT/installer/stage-out/${NAME}.exe"
     if [ ! -s "$EXE_OUT" ]; then
       echo "FATAL: ISCC exited 0 but $EXE_OUT is missing/empty" >&2
