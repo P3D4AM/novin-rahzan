@@ -72,7 +72,12 @@ Step "[4/8] bundling scripts/db-admin.ts -> scripts/db-admin.cjs"
 # MUST run BEFORE the prune.
 $esbuild = Join-Path $Root 'node_modules\.bin\esbuild.cmd'
 if (-not (Test-Path $esbuild)) { throw "esbuild not found (npm ci missing?)" }
-& $esbuild (Join-Path $Root 'scripts\db-admin.ts') --outfile=(Join-Path $Root 'scripts\db-admin.cjs') --bundle --platform=node --target=node24 --external:@prisma/client --log-level=error
+# NB: the outfile MUST be one single quoted STRING — `--outfile=(Join-Path …)`
+# gets split by PS into an EMPTY --outfile= plus the path as a SECOND input
+# file ("Must use outdir when there are multiple input files").
+$srcTs = Join-Path $Root 'scripts\db-admin.ts'
+$outCjs = Join-Path $Root 'scripts\db-admin.cjs'
+& $esbuild $srcTs "--outfile=$outCjs" --bundle --platform=node --target=node24 --external:@prisma/client --log-level=error
 if ($LASTEXITCODE -ne 0) { throw "db-admin.ts bundle failed" }
 $cjs = Get-Content (Join-Path $Root 'scripts\db-admin.cjs') -Raw
 if ($cjs -notmatch "@prisma/client") { throw "bundled db-admin.cjs lost the prisma import?!" }
