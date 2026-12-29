@@ -139,6 +139,12 @@ jobs:
           if (Select-String -Path $log -Pattern '[ERROR]' -SimpleMatch -Quiet) {
             Write-Error 'the install log records a FAILED stage — see the tail above'; exit 1
           }
+          # a chain that is KILLED mid-run (run #10: the leftover-process sweep
+          # killed the chain itself) writes NO [ERROR] — the log just stops.
+          # Absence of the completion marker = silent death = failure.
+          if (-not (Select-String -Path $log -Pattern 'INSTALLATION COMPLETE' -SimpleMatch -Quiet)) {
+            Write-Error 'the offline chain DIED SILENTLY — no completion marker in the log (see the tail above)'; exit 1
+          }
           Write-Host '[OK] the offline chain ran to completion (log reviewed)'
           exit 0
 
@@ -370,6 +376,11 @@ jobs:
           Get-Content $log -Tail 60 | Out-Host
           if (Select-String -Path $log -Pattern '[ERROR]' -SimpleMatch -Quiet) {
             Write-Error 'the upgrade log records a FAILED stage — see the tail above'; exit 1
+          }
+          # a chain that is KILLED mid-run (run #10) writes NO [ERROR] — the
+          # log just stops mid-stage. The completion marker MUST be there.
+          if (-not (Select-String -Path $log -Pattern 'INSTALLATION COMPLETE' -SimpleMatch -Quiet)) {
+            Write-Error 'the offline UPGRADE chain DIED SILENTLY — no completion marker in the log (see the tail above)'; exit 1
           }
           Write-Host '[OK] the offline UPGRADE chain ran to completion (log reviewed)'
           exit 0

@@ -71,7 +71,7 @@ const LOG_DIR = path.join(ROOT, 'logs')
 const LOG_FILE = path.join(LOG_DIR, 'install-offline.log')
 fs.mkdirSync(LOG_DIR, { recursive: true })
 fs.appendFileSync(LOG_FILE, '\n===== install-offline ' + new Date().toISOString() + ' =====\n'
-  + '  node=' + process.version + ' exec=' + process.execPath + '\n'
+  + '  node=' + process.version + ' exec=' + process.execPath + ' pid=' + process.pid + '\n'
   + '  root=' + ROOT + ' argv=' + JSON.stringify(args) + '\n')
 function say(text) {
   console.log(text)
@@ -142,10 +142,21 @@ if (fs.existsSync(SERVICE_TOOL)) {
 // kill any leftover console/launcher node processes from THIS root
 // (PowerShell path match — the controlled path; force only as a fallback;
 // ABSOLUTE powershell.exe: a bare 'powershell' is a PATH lookup)
+//
+// !!! NEVER match the installer chain itself !!! This very process IS
+// {root}\runtime\node.exe — a root-only path filter would match it and the
+// sweep would Stop-Process its OWN parent (run #10: the chain died silently
+// between stage 1 and stage 2 on BOTH CI jobs — no [ERROR], the log just
+// stopped — while the setup still exited 0). The sweep must exclude
+// process.pid (the chain) explicitly. Sequential children spawned later
+// (service tool, prisma, db-admin) are spawnSync — they are never alive at
+// sweep time, so excluding the single pid is exact.
 const PS = powershell()
 if (fs.existsSync(PS)) {
+  say('  sweeping for leftover node processes of this root (self pid ' + process.pid + ' excluded) ...')
   run(PS, ['-NoProfile', '-Command',
-    "Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '" + ROOT.replace(/'/g, "''") + "*' } | Stop-Process -Force -ErrorAction SilentlyContinue"])
+    "Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne " + process.pid + " -and $_.Path -like '" + ROOT.replace(/'/g, "''") + "*' } | Stop-Process -Force -ErrorAction SilentlyContinue"])
+  say('  sweep done')
 } else {
   say('  (powershell.exe not found at the system location — skipping the leftover-process sweep)')
 }

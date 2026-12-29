@@ -57,6 +57,13 @@ if (cjs) {
   while ((m = localIWR.exec(code)) !== null) if (!/127\.0\.0\.1|localhost/.test(m[0])) iwrOk = false
   check('Invoke-WebRequest is used ONLY against loopback', iwrOk)
   check('install-offline.cjs uses process.execPath (the bundled runtime)', code.includes('process.execPath'))
+  // v1.11.0 run-#10 regression pin: the leftover-process sweep matches node
+  // processes by path-under-ROOT — but the chain ITSELF is
+  // {root}\runtime\node.exe, so the sweep MUST exclude its own pid or it
+  // kills itself silently (no [ERROR]; the log just stops mid-stage-1 and
+  // the setup still exits 0 — it took a full CI forensics round to find it)
+  check('install-offline.cjs sweep EXCLUDES its own pid (no self-kill)',
+    /\$_\.Id -ne " \+ process\.pid/.test(cjs) && /sweeping for leftover node processes/.test(cjs))
   // v1.11.0 hotfix regression pin: dburl-from-path.mjs imports ./lib/dburl.cjs
   // — the payload verification must check the TRANSITIVE dependency too, or
   // a fresh install dies at stage 3 with ERR_MODULE_NOT_FOUND (no database)
@@ -96,9 +103,21 @@ if (iss && onlineIss) {
   check('offline.iss stops the service by the REAL SCM key (hozorplus.exe)', /sc\.exe',\s*'stop '\s*\+\s*SvcKey/.test(iss) || /'stop hozorplus\.exe'/.test(iss) || /SvcKey = 'hozorplus\.exe'/.test(iss))
   // §7 (data safety): an installer-chain failure must STOP the install —
   // [Run] exit codes are IGNORED by Inno, so the chain must run from [Code]
-  // (ssPostInstall) and Abort() the setup when the child exits non-zero
+  // (ssPostInstall) and FAIL the setup exit code when the child exits
+  // non-zero
   check('offline.iss runs the chain in [Code] ssPostInstall (not the blind [Run])', /ssPostInstall/.test(iss) && /RunOfflineInstallerChain/.test(iss) && !/\[Run\]/.test(iss))
-  check('offline.iss ABORTS the setup when the chain fails (§7)', /if ResultCode <> 0/.test(iss) && /Abort;/.test(iss))
+  // §7 v1.11.0 run-#10 lesson: Abort in ssPostInstall does NOT fail the
+  // setup exit code (observed: chain killed mid-run, Abort ran, setup
+  // exited 0 — silent fake success). The chain failure must FAIL the
+  // setup exit code via the GetCustomSetupExitCode event (Inno docs:
+  // called when Setup runs to completion; a non-zero return becomes the
+  // setup exit code).
+  check('offline.iss fails the setup exit code via GetCustomSetupExitCode (§7, run #10)',
+    /function GetCustomSetupExitCode: Integer;/.test(iss) &&
+    (iss.match(/ChainFailed := True/g) || []).length >= 2 &&
+    /Result := ChainExitCode/.test(iss))
+  check('offline.iss chain-failure branch does NOT rely on ssPostInstall Abort (exit-0 hole)',
+    !/ResultCode <> 0[\s\S]{0,1200}Abort;/.test(iss))
 }
 
 // 4. START.bat: bundled runtime preferred, PATH fallback (online unchanged)
@@ -130,5 +149,17 @@ if (builder && cjs) {
 }
 
 console.log('────────────────────────────────────────────────────')
+// 7. CI itself must catch a silently-dead chain (run #10: the chain was
+// killed mid-run — NO [ERROR] was ever written; the log just stopped. The
+// log review must demand the chain's completion marker, not merely the
+// absence of [ERROR], or a silent death passes as "completed")
+const offlineWf = must('.github/workflows/offline-installer.yml')
+if (offlineWf) {
+  const markers = (offlineWf.match(/INSTALLATION COMPLETE/g) || []).length
+  check('CI log review requires the completion marker (both install + upgrade)', markers >= 2)
+  check('CI log review still fails on a recorded [ERROR]',
+    (offlineWf.match(/Pattern '\[ERROR\]'/g) || []).length >= 2)
+}
+
 console.log(`offline-installer: ${passed} تایید شد، ${failed} شکست خورد`)
 if (failed > 0) process.exit(1)

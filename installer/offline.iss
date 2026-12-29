@@ -21,8 +21,9 @@
 ; FAILURE IS FATAL (§7 of the offline mission): the installer chain runs in
 ; [Code] (ssPostInstall) — NOT in the post-wizard Run section, where a
 ; non-zero child exit code is silently IGNORED by Inno Setup. A failed
-; backup/migration/admin step aborts Setup with a non-zero exit code (the
-; log names the exact stage).
+; backup/migration/admin step makes Setup exit NON-ZERO via the
+; GetCustomSetupExitCode event function (an Abort in ssPostInstall does NOT
+; fail the exit code — CI run #10 proved it exits 0; see [Code] below).
 ;
 ; The AppId is IDENTICAL to the online installer (hozorplus.iss):
 ; an existing v1.10.x installation is upgraded IN PLACE (same dir, same
@@ -122,6 +123,15 @@ const
   // stopped nothing because it called `sc stop HozorPlus` (display name)
   SvcKey = 'hozorplus.exe';
 
+var
+  // §7 FAILURE IS FATAL — but see GetCustomSetupExitCode below: Abort in
+  // ssPostInstall does NOT produce a non-zero setup exit code (observed on
+  // CI run #10: the chain was killed mid-run, Abort ran, setup exited 0).
+  // The documented way to fail the exit code is GetCustomSetupExitCode,
+  // called when Setup runs to completion and the exit code would be 0.
+  ChainFailed: Boolean;
+  ChainExitCode: Integer;
+
 procedure StopTheRunningApp;
 var
   ResultCode: Integer;
@@ -165,18 +175,25 @@ begin
   if not Exec(ExpandConstant('{app}\runtime\node.exe'), Params, ExpandConstant('{app}'),
        SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
     // the process could not even be CREATED
+    ChainFailed := True;
+    ChainExitCode := 66; // distinct marker: node.exe never started
     if not WizardSilent() then
       MsgBox('offline installer: runtime\node.exe failed to start (' +
         SysErrorMessage(ResultCode) + ')', mbError, MB_OK);
-    Abort;
+    // do NOT Abort here — see GetCustomSetupExitCode: an ssPostInstall
+    // Abort leaves the setup exit code 0 (silent fake success, CI run #10)
+    Exit;
   end;
   if ResultCode <> 0 then begin
+    ChainFailed := True;
+    ChainExitCode := ResultCode;
     Tail := TailOfInstallLog(18);
     // NEVER MsgBox in silent/unattended mode: /SUPPRESSMSGBOXES suppresses
     // only SETUP'S OWN message boxes — a [Code] MsgBox in /VERYSILENT waits
     // for a click that never comes and hangs the setup forever (run #9 hung
-    // two CI jobs for ~2h on exactly this). Silent failures Abort at once;
-    // the full detail is in {app}\logs\install-offline.log (CI prints it).
+    // two CI jobs for ~2h on exactly this). Silent failures exit below with
+    // a non-zero code; the full detail is in {app}\logs\install-offline.log
+    // (CI prints it via the !cancelled() log-print step).
     if not WizardSilent() then begin
       if Tail <> '' then
         MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
@@ -186,10 +203,27 @@ begin
         MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
           'No log was written — see {app}\logs\install-offline.log', mbError, MB_OK);
     end;
-    // §7: a failed backup/migration/admin step STOPS the install — the
-    // setup exits non-zero (silent/VERYSILENT mode included)
-    Abort;
+    // §7: a failed backup/migration/admin step FAILS the setup — via
+    // GetCustomSetupExitCode below the setup exits NON-ZERO in every mode
+    // (silent/VERYSILENT included). Abort is NOT used because an Abort
+    // raised in ssPostInstall leaves the exit code 0 (observed, run #10).
+    Exit;
   end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  // Called by Setup when it ran to completion and the exit code would be 0.
+  // Returning a non-zero number makes Setup exit with that code instead —
+  // this is the ONLY reliable way to fail a post-install chain in a script
+  // (Inno docs: Event Functions). A killed child (exit code -1 from
+  // TerminateProcess) is normalized to a stable positive code.
+  if not ChainFailed then
+    Result := 0
+  else if (ChainExitCode >= 1) and (ChainExitCode <= 255) then
+    Result := ChainExitCode
+  else
+    Result := 1;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
