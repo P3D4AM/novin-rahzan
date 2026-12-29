@@ -13,6 +13,8 @@
  *     bundled into node_modules)
  *   * db-admin.cjs (the TypeScript db-admin.ts, transpiled at build time
  *     — no tsx at install time)
+ *   * scripts\lib\dburl.cjs (the transitive dependency of dburl-from-path
+ *     and start-windows — the v1.11.0 fresh-install hotfix)
  *
  * The stage flow mirrors INSTALL.bat 4→8 EXACTLY (same order, same safety
  * rules) minus `npm install`, `prisma generate` and `next build`, which
@@ -32,6 +34,10 @@
  *   [8/9] version stamp
  *   [9/9] Windows Service install/start with the bundled runtime +
  *         HTTP up-check on :3000
+ *
+ * LOGGING: every line is ALSO appended to {app}\logs\install-offline.log so
+ * a failure on the user's machine is always reviewable (runhidden hides the
+ * console) and CI can print the exact stage that failed.
  *
  * Exit codes: 0 = complete; 1 = failure (the stage name + the child
  * process output are printed — nothing is hidden).
@@ -55,24 +61,50 @@ const PRISMA_CLI = path.join(ROOT, 'node_modules', 'prisma', 'build', 'index.js'
 // (scripts/test-offline-installer.ts enforces the sync)
 const MIGRATIONS = ['migrate-v1.9.2.mjs', 'migrate-v1.9.3.mjs', 'migrate-v1.10.0.mjs', 'migrate-v1.10.3.mjs']
 const SERVICE_TOOL = path.join(ROOT, 'scripts', 'service', 'hozor-service-tool.js')
+const SERVICE_KEY = 'hozorplus.exe' // the REAL SCM key (Get-Service matches the display name; sc.exe does NOT)
 
+// ------------------------------------------------------------- the log tee
+// Everything we print also lands in {app}\logs\install-offline.log. The
+// console is hidden under Inno runhidden — the log file is the ONLY way a
+// real user (or CI) can see why an install stopped.
+const LOG_DIR = path.join(ROOT, 'logs')
+const LOG_FILE = path.join(LOG_DIR, 'install-offline.log')
+fs.mkdirSync(LOG_DIR, { recursive: true })
+fs.appendFileSync(LOG_FILE, '\n===== install-offline ' + new Date().toISOString() + ' =====\n'
+  + '  node=' + process.version + ' exec=' + process.execPath + '\n'
+  + '  root=' + ROOT + ' argv=' + JSON.stringify(args) + '\n')
+function say(text) {
+  console.log(text)
+  try { fs.appendFileSync(LOG_FILE, text + '\n') } catch { /* best effort */ }
+}
 function die(stage, detail) {
-  console.log('')
-  console.log('  [ERROR] ' + stage + ' FAILED.')
-  if (detail) console.log('         ' + detail)
-  console.log('         Nothing was left half-installed that a retry cannot fix: the')
-  console.log('         database backup (if any) is untouched.')
+  say('')
+  say('  [ERROR] ' + stage + ' FAILED.')
+  if (detail) say('         ' + detail)
+  say('         Nothing was left half-installed that a retry cannot fix: the')
+  say('         database backup (if any) is untouched.')
+  say('         Full log: ' + LOG_FILE)
   process.exit(1)
 }
+function stage(n, title) { say(''); say('[' + n + '/9] ' + title + ' ...') }
 
-function stage(n, title) { console.log(''); console.log('[' + n + '/9] ' + title + ' ...') }
-
+// ------------------------------------------------------------- helpers
+function sleep(ms) {
+  // no external `timeout.exe` (a PATH dependency the offline context must
+  // never rely on) — a synchronous in-process wait instead
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
 function run(cmd, cmdArgs, opts) {
   const r = spawnSync(cmd, cmdArgs, Object.assign({ encoding: 'utf8', cwd: ROOT, windowsHide: true }, opts))
+  if (r.error) say('  [spawn] ' + path.basename(String(cmd)) + ' -> ' + r.error.code + ' (' + r.error.message.split('\n')[0] + ')')
   const out = ((r.stdout || '') + (r.stderr || '')).trim()
-  if (out) console.log(out.length > 4000 ? out.slice(0, 4000) + '\n  … (truncated — full output above)' : out)
+  if (out) say(out.length > 4000 ? out.slice(0, 4000) + '\n  … (truncated — full output above)' : out)
   return r
 }
+// absolute, PATH-independent helper binaries (the offline context runs with
+// a sanitized PATH in CI; a real machine may have PS off PATH as well)
+function sys(exe) { return path.join(process.env.SystemRoot || 'C:\\Windows', exe) }
+function powershell() { return sys('System32\\WindowsPowerShell\\v1.0\\powershell.exe') }
 
 // ---------------------------------------------------------------------
 // [1/9] stop the existing app + service (controlled — SCM stop first)
@@ -84,24 +116,30 @@ if (fs.existsSync(SERVICE_TOOL)) {
   const m = /"state"\s*:\s*"([A-Z_]+)"/.exec(st.stdout || '')
   const state = m ? m[1] : 'UNKNOWN'
   SERVICE_WAS_INSTALLED = state !== 'NOT_INSTALLED'
-  console.log('  service state: ' + state)
+  say('  service state: ' + state)
   if (state === 'RUNNING' || state === 'START_PENDING' || state === 'STOP_PENDING') {
-    console.log('  SCM stop (controlled shutdown) ...')
+    say('  SCM stop (controlled shutdown) ...')
     if (run(NODE, [SERVICE_TOOL, 'stop', ROOT]).status !== 0) die('service stop', 'SCM stop returned an error')
     // wait for STOPPED (poll the tool's own JSON — 30s)
     for (let i = 0; i < 15; i++) {
       const q = run(NODE, [SERVICE_TOOL, 'status', ROOT])
       const mm = /"state"\s*:\s*"([A-Z_]+)"/.exec(q.stdout || '')
       if (mm && mm[1] === 'STOPPED') break
-      spawnSync('timeout', ['/t', '2'], { shell: true, windowsHide: true })
+      sleep(2000)
     }
   }
 }
 // kill any leftover console/launcher node processes from THIS root
-// (PowerShell path match — the controlled path; force only as a fallback)
-run('powershell', ['-NoProfile', '-Command',
-  "Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '" + ROOT.replace(/'/g, "''") + "*' } | Stop-Process -Force -ErrorAction SilentlyContinue"])
-console.log('  existing stack stopped')
+// (PowerShell path match — the controlled path; force only as a fallback;
+// ABSOLUTE powershell.exe: a bare 'powershell' is a PATH lookup)
+const PS = powershell()
+if (fs.existsSync(PS)) {
+  run(PS, ['-NoProfile', '-Command',
+    "Get-Process node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '" + ROOT.replace(/'/g, "''") + "*' } | Stop-Process -Force -ErrorAction SilentlyContinue"])
+} else {
+  say('  (powershell.exe not found at the system location — skipping the leftover-process sweep)')
+}
+say('  existing stack stopped')
 
 // ---------------------------------------------------------------------
 // [2/9] verify the offline payload (every missing item named EXACTLY)
@@ -112,6 +150,7 @@ const checks = [
   [path.join(ROOT, '.next', 'standalone', 'node_modules', '.prisma', 'client'), 'the standalone Prisma client + query engine'],
   [path.join(ROOT, 'node_modules', '.prisma', 'client'), 'the root Prisma client + query engine'],
   [PRISMA_CLI, 'the Prisma CLI (node_modules\\prisma\\build\\index.js)'],
+  [path.join(ROOT, 'scripts', 'lib', 'dburl.cjs'), 'scripts\\lib\\dburl.cjs (the shared DATABASE_URL builder)'],
   [path.join(ROOT, 'scripts', 'dburl-from-path.mjs'), 'scripts\\dburl-from-path.mjs'],
   [DB_ADMIN_CJS, 'scripts\\db-admin.cjs (transpiled at build time)'],
   [path.join(ROOT, 'scripts', 'env-ensure.js'), 'scripts\\env-ensure.js'],
@@ -128,7 +167,7 @@ const engines = fs.existsSync(enginesDir) ? fs.readdirSync(enginesDir).filter(f 
 if (!engines.length) die('payload verification', 'MISSING: the Prisma schema engine in node_modules\\@prisma\\engines (bundled at build time)')
 // the bundled runtime must be able to run a child (proves node.exe is healthy)
 if (run(NODE, ['-e', 'process.exit(0)']).status !== 0) die('payload verification', 'the bundled node.exe cannot run')
-console.log('  [OK] runtime + prebuilt app + engines + DLLs verified')
+say('  [OK] runtime + prebuilt app + engines + DLLs verified')
 
 // ---------------------------------------------------------------------
 // [3/9] DATABASE_URL (raw path — v1.9.2 lesson)
@@ -137,7 +176,7 @@ stage(3, 'Building DATABASE_URL')
 const urlR = run(NODE, [path.join(ROOT, 'scripts', 'dburl-from-path.mjs'), DB_FILE])
 const DBURL = (urlR.stdout || '').trim().split(/\r?\n/).pop() || ''
 if (!DBURL.startsWith('file:')) die('DATABASE_URL', 'dburl-from-path.mjs printed nothing usable')
-console.log('  ' + DBURL)
+say('  ' + DBURL)
 const DBENV = { ...process.env, DATABASE_URL: DBURL }
 
 // ---------------------------------------------------------------------
@@ -147,9 +186,9 @@ stage(4, 'Database backup check')
 const UPGRADE = fs.existsSync(DB_FILE)
 if (UPGRADE) {
   if (run(NODE, [DB_ADMIN_CJS, 'backup'], { env: DBENV }).status !== 0) die('database backup', 'the upgrade STOPS here — never continue without a valid backup')
-  console.log('  [OK] backup created inside db\\backups')
+  say('  [OK] backup created inside db\\backups')
 } else {
-  console.log('  No existing database - fresh install, no backup needed.')
+  say('  No existing database - fresh install, no backup needed.')
 }
 
 // ---------------------------------------------------------------------
@@ -163,7 +202,7 @@ if (!UPGRADE) {
   fs.mkdirSync(path.dirname(DB_FILE), { recursive: true })
   dbPush('schema creation')
 } else {
-  console.log('  (schema convergence runs AFTER the data migrations — see [5b])')
+  say('  (schema convergence runs AFTER the data migrations — see [5b])')
 }
 
 // ---------------------------------------------------------------------
@@ -192,10 +231,10 @@ const stR = run(NODE, [DB_ADMIN_CJS, 'status'], { env: DBENV })
 const m2 = /DB_STATE=(\S+)/.exec(stR.stdout || '')
 if (!m2) die('database status', 'DB_STATE could not be read')
 const DB_STATE = m2[1]
-console.log('  Database state: ' + DB_STATE)
+say('  Database state: ' + DB_STATE)
 let DBMODE
 if (DB_STATE === 'DATA') {
-  console.log('  An existing database was found - your data is KEPT (nothing is deleted).')
+  say('  An existing database was found - your data is KEPT (nothing is deleted).')
   DBMODE = 'KEEP'
 } else if (DB_STATE === 'EMPTY') {
   if (run(NODE, [DB_ADMIN_CJS, 'ensure-admin'], { env: DBENV }).status !== 0) die('admin initialization', 'ensure-admin output above')
@@ -210,45 +249,80 @@ if (DB_STATE === 'DATA') {
 stage(8, 'Version stamp')
 const pv = run(NODE, [DB_ADMIN_CJS, 'stamp-version'], { env: DBENV })
 const pm = /PREV_VERSION=(\S+)/.exec(pv.stdout || '')
-if (pm) console.log('  Upgraded from version: ' + pm[1])
-console.log('  Installed version recorded: v' + require(path.join(ROOT, 'package.json')).version)
+if (pm) say('  Upgraded from version: ' + pm[1])
+say('  Installed version recorded: v' + require(path.join(ROOT, 'package.json')).version)
 
 // ---------------------------------------------------------------------
 // [9/9] Windows Service (bundled runtime) + HTTP up-check
 // ---------------------------------------------------------------------
 stage(9, 'Windows Service + first boot')
+// the service must run under the BUNDLED runtime ({app}\runtime\node.exe).
+// An existing service registered by an OLDER (online) install points at
+// whatever node installed it back then — if that Node.js is later removed,
+// the service breaks. An offline upgrade RE-REGISTERS the service with the
+// bundled runtime (the service is stateless; files/db are untouched).
+const serviceRunsBundledRuntime = () => {
+  // The service binary is the WinSW WRAPPER (scripts\service\daemon\
+  // hozorplus.exe) — the NODE it spawns lives in the WinSW XML's
+  // <executable> element next to it, NOT in the SCM binPath. An older
+  // (online) install registered the runner/user's node.exe there; the
+  // bundled runtime must replace it (§2: the service uses the internal
+  // runtime).
+  const daemonDir = path.join(ROOT, 'scripts', 'service', 'daemon')
+  let xml = ''
+  try {
+    for (const f of fs.readdirSync(daemonDir)) {
+      if (f.toLowerCase().endsWith('.xml')) {
+        try { xml += fs.readFileSync(path.join(daemonDir, f), 'utf8') } catch { /* unreadable */ }
+      }
+    }
+  } catch { /* daemon dir missing -> not registered with the wrapper config */ }
+  const bundled = xml.toLowerCase().includes(path.join(ROOT, 'runtime').toLowerCase())
+  say('  service wrapper config: ' + (xml
+    ? (/&lt;executable&gt;([^&]+)&lt;/.exec(xml) || /<executable>([^<]+)</.exec(xml) || [])[1] || '(executable element not parsed)'
+    : '(no WinSW XML found — fresh or cleaned)'))
+  return bundled
+}
 if (!NO_SERVICE) {
   if (SERVICE_WAS_INSTALLED) {
-    console.log('  service already registered - starting the NEW files with it ...')
-    if (run(NODE, [SERVICE_TOOL, 'start', ROOT]).status !== 0) die('service start', 'SCM start returned an error')
+    if (serviceRunsBundledRuntime()) {
+      say('  service already registered with the bundled runtime - starting the NEW files with it ...')
+      if (run(NODE, [SERVICE_TOOL, 'start', ROOT]).status !== 0) die('service start', 'SCM start returned an error')
+    } else {
+      say('  service exists but does NOT use the bundled runtime - re-registering it with {app}\\runtime\\node.exe ...')
+      if (run(NODE, [SERVICE_TOOL, 'uninstall', ROOT]).status !== 0) die('service re-register (uninstall)', 'the old service could not be removed')
+      sleep(2000)
+      const r = run(NODE, [SERVICE_TOOL, 'install', ROOT])
+      if (r.status !== 0) die('service re-register (install)', 'the tool output above names the exact cause')
+    }
   } else {
-    console.log('  installing the service with the BUNDLED runtime ...')
+    say('  installing the service with the BUNDLED runtime ...')
     const r = run(NODE, [SERVICE_TOOL, 'install', ROOT])
     const already = /already installed/i.test((r.stdout || '') + (r.stderr || ''))
     if (r.status !== 0 && !already) die('service install', 'the tool output above names the exact cause')
     if (r.status !== 0 && already) { if (run(NODE, [SERVICE_TOOL, 'start', ROOT]).status !== 0) die('service start', 'SCM start returned an error') }
   }
-  // HTTP up-check (the service needs a few seconds to boot the stack)
+  // HTTP up-check through the BUNDLED runtime itself (no PowerShell/PATH
+  // dependency): a node one-liner against the loopback listener
+  const HTTP_PROBE = "require('http').get('http://127.0.0.1:' + (process.env.PORT || '3000') + '/', function (r) { console.log(r.statusCode); process.exit(0) }).on('error', function () { process.exit(1) })"
   let up = false
   for (let i = 0; i < 60 && !up; i++) {
-    spawnSync('timeout', ['/t', '2'], { shell: true, windowsHide: true })
-    const http = spawnSync('powershell', ['-NoProfile', '-Command',
-      "try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/' -UseBasicParsing -TimeoutSec 3; if ($r.StatusCode -eq 200) { 'UP' } } catch { }"],
-      { encoding: 'utf8', windowsHide: true })
-    if ((http.stdout || '').includes('UP')) up = true
+    sleep(2000)
+    const http = run(NODE, ['-e', HTTP_PROBE], { timeout: 5000 })
+    if ((http.stdout || '').trim() === '200') up = true
   }
   if (!up) die('first boot check', 'the service did not answer HTTP 200 on :3000 within 120s')
-  console.log('  [OK] the web server answered HTTP 200 on :3000')
+  say('  [OK] the web server answered HTTP 200 on :3000')
 }
 
-console.log('')
-console.log('==========================================================')
-console.log('  INSTALLATION COMPLETE  -  HozorPlus v' + require(path.join(ROOT, 'package.json')).version + '  (OFFLINE)')
-console.log('==========================================================')
-console.log('')
-console.log('  1.  The Windows service is RUNNING - the app is at http://localhost:3000')
-console.log('  2.  START.bat (desktop shortcut) opens the UI too - it uses the')
-console.log('      bundled runtime, no system Node.js is needed.')
-if (DBMODE === 'EMPTY') console.log('  3.  First login: open the file  db\\FIRST-LOGIN.txt')
-else if (DBMODE === 'KEEP') console.log('  3.  Login with your existing user accounts (data was preserved)')
-console.log('')
+say('')
+say('==========================================================')
+say('  INSTALLATION COMPLETE  -  HozorPlus v' + require(path.join(ROOT, 'package.json')).version + '  (OFFLINE)')
+say('==========================================================')
+say('')
+say('  1.  The Windows service is RUNNING - the app is at http://localhost:3000')
+say('  2.  START.bat (desktop shortcut) opens the UI too - it uses the')
+say('      bundled runtime, no system Node.js is needed.')
+if (DBMODE === 'EMPTY') say('  3.  First login: open the file  db\\FIRST-LOGIN.txt')
+else if (DBMODE === 'KEEP') say('  3.  Login with your existing user accounts (data was preserved)')
+say('')

@@ -9,13 +9,20 @@
 ;   * node_modules\     — the full production dependency tree with the
 ;                          win32-x64 natives (sharp, SWC-free runtime, …)
 ;   * prisma\           — schema + the bundled query/schema engines
-;   * tools\, mini-services\, scripts\ (runtime only)
+;   * tools\, mini-services\, scripts\ (runtime only, incl. scripts\lib)
 ;
 ; At INSTALL time NOTHING is downloaded: no npm, no `next build`, no
 ; `prisma generate`, no winget, no Node.js install. scripts\offline\
 ; install-offline.cjs (run by the BUNDLED runtime\node.exe) does the
 ; database init, migrations, admin, service install and the first-boot
-; check — 100% offline.
+; check — 100% offline. Its full output is teed to {app}\logs\
+; install-offline.log.
+;
+; FAILURE IS FATAL (§7 of the offline mission): the installer chain runs in
+; [Code] (ssPostInstall) — NOT in the post-wizard Run section, where a
+; non-zero child exit code is silently IGNORED by Inno Setup. A failed
+; backup/migration/admin step aborts Setup with a non-zero exit code (the
+; log names the exact stage).
 ;
 ; The AppId is IDENTICAL to the online installer (hozorplus.iss):
 ; an existing v1.10.x installation is upgraded IN PLACE (same dir, same
@@ -80,25 +87,20 @@ Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "میا�
 
 [Files]
 ; the WHOLE offline payload: runtime\, .next\standalone, node_modules\,
-; prisma\, scripts\, tools\, mini-services\, package.json, START.bat …
+; prisma\, scripts\ (incl. scripts\lib), tools\, mini-services\, package.json, START.bat …
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Dirs]
 ; the database directory is created explicitly so the uninstaller knows it
 ; is app-owned data; db\*.db, .env and db\backups are preserved on uninstall
 Name: "{app}\db"; Flags: uninsneveruninstall
+; the install log directory (install-offline.cjs tees everything here)
+Name: "{app}\logs"
 
 [Icons]
 Name: "{group}\شروع حضور+"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\installer\hozorplus.ico"
 Name: "{group}\حذف حضور+"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\شروع حضور+"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\installer\hozorplus.ico"; Tasks: desktopicon
-
-[Run]
-; the offline installer chain (run by the BUNDLED runtime — the machine's
-; PATH is never consulted): stop existing → backup-if-upgrade → schema →
-; migrations → .env → admin → version stamp → service install+start →
-; HTTP first-boot check. Fully offline, unattended-safe.
-Filename: "{app}\runtime\node.exe"; Parameters: """{app}\scripts\offline\install-offline.cjs"" --unattended --root ""{app}"""; WorkingDir: "{app}"; Flags: runhidden; StatusMsg: "راه‌اندازی آفلاین: دیتابیس، مهاجرت‌ها، سرویس ویندوز و اجرای اولیه…"
 
 [UninstallRun]
 ; stop + remove the service FIRST (with the BUNDLED runtime — no PATH node),
@@ -114,18 +116,78 @@ Type: filesandordirs; Name: "{app}\.next"
 Type: filesandordirs; Name: "{app}\runtime"
 
 [Code]
-procedure CurStepChanged(CurStep: TSetupStep);
+const
+  // the REAL SCM key of the HozorPlus service — Get-Service matches the
+  // DISPLAY name ('HozorPlus') but sc.exe does NOT; the v1.11.0 first build
+  // stopped nothing because it called `sc stop HozorPlus` (display name)
+  SvcKey = 'hozorplus.exe';
+
+procedure StopTheRunningApp;
 var
   ResultCode: Integer;
 begin
   // BEFORE installing over an existing copy (upgrade): stop the running
   // app/service so no file is locked and the DB is closed cleanly. sc.exe
-  // only — works before any payload file exists on disk.
-  if CurStep = ssInstall then
-  begin
-    Exec(GetEnv('SYSTEMROOT') + '\System32\sc.exe', 'stop HozorPlus', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill', '/f /t /fi "WINDOWTITLE eq HozorPlus Server*"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill', '/f /t /fi "WINDOWTITLE eq HozorPlus - Installer*"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec('taskkill', '/f /t /fi "WINDOWTITLE eq HozorPlus - Offline Installer*"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // only — works before any payload file exists on disk. Both the SCM KEY
+  // (real) and the display name (older registrations) are attempted.
+  Exec(GetEnv('SYSTEMROOT') + '\System32\sc.exe', 'stop ' + SvcKey, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(GetEnv('SYSTEMROOT') + '\System32\sc.exe', 'stop HozorPlus', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill', '/f /t /fi "WINDOWTITLE eq HozorPlus Server*"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill', '/f /t /fi "WINDOWTITLE eq HozorPlus - Installer*"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('taskkill', '/f /t /fi "WINDOWTITLE eq HozorPlus - Offline Installer*"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(2000);
+end;
+
+function TailOfInstallLog(MaxLines: Integer): String;
+var
+  Lines: TArrayOfString;
+  Count, I, First: Integer;
+begin
+  Result := '';
+  if LoadStringsFromFile(ExpandConstant('{app}\logs\install-offline.log'), Lines) then begin
+    Count := GetArrayLength(Lines);
+    if Count > MaxLines then First := Count - MaxLines else First := 0;
+    for I := First to Count - 1 do
+      Result := Result + Lines[I] + #13#10;
   end;
+end;
+
+procedure RunOfflineInstallerChain;
+var
+  ResultCode: Integer;
+  Params: String;
+  Tail: String;
+begin
+  WizardForm.StatusLabel.Caption := 'راه‌اندازی آفلاین: دیتابیس، مهاجرت‌ها، سرویس ویندوز و اجرای اولیه…';
+  // the BUNDLED runtime — the machine's PATH is never consulted
+  Params := '"' + ExpandConstant('{app}\scripts\offline\install-offline.cjs') + '"' +
+    ' --unattended --root "' + ExpandConstant('{app}') + '"';
+  if not Exec(ExpandConstant('{app}\runtime\node.exe'), Params, ExpandConstant('{app}'),
+       SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
+    // the process could not even be CREATED
+    MsgBox('offline installer: runtime\node.exe failed to start (' +
+      SysErrorMessage(ResultCode) + ')', mbError, MB_OK);
+    Abort;
+  end;
+  if ResultCode <> 0 then begin
+    Tail := TailOfInstallLog(18);
+    if Tail <> '' then
+      MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
+        'The last log lines (full log: {app}\logs\install-offline.log):' + #13#10#13#10 + Tail,
+        mbError, MB_OK)
+    else
+      MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
+        'No log was written — see {app}\logs\install-offline.log', mbError, MB_OK);
+    // §7: a failed backup/migration/admin step STOPS the install — the
+    // setup exits non-zero (silent/VERYSILENT mode included)
+    Abort;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    StopTheRunningApp;
+  if CurStep = ssPostInstall then
+    RunOfflineInstallerChain;
 end;

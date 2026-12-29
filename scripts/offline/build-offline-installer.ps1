@@ -153,6 +153,15 @@ $scriptIncludes = @(
   'migrate-v1.9.2.mjs', 'migrate-v1.9.3.mjs', 'migrate-v1.10.0.mjs', 'migrate-v1.10.3.mjs'
 )
 foreach ($f in $scriptIncludes) { Copy-Item (Join-Path $Root "scripts\$f") (Join-Path $Stage "scripts\$f") -Force }
+# v1.11.0 hotfix: scripts\lib\dburl.cjs is a TRANSITIVE dependency of BOTH
+# staged consumers (dburl-from-path.mjs imports ./lib/dburl.cjs, and
+# start-windows.js requires ./lib/dburl.cjs). It was missing from the staged
+# payload — on a FRESH machine install-offline stage 3 died on
+# ERR_MODULE_NOT_FOUND before the database was ever created (the CI upgrade
+# job passed only because the pre-existing v1.10.3 checkout already had the
+# file on disk). Only dburl.cjs ships — pinned-schema.ts is dev-only.
+New-Item -ItemType Directory -Path (Join-Path $Stage 'scripts\lib') | Out-Null
+Copy-Item (Join-Path $Root 'scripts\lib\dburl.cjs') (Join-Path $Stage 'scripts\lib\dburl.cjs') -Force
 New-Item -ItemType Directory -Path (Join-Path $Stage 'scripts\offline') | Out-Null
 Copy-Item (Join-Path $Root 'scripts\offline\install-offline.cjs') (Join-Path $Stage 'scripts\offline') -Force
 New-Item -ItemType Directory -Path (Join-Path $Stage 'scripts\service') | Out-Null
@@ -188,6 +197,7 @@ foreach ($p in @(
   'node_modules\prisma\build\index.js',
   'node_modules\.prisma\client',
   'node_modules\@prisma\engines',
+  'scripts\lib\dburl.cjs',
   'scripts\offline\install-offline.cjs',
   'scripts\service\hozor-service-tool.js',
   'runtime\node.exe',
@@ -196,6 +206,34 @@ foreach ($p in @(
   if (-not (Test-Path (Join-Path $Stage $p))) { throw "MISSING from the offline payload: $p" }
 }
 Write-Host ("  payload staged at " + $Stage + " (" + [math]::Round((Get-ChildItem $Stage -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1) + " MB)")
+
+# ------------------------------------------------ 7g. staged-payload SMOKE
+# v1.11.0 hotfix guard: the staged scripts must be IMPORT-COMPLETE, not just
+# present. dburl-from-path.mjs is executed BY install-offline at install time
+# (stage 3) and imports ./lib/dburl.cjs — run the STAGED copy, with a SPACED
+# dummy path, under the runner's node right now: a missing transitive
+# dependency fails the BUILD instead of the user's install. Also syntax-check
+# every staged script (node --check) so a truncated file can never ship.
+Step "[7g/8] staged-payload smoke (import-complete + syntax)"
+$dummyDb = Join-Path $Stage 'db\custom.db'
+$smoke = & node (Join-Path $Stage 'scripts\dburl-from-path.mjs') $dummyDb 2>&1
+if ($LASTEXITCODE -ne 0 -or "$smoke" -notmatch '^file:') {
+  throw "STAGED dburl-from-path.mjs smoke FAILED (exit=$LASTEXITCODE): $smoke — the staged scripts are not import-complete"
+}
+Write-Host ("  [OK] staged dburl smoke: " + ($smoke | Select-Object -First 1))
+$stageNode = Join-Path $Stage 'runtime\node.exe'
+foreach ($f in @(
+  'scripts\lib\dburl.cjs', 'scripts\offline\install-offline.cjs',
+  'scripts\start-windows.js', 'scripts\env-ensure.js',
+  'scripts\service\hozor-service-tool.js', 'scripts\service\hozor-service-entry.js',
+  'scripts\service\single-instance.cjs'
+)) {
+  $full = Join-Path $Stage $f
+  # node --check works for .cjs; the .js service scripts are CJS too — check via the staged runtime
+  & $stageNode --check $full 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "STAGED $f failed node --check — truncated/broken payload" }
+}
+Write-Host '  [OK] all staged entry-point scripts parse under the bundled runtime'
 
 # ---------------------------------------------------------------- 8. ISCC
 Step "[8/8] ISCC -> $ExeName"

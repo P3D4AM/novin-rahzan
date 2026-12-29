@@ -57,6 +57,11 @@ if (cjs) {
   while ((m = localIWR.exec(code)) !== null) if (!/127\.0\.0\.1|localhost/.test(m[0])) iwrOk = false
   check('Invoke-WebRequest is used ONLY against loopback', iwrOk)
   check('install-offline.cjs uses process.execPath (the bundled runtime)', code.includes('process.execPath'))
+  // v1.11.0 hotfix regression pin: dburl-from-path.mjs imports ./lib/dburl.cjs
+  // — the payload verification must check the TRANSITIVE dependency too, or
+  // a fresh install dies at stage 3 with ERR_MODULE_NOT_FOUND (no database)
+  check('install-offline.cjs verifies scripts\\lib\\dburl.cjs (the transitive dep)', /dburl\.cjs/.test(code) && /'scripts',\s*'lib',\s*'dburl\.cjs'/.test(cjs))
+  check('install-offline.cjs tees its output to logs\\install-offline.log', /install-offline\.log/.test(cjs))
   // the backup runs through the DB_ADMIN_CJS helper with the 'backup' arg
   check('install-offline.cjs backs up before an upgrade', /DB_ADMIN_CJS, 'backup'/.test(code))
   check('install-offline.cjs refuses an unknown DB state', /DB_STATE|is an ERROR state/.test(code))
@@ -85,6 +90,15 @@ if (iss && onlineIss) {
   check('offline.iss preserves db\\ on uninstall (uninsneveruninstall)', iss.includes('uninsneveruninstall'))
   check('offline.iss output name is the Offline-Setup convention', /Windows-Offline-Setup/.test(iss))
   check('offline.iss stops the service BEFORE copying files (ssInstall)', /ssInstall/.test(iss) && /sc\.exe.*stop HozorPlus/.test(iss.replace(/'/g, "'")))
+  // v1.11.0 hotfix: Get-Service matches the DISPLAY name but sc.exe does
+  // NOT — stopping by the display name stopped NOTHING. The REAL SCM key
+  // (verified with `sc getkeyname`) is 'hozorplus.exe'.
+  check('offline.iss stops the service by the REAL SCM key (hozorplus.exe)', /sc\.exe',\s*'stop '\s*\+\s*SvcKey/.test(iss) || /'stop hozorplus\.exe'/.test(iss) || /SvcKey = 'hozorplus\.exe'/.test(iss))
+  // §7 (data safety): an installer-chain failure must STOP the install —
+  // [Run] exit codes are IGNORED by Inno, so the chain must run from [Code]
+  // (ssPostInstall) and Abort() the setup when the child exits non-zero
+  check('offline.iss runs the chain in [Code] ssPostInstall (not the blind [Run])', /ssPostInstall/.test(iss) && /RunOfflineInstallerChain/.test(iss) && !/\[Run\]/.test(iss))
+  check('offline.iss ABORTS the setup when the chain fails (§7)', /if ResultCode <> 0/.test(iss) && /Abort;/.test(iss))
 }
 
 // 4. START.bat: bundled runtime preferred, PATH fallback (online unchanged)
@@ -103,6 +117,11 @@ if (builder && cjs) {
   const runtimeFiles = ['start-windows.js', 'dburl-from-path.mjs', 'env-ensure.js', 'db-admin.cjs',
     'hozor-service-tool.js', 'hozor-service-entry.js', 'single-instance.cjs', 'install-offline.cjs']
   for (const f of runtimeFiles) check(`builder stages ${f}`, builder.includes(f))
+  // v1.11.0 hotfix regression pin: scripts\lib\dburl.cjs is a TRANSITIVE
+  // dependency of dburl-from-path.mjs AND start-windows.js — it was missing
+  // from the staged payload and a FRESH offline install died at stage 3
+  check('builder stages scripts\\lib\\dburl.cjs (the v1.11.0 fresh-install hotfix)', /lib\\dburl\.cjs/.test(builder) && /scripts\\lib/.test(builder))
+  check('builder SMOKE-runs the staged dburl-from-path.mjs (import-complete)', /dburl-from-path\.mjs/.test(builder) && /smoke/i.test(builder))
   check('builder bundles the node runtime (node.exe)', /node\.exe/.test(builder))
   check('builder runs npm ci (never on the user machine)', /npm ci/.test(builder))
   check('builder runs next build at BUILD time', /build-with-lock\.js/.test(builder))

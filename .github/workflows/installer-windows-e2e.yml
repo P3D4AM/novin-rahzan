@@ -1189,10 +1189,32 @@ jobs:
           $lock = Join-Path $env:GITHUB_WORKSPACE '.hozorplus-service.lock'
           Set-Content -Path $lock -Value '999999999'   # a pid that cannot exist
           Restart-Service HozorPlus -Force
-          $deadline = (Get-Date).AddSeconds(120)
+          $deadline = (Get-Date).AddSeconds(180)
           while ((Get-Service HozorPlus).Status -ne 'Running' -and (Get-Date) -lt $deadline) { Start-Sleep 2 }
-          if ((Get-Service HozorPlus).Status -ne 'Running') { Write-Error 'stale lock blocked the service restart'; exit 1 }
-          Write-Host 'SVC6 OK — stale (dead-pid) lock was taken over, service restarted'
+          if ((Get-Service HozorPlus).Status -ne 'Running') {
+            # DIAGNOSE before failing — the message below is an accusation,
+            # the evidence decides what actually happened
+            Write-Host '=== SVC6 timeout diagnostics ==='
+            Write-Host '--- sc query ---'
+            sc.exe query hozorplus.exe
+            Write-Host '--- sc qc (binPath) ---'
+            sc.exe qc hozorplus.exe
+            Write-Host '--- lock file now ---'
+            if (Test-Path $lock) { $holder = (Get-Content $lock -Raw).Trim(); Write-Host "holder pid on disk: $holder"; if ($holder) { $p = Get-Process -Id $holder -ErrorAction SilentlyContinue; Write-Host ("holder process alive: " + [bool]$p) } } else { Write-Host 'lock file GONE (no holder)' }
+            Write-Host '--- listeners on :3000/:3003 ---'
+            Get-NetTCPConnection -LocalPort 3000,3003 -State Listen -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-Host
+            Write-Host '--- service log tail ---'
+            Get-ChildItem "$env:GITHUB_WORKSPACE\logs\service" -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "--- $($_.Name) (tail) ---"; Get-Content $_.FullName -Tail 12 }
+            Write-Error 'stale lock blocked the service restart (see the diagnostics above)'
+            exit 1
+          }
+          # the takeover PROOF (not just "the service is up"): the lock file
+          # must now be held by a LIVE process — the new service entry
+          $holder = (Get-Content $lock -Raw).Trim()
+          if (-not $holder -or $holder -eq '999999999') { Write-Error "lock file still contains '$holder' — the takeover never happened"; exit 1 }
+          $holderProc = Get-Process -Id ([int]$holder) -ErrorAction SilentlyContinue
+          if (-not $holderProc) { Write-Error "lock holder pid $holder is NOT a live process — the takeover wrote a stale pid"; exit 1 }
+          Write-Host "SVC6 OK — stale (dead-pid) lock was taken over by the new service entry (pid $holder, live: $($holderProc.ProcessName))"
           exit 0
 
       - name: SVC7 — service logs exist and are reviewable
