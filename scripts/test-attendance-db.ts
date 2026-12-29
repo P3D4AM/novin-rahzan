@@ -839,15 +839,25 @@ async function main() {
       // future on 2026-12-20 itself and the suite rotted on the exact date it
       // was testing. +10 days is always beyond every boundary (window end,
       // Tehran midnight, calendar-day rollover) on any run date.
+      // v1.11.0 CI fix: +10 COLLIDED WITH THE IRANIAN WEEKEND — when
+      // Tehran-today is a TUESDAY, +10 lands on a FRIDAY and the (correct)
+      // engine computes the weekend OFF, not PENDING (first observed on
+      // Tuesday 2026-12-29; Sunday runs like 2026-12-27 landed on a Wednesday
+      // and passed). Advance the candidate past any Friday so the check
+      // tests what it means to test: a future WORKDAY that has not started.
       const tehranNow = new Date(Date.now() + 3.5 * 3600 * 1000)
       const FUT = new Date(Date.UTC(tehranNow.getUTCFullYear(), tehranNow.getUTCMonth(), tehranNow.getUTCDate() + 10))
+      while (FUT.getUTCDay() === 5) FUT.setUTCDate(FUT.getUTCDate() + 1)
       await recalcRange([pF.id], FUT, FUT)
       const future = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: FUT } } })
       check('future shift day, no punches → PENDING (relative day, immune to the run date)', future !== null && future.status === 'PENDING')
       // boundary: a day whose shift window has JUST ended (Tehran today-1) is
       // determinable ABSENT, while a day whose window has not started
       // (Tehran today+1) stays PENDING — no −6h buffer, exact instants.
+      // (v1.11.0 CI fix: same weekend guard — Tehran-Saturday runs would
+      // have yesterday=FRIDAY → the (correct) engine says OFF, not ABSENT.)
       const Y = new Date(Date.UTC(tehranNow.getUTCFullYear(), tehranNow.getUTCMonth(), tehranNow.getUTCDate() - 1))
+      while (Y.getUTCDay() === 5) Y.setUTCDate(Y.getUTCDate() - 1)
       await recalcRange([pF.id], Y, Y)
       const y = await db.dailyAttendance.findUnique({ where: { personId_date: { personId: pF.id, date: Y } } })
       check('yesterday shift day (window fully ended) → ABSENT, day-after-tomorrow → PENDING — exact boundary, relative to the run date', y !== null && y.status === 'ABSENT')
