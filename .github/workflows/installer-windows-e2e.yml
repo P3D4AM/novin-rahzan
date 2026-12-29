@@ -1211,10 +1211,10 @@ jobs:
           # the takeover PROOF (not just "the service is up"): the lock file
           # must now be held by a LIVE process — the new service entry
           $holder = (Get-Content $lock -Raw).Trim()
-          if (-not $holder -or $holder -eq '999999999') { Write-Error "lock file still contains '$holder' — the takeover never happened"; exit 1 }
+          if (-not $holder -or $holder -eq '999999999') { Write-Error "lock file still contains '$holder' - the takeover never happened"; exit 1 }
           $holderProc = Get-Process -Id ([int]$holder) -ErrorAction SilentlyContinue
-          if (-not $holderProc) { Write-Error "lock holder pid $holder is NOT a live process — the takeover wrote a stale pid"; exit 1 }
-          Write-Host "SVC6 OK — stale (dead-pid) lock was taken over by the new service entry (pid $holder, live: $($holderProc.ProcessName))"
+          if (-not $holderProc) { Write-Error "lock holder pid $holder is NOT a live process - the takeover wrote a stale pid"; exit 1 }
+          Write-Host "SVC6 OK - stale (dead-pid) lock was taken over by the new service entry (pid $holder, live: $($holderProc.ProcessName))"
           exit 0
 
       - name: SVC7 — service logs exist and are reviewable
