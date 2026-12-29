@@ -165,19 +165,27 @@ begin
   if not Exec(ExpandConstant('{app}\runtime\node.exe'), Params, ExpandConstant('{app}'),
        SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
     // the process could not even be CREATED
-    MsgBox('offline installer: runtime\node.exe failed to start (' +
-      SysErrorMessage(ResultCode) + ')', mbError, MB_OK);
+    if not WizardSilent() then
+      MsgBox('offline installer: runtime\node.exe failed to start (' +
+        SysErrorMessage(ResultCode) + ')', mbError, MB_OK);
     Abort;
   end;
   if ResultCode <> 0 then begin
     Tail := TailOfInstallLog(18);
-    if Tail <> '' then
-      MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
-        'The last log lines (full log: {app}\logs\install-offline.log):' + #13#10#13#10 + Tail,
-        mbError, MB_OK)
-    else
-      MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
-        'No log was written — see {app}\logs\install-offline.log', mbError, MB_OK);
+    // NEVER MsgBox in silent/unattended mode: /SUPPRESSMSGBOXES suppresses
+    // only SETUP'S OWN message boxes — a [Code] MsgBox in /VERYSILENT waits
+    // for a click that never comes and hangs the setup forever (run #9 hung
+    // two CI jobs for ~2h on exactly this). Silent failures Abort at once;
+    // the full detail is in {app}\logs\install-offline.log (CI prints it).
+    if not WizardSilent() then begin
+      if Tail <> '' then
+        MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
+          'The last log lines (full log: {app}\logs\install-offline.log):' + #13#10#13#10 + Tail,
+          mbError, MB_OK)
+      else
+        MsgBox('The offline setup step failed (exit code ' + IntToStr(ResultCode) + ').' + #13#10 +
+          'No log was written — see {app}\logs\install-offline.log', mbError, MB_OK);
+    end;
     // §7: a failed backup/migration/admin step STOPS the install — the
     // setup exits non-zero (silent/VERYSILENT mode included)
     Abort;

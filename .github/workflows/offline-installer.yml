@@ -95,6 +95,7 @@ jobs:
           name: offline-setup-exe
           path: offline-exe
       - name: Install — sanitized PATH + firewall-blocked, spaced dir
+        timeout-minutes: 30
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -142,6 +143,7 @@ jobs:
           exit 0
 
       - name: Verify — DB, admin, service, HTTP login (still offline context)
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -174,6 +176,7 @@ jobs:
           exit 0
 
       - name: Single instance + START.bat under the bundled runtime (offline)
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -190,6 +193,7 @@ jobs:
           exit 0
 
       - name: SCM restart survives (offline)
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -224,6 +228,7 @@ jobs:
           exit 0
 
       - name: UNINSTALL — user data must survive
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -265,6 +270,7 @@ jobs:
           name: offline-setup-exe
           path: offline-exe
       - name: Install the PREVIOUS released version (v1.10.3, from its tag)
+        timeout-minutes: 45
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -332,6 +338,7 @@ jobs:
           exit 0
 
       - name: UPGRADE — the OFFLINE exe over v1.10.3 (network blocked)
+        timeout-minutes: 30
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -368,6 +375,7 @@ jobs:
           exit 0
 
       - name: VERIFY — sentinel data + .env preserved (the REAL proof)
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

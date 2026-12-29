@@ -89,14 +89,24 @@ function die(stage, detail) {
 function stage(n, title) { say(''); say('[' + n + '/9] ' + title + ' ...') }
 
 // ------------------------------------------------------------- helpers
+// HARD CEILING on every child process: a wedged child (observed with the
+// async node-windows install chain) must die loudly with the stage named,
+// never hang the whole setup (run #9 hung 2 CI jobs for ~2h). Individual
+// callers may pass a shorter timeout via opts.
+const CHILD_TIMEOUT_MS = 20 * 60 * 1000
 function sleep(ms) {
   // no external `timeout.exe` (a PATH dependency the offline context must
   // never rely on) — a synchronous in-process wait instead
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 function run(cmd, cmdArgs, opts) {
-  const r = spawnSync(cmd, cmdArgs, Object.assign({ encoding: 'utf8', cwd: ROOT, windowsHide: true }, opts))
-  if (r.error) say('  [spawn] ' + path.basename(String(cmd)) + ' -> ' + r.error.code + ' (' + r.error.message.split('\n')[0] + ')')
+  const r = spawnSync(cmd, cmdArgs, Object.assign({ encoding: 'utf8', cwd: ROOT, windowsHide: true, timeout: CHILD_TIMEOUT_MS }, opts))
+  if (r.error) {
+    const what = r.error.code === 'ETIMEDOUT'
+      ? 'TIMED OUT after ' + Math.round((opts && opts.timeout ? opts.timeout : CHILD_TIMEOUT_MS) / 1000) + 's (killed)'
+      : r.error.code + ' (' + String(r.error.message || '').split('\n')[0] + ')'
+    say('  [spawn] ' + path.basename(String(cmd)) + ' -> ' + what)
+  }
   const out = ((r.stdout || '') + (r.stderr || '')).trim()
   if (out) say(out.length > 4000 ? out.slice(0, 4000) + '\n  … (truncated — full output above)' : out)
   return r
