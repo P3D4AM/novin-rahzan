@@ -934,10 +934,16 @@ jobs:
           # PowerShell: with EAP=Stop a native stderr line becomes a
           # terminating NativeCommandError — the v1.10.3 lesson), and the tail
           # is echoed into the step log.
-          $log = Join-Path $env:RUNNER_TEMP 'install-svc.log'
+          # NB: the redirection is done by Start-Process (-RedirectStandard*),
+          # NOT inside the cmd argument string — with four quotes on the line
+          # cmd strips the first and the LAST one and mangles the command
+          # (observed: "INSTALL.bat exited 1" before the batch even started).
+          $out = Join-Path $env:RUNNER_TEMP 'install-svc.out.log'
+          $err = Join-Path $env:RUNNER_TEMP 'install-svc.err.log'
           $bat = Join-Path $env:GITHUB_WORKSPACE 'INSTALL.bat'
-          $p = Start-Process cmd -ArgumentList '/c', "`"$bat`" /UNATTENDED > `"$log`" 2>&1" -WorkingDirectory $env:GITHUB_WORKSPACE -Wait -PassThru -WindowStyle Hidden
-          if (Test-Path $log) { Get-Content $log -Tail 80 | Out-Host }
+          $p = Start-Process cmd -ArgumentList '/c', "`"$bat`" /UNATTENDED" -WorkingDirectory $env:GITHUB_WORKSPACE -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
+          if (Test-Path $out) { Get-Content $out -Tail 80 | Out-Host }
+          if (Test-Path $err) { Get-Content $err -Tail 40 | Out-Host }
           if ($p.ExitCode -ne 0) { Write-Error "INSTALL.bat exited $($p.ExitCode)"; exit 1 }
           exit 0
 
@@ -945,9 +951,11 @@ jobs:
         if: always()
         shell: powershell
         run: |
-          $log = Join-Path $env:RUNNER_TEMP 'install-svc.log'
+          $log = Join-Path $env:RUNNER_TEMP 'install-svc.out.log'
+          $err = Join-Path $env:RUNNER_TEMP 'install-svc.err.log'
+          if (Test-Path $err) { Write-Host '===== install-svc.err.log (last 30 lines) ====='; Get-Content $err -Tail 30 | Out-Host }
           if (Test-Path $log) {
-            Write-Host "===== install-svc.log (last 60 lines) ====="
+            Write-Host "===== install-svc.out.log (last 60 lines) ====="
             Get-Content $log -Tail 60 | Out-Host
             Write-Host '===== node_modules present? ====='
             Write-Host ("node-windows: " + (Test-Path (Join-Path $env:GITHUB_WORKSPACE 'node_modules\node-windows')))
