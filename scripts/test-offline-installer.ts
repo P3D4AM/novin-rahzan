@@ -229,6 +229,18 @@ if (onlineIssSrc) {
 const installBat = must('INSTALL.bat')
 if (installBat) {
   check('INSTALL.bat parses /PORT= and /LAN=', /\/PORT=/.test(installBat) && /\/LAN=/.test(installBat))
+  // v1.12.0 CI lesson 1: an UNGUARDED `pause` on an unattended/hidden console
+  // waits forever (one job burned 70 minutes with zero output). Every pause in
+  // this file must be gated on UNATTENDED being unset.
+  const barePauses = installBat.split(/\r?\n/).filter((l) => /^\s*pause\s*$/.test(l))
+  check('INSTALL.bat has NO unguarded pause (an unattended hang)', barePauses.length === 0, `lines: ${barePauses.length}`)
+  // v1.12.0 CI lesson 2: the batch must stay pure ASCII — cmd reads it in the
+  // OEM codepage and one non-ASCII byte corrupts everything after it.
+  check('INSTALL.bat is pure ASCII (cmd codepage safety)', !/[^\x00-\x7f]/.test(installBat))
+  // v1.12.0 CI lesson 3: %~dp0 can arrive truncated when another program starts
+  // the batch — the install root must be verified, not assumed.
+  check('INSTALL.bat verifies the install root instead of trusting %~dp0', /if exist "%~dp0package\.json" cd \/d "%~dp0"/.test(installBat))
+  check('INSTALL.bat falls back to the working directory for the install root', /if exist "%CD%\\package\.json" set "ROOT=%CD%"/.test(installBat))
   check('INSTALL.bat writes PORT/RT_PORT to .env via env-set.js', /env-set\.js "PORT=%PORT_ARG%"/.test(installBat))
   check('INSTALL.bat creates the firewall rules for LAN access', /HozorPlus Web/.test(installBat))
 }

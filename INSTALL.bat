@@ -26,7 +26,11 @@ REM     only handled spaces and mangled "%" or "!" paths
 REM ===========================================================================
 setlocal DisableDelayedExpansion
 title HozorPlus - Installer
-cd /d "%~dp0"
+rem v1.12.0: cd ONLY when the script folder really is the install root. A
+rem truncated %~dp0 (observed: "D:\") used to drag the process to the drive
+rem root, after which nothing could find package.json - and the "not found"
+rem branch ended in a pause that waited forever on a hidden console.
+if exist "%~dp0package.json" cd /d "%~dp0"
 
 REM ---- v1.10.3: /UNATTENDED flag (the EXE installer runs the same batch) ----
 REM The wizard-driven .exe installer invokes INSTALL.bat /UNATTENDED after
@@ -66,7 +70,21 @@ if defined PORT_ARG (
 echo.
 
 REM ---- resolve install folder (parent of this script) ----
-for %%I in ("%~dp0.") do set "ROOT=%%~fI"
+REM v1.12.0: %~dp0 can arrive TRUNCATED when the batch is started by another
+REM program (observed on CI: "Install folder: D:\"). The script directory is
+REM still the truth, so try it first; when package.json is not there, fall
+REM back to the CURRENT directory - every launcher (START.bat, the service,
+REM the installer step) starts the batch in the install root. Getting this
+REM wrong used to end in a "package.json not found" + pause that waited
+REM forever for a key press that never comes (a 70-minute silent hang).
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+rem NB: the three lines below are TOP-LEVEL on purpose - expanding %ROOT%
+rem inside a parenthesized block is the v1.9.1 delayed-expansion bug that
+rem this suite pins.
+if exist "%ROOT%\package.json" goto :root_ok
+if exist "%CD%\package.json" set "ROOT=%CD%"
+:root_ok
 
 REM ---- app version comes from package.json (single source of truth - never hardcode) ----
 set "APPVER="
@@ -84,7 +102,8 @@ echo.
 if not exist "%ROOT%\package.json" (
     echo [ERROR] package.json not found in this folder.
     echo         Extract the FULL zip archive first, then run INSTALL.bat.
-    pause
+    rem a pause here waits FOREVER on an unattended/hidden console
+    if not defined UNATTENDED pause
     exit /b 1
 )
 
@@ -107,7 +126,7 @@ if errorlevel 1 (
         echo       https://nodejs.org
         echo       then run INSTALL.bat again.
         echo.
-        pause
+        if not defined UNATTENDED pause
         exit /b 1
     )
     winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements
@@ -117,7 +136,7 @@ if errorlevel 1 (
         echo   [OK] Node.js was installed, but PATH needs a fresh console:
         echo        CLOSE this window and run INSTALL.bat once more.
         echo.
-        pause
+        if not defined UNATTENDED pause
         exit /b 0
     )
 )
@@ -126,7 +145,7 @@ for /f "tokens=1 delims=." %%a in ('node -p process.versions.node') do set "NODE
 if %NODEMAJ% LSS 20 (
     echo   [!] Node.js v%NODEMAJ% detected - version 20 or newer is required.
     echo       Please update Node.js from https://nodejs.org and run again.
-    pause
+    if not defined UNATTENDED pause
     exit /b 1
 )
 for /f "delims=" %%v in ('node -v') do echo   [OK] Node.js %%v
@@ -140,7 +159,7 @@ if errorlevel 1 (
     echo           your PATH is broken. Reinstall Node.js LTS from https://nodejs.org
     echo           then run INSTALL.bat again.
     echo.
-    pause
+    if not defined UNATTENDED pause
     exit /b 1
 )
 for /f "delims=" %%v in ('npm -v') do echo   [OK] npm %%v

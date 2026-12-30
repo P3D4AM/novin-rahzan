@@ -292,7 +292,12 @@ section('ساختار Batch — پرانتز، بدون Delayed Expansion، مس
   check('DATABASE_URL توسط dburl-from-path.mjs ساخته می‌شود (کدگذاری واقعی UTF-8)', bat.includes('node scripts\\dburl-from-path.mjs "%ROOT%\\db\\custom.db"'))
   check('خروجی dburl-from-path با دروازهٔ خطا بررسی می‌شود', /if not defined DBURL/.test(bat))
   check('جایگزینی رشته‌ای قدیمی batch برای URL حذف شده است', !bat.includes('!DBURL: =%%20!') && !bat.includes('!DBURL:\\=/!'))
-  check('پنجره در پایان موفق بسته نمی‌شود (pause)', /echo\s+\n?pause|echo\.$\s*pause/m.test(bat) || bat.includes('\npause\n'))
+  // v1.12.0: the success pause may be guarded (an unattended/hidden console has
+  // nobody to press a key — an UNGUARDED pause once hung a CI job for 70 min).
+  // The window must still stay open for a real double-click user, so the
+  // guarded form counts too.
+  check('پنجره در پایان موفق بسته نمی‌شود (pause)',
+    /echo\s+\n?pause|echo\.$\s*pause/m.test(bat) || bat.includes('\npause\n') || /if not defined UNATTENDED pause/.test(bat))
   const failBlock = bat.slice(bat.indexOf(':fail'))
   check('پنجره پس از شکست هم بسته نمی‌شود (pause در :fail)', failBlock.includes('pause'))
   check('خروج شکست کد ۱ است', failBlock.includes('exit /b 1'))
