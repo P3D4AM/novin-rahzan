@@ -43,12 +43,19 @@ REM launchers AND the Windows Service keep using it after a reboot. A
 REM missing/invalid /PORT leaves the existing value (or 3000) untouched.
 set "PORT_ARG="
 set "LAN_ARG="
+REM BOUNDED loop: a shift/goto loop must never be able to spin forever on a
+REM silent runner (an unattended CI step has no console to unblock it). The
+REM counter is the hard stop — %HOZOR_ARGN% is read on a SEPARATE line because
+REM inside one parenthesized block it would expand before the set /a runs.
+set /a HOZOR_ARGN=0
 :parse_args
 if "%~1"=="" goto args_parsed
 set "ARG=%~1"
 if /i "%ARG:~0,6%"=="/PORT=" set "PORT_ARG=%ARG:~6%"
 if /i "%ARG:~0,5%"=="/LAN=" set "LAN_ARG=%ARG:~5%"
 shift
+set /a HOZOR_ARGN+=1
+if %HOZOR_ARGN% GEQ 12 goto args_parsed
 goto parse_args
 :args_parsed
 if defined PORT_ARG (

@@ -914,6 +914,9 @@ jobs:
   windows-service:
     name: windows · service (SCM start/stop/restart + autostart + single-instance)
     runs-on: windows-latest
+    # v1.12.0: a stalled unattended install used to burn the 6h default and
+    # leave NO evidence (the batch's output went to a hidden console).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
@@ -925,8 +928,31 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $p = Start-Process cmd -ArgumentList '/c', '"%GITHUB_WORKSPACE%\INSTALL.bat" /UNATTENDED' -WorkingDirectory $env:GITHUB_WORKSPACE -Wait -PassThru -WindowStyle Hidden
+          # v1.12.0: the batch's output used to go to a HIDDEN console — when
+          # this step stalled, the job died with the default 6h timeout and NOT
+          # ONE line of evidence. The redirection happens INSIDE cmd (never in
+          # PowerShell: with EAP=Stop a native stderr line becomes a
+          # terminating NativeCommandError — the v1.10.3 lesson), and the tail
+          # is echoed into the step log.
+          $log = Join-Path $env:RUNNER_TEMP 'install-svc.log'
+          $bat = Join-Path $env:GITHUB_WORKSPACE 'INSTALL.bat'
+          $p = Start-Process cmd -ArgumentList '/c', "`"$bat`" /UNATTENDED > `"$log`" 2>&1" -WorkingDirectory $env:GITHUB_WORKSPACE -Wait -PassThru -WindowStyle Hidden
+          if (Test-Path $log) { Get-Content $log -Tail 80 | Out-Host }
           if ($p.ExitCode -ne 0) { Write-Error "INSTALL.bat exited $($p.ExitCode)"; exit 1 }
+          exit 0
+
+      - name: Install log tail (evidence — runs even on cancellation)
+        if: always()
+        shell: powershell
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'install-svc.log'
+          if (Test-Path $log) {
+            Write-Host "===== install-svc.log (last 60 lines) ====="
+            Get-Content $log -Tail 60 | Out-Host
+            Write-Host '===== node_modules present? ====='
+            Write-Host ("node-windows: " + (Test-Path (Join-Path $env:GITHUB_WORKSPACE 'node_modules\node-windows')))
+            Write-Host ("package count: " + @(Get-ChildItem (Join-Path $env:GITHUB_WORKSPACE 'node_modules') -Directory -ErrorAction SilentlyContinue).Count)
+          } else { Write-Host 'no install-svc.log was written (the batch never started)' }
           exit 0
 
       - name: PreSVC — dry-run the service entry AS THE SERVICE WOULD (diagnostic)
