@@ -124,6 +124,8 @@ REQUIRED=(
   'scripts/build-with-lock.js' 'scripts/db-admin.ts' 'scripts/dburl-from-path.mjs'
   'scripts/env-ensure.js' 'scripts/verify-native.js' 'scripts/start-windows.js'
   'scripts/postbuild.js' 'scripts/lib/dburl.cjs'
+  # v1.12.0: the launchers read the port from .env through these two
+  'scripts/lib/envfile.cjs' 'scripts/env-set.js'
   'scripts/migrate-v1.10.0.mjs' 'scripts/migrate-v1.9.2.mjs' 'scripts/migrate-v1.9.3.mjs' 'scripts/migrate-v1.10.3.mjs'
   'scripts/migrate-v1.9.0-calendar.mjs' 'scripts/migrate-v1.8.0-phase4.mjs' 'scripts/migrate-v1.8.0-phase3.mjs'
   'scripts/migrate-v1.7.0-phase2-s3r2.mjs' 'scripts/migrate-v1.7.0-phase2-s3.mjs' 'scripts/migrate-v1.5.0-bridge-internal.mjs'

@@ -88,6 +88,11 @@ if (SKIP_BOOT) {
     // a minimal "installed" tree: launcher + its shared lib + realtime + build
     copyFileSync(path.join(ROOT, 'scripts', 'start-windows.js'), path.join(APP, 'scripts', 'start-windows.js'))
     copyFileSync(path.join(ROOT, 'scripts', 'lib', 'dburl.cjs'), path.join(APP, 'scripts', 'lib', 'dburl.cjs'))
+    // v1.12.0: the launcher also resolves PORT/RT_PORT from .env through
+    // scripts/lib/envfile.cjs — a real install ships it next to dburl.cjs,
+    // so the staged tree must too (otherwise this suite would test a tree
+    // that cannot exist).
+    copyFileSync(path.join(ROOT, 'scripts', 'lib', 'envfile.cjs'), path.join(APP, 'scripts', 'lib', 'envfile.cjs'))
     // v1.10.3: the launcher now requires the SHARED single-instance lock —
     // a real install ships it at scripts/service/single-instance.cjs
     mkdirSync(path.join(APP, 'scripts', 'service'), { recursive: true })
