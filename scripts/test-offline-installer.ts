@@ -233,7 +233,7 @@ if (installBat) {
   // waits forever (one job burned 70 minutes with zero output). Every pause in
   // this file must be gated on UNATTENDED being unset.
   const barePauses = installBat.split(/\r?\n/).filter((l) => /^\s*pause\s*$/.test(l))
-  check('INSTALL.bat has NO unguarded pause (an unattended hang)', barePauses.length === 0, `lines: ${barePauses.length}`)
+  check('INSTALL.bat has NO unguarded pause (an unattended hang)', barePauses.length === 0)
   // v1.12.0 CI lesson 2: the batch must stay pure ASCII — cmd reads it in the
   // OEM codepage and one non-ASCII byte corrupts everything after it.
   check('INSTALL.bat is pure ASCII (cmd codepage safety)', !/[^\x00-\x7f]/.test(installBat))
