@@ -1,7 +1,7 @@
 name: offline-installer
 
 # =====================================================================
-# HozorPlus v1.11.0 — build + test the FULLY OFFLINE Windows installer.
+# HozorPlus v1.12.0 — build + test the FULLY OFFLINE Windows installer.
 # =====================================================================
 # build  : npm ci (lockfile truth) → prisma generate → next build →
 #          bundle db-admin.cjs → prune to prod → stage runtime\node.exe +
@@ -417,13 +417,17 @@ jobs:
             if (!after.pr1) fail.push('punch upg-pr1 LOST')
             // the version stamp proves the NEW install chain ran (a v1.10.3
             // leftover stack answering HTTP would still stamp 1.10.3)
-            if (after.appVersion !== '1.11.0') fail.push(`app_version stamp is '${after.appVersion}', expected 1.11.0 — the offline chain did not complete`)
+            // v1.12.0: the expected version comes from the INSTALLED package.json —
+            // a hard-coded '1.11.0' here would silently pass a stale stamp or
+            // fail every future release.
+            const expectedVersion = require(require('path').join(process.env.ROOTDIR, 'package.json')).version
+            if (after.appVersion !== expectedVersion) fail.push(`app_version stamp is '${after.appVersion}', expected ${expectedVersion} — the offline chain did not complete`)
             const fs = require('fs')
             const env = fs.readFileSync(require('path').join(process.env.ROOTDIR, '.env'), 'utf8')
             if (!/CUSTOM_SENTINEL=offline-upgrade-test/.test(env)) fail.push('custom .env var LOST')
             if (!/DATABASE_URL=/.test(env)) fail.push('.env lost DATABASE_URL')
             if (fail.length) { console.error('FAIL: ' + fail.join('; ')); process.exit(1) }
-            console.log('DATA PRESERVATION VERIFIED (offline upgrade from v1.10.3): rows identical, .env preserved, version stamped 1.11.0')
+            console.log(`DATA PRESERVATION VERIFIED (offline upgrade from v1.10.3): rows identical, .env preserved, version stamped ${expectedVersion}`)
           }
           main().then(() => db.$disconnect()).catch((e) => { console.error(e); process.exit(1) })
           '@

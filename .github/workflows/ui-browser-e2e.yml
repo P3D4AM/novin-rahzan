@@ -136,6 +136,9 @@ jobs:
           npx tsx scripts/test-fk-gate.ts
           npx tsx scripts/test-single-instance.ts
 
+      - name: v1.12.0 suite (restore + configurable port + .env writer — REAL sqlite, boot-time swap)
+        run: npx tsx scripts/test-restore.ts
+
       - name: Production build (standalone)
         run: npm run build
 

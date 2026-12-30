@@ -75,11 +75,21 @@ function timestampedName(prefix: string): string {
   return `${prefix}-${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}-${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}-${rand}.db`
 }
 
+/** v1.12.0: the backups folder of a database (shared with db-restore.ts). */
+export function backupDirOf(dbPath: string): string {
+  return path.join(path.dirname(dbPath), 'backups')
+}
+
+/** v1.12.0: the timestamped backup name (shared with db-restore.ts). */
+export function timestampedNameFor(prefix: string): string {
+  return timestampedName(prefix)
+}
+
 /* ------------------------------------------------------------------ */
 /* Status                                                             */
 /* ------------------------------------------------------------------ */
 
-export interface BackupInfo { file: string; bytes: number; at: string }
+export interface BackupInfo { file: string; name: string; bytes: number; at: string }
 
 export interface DbStatus {
   dbPath: string | null
@@ -149,7 +159,7 @@ export async function dbStatus(client: PrismaClient): Promise<DbStatus> {
       const full = path.join(backupDir, f)
       try {
         const st = fs.statSync(full)
-        backups.push({ file: full, bytes: st.size, at: st.mtime.toISOString() })
+        backups.push({ file: full, name: f, bytes: st.size, at: st.mtime.toISOString() })
       } catch { /* unreadable entry — skip */ }
     }
   }

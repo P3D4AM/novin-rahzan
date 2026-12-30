@@ -618,9 +618,17 @@ jobs:
         shell: cmd
         run: |
           cd installer
-          "%ISCC%" /DAppVersion=1.10.3 "hozorplus.iss"
+          rem v1.12.0: the version comes from package.json — the ONE source of
+          rem truth. It was hard-coded to 1.10.3 here while the existence check
+          rem demanded 1.11.0: the step "passed" only because the PREVIOUS step
+          rem (build-installer-exe.sh) had already written a correctly named EXE
+          rem into the same folder, and S13 then installed THAT file instead of
+          rem the one this step built.
+          for /f "usebackq tokens=*" %%v in (`node -p "require('../package.json').version"`) do set "APPVER=%%v"
+          echo Building HozorPlus v%APPVER%
+          "%ISCC%" /DAppVersion=%APPVER% "hozorplus.iss"
           if errorlevel 1 exit /b 1
-          if not exist "stage-out\HozorPlus-v1.11.0-Windows-Setup.exe" (
+          if not exist "stage-out\HozorPlus-v%APPVER%-Windows-Setup.exe" (
             echo FATAL: expected EXE missing after ISCC build
             exit /b 1
           )
@@ -679,7 +687,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: HozorPlus-v1.11.0-Windows-Setup-exe
+          name: HozorPlus-Windows-Setup-exe
           path: installer/stage-out/*.exe
           if-no-files-found: error
 

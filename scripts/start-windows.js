@@ -18,9 +18,23 @@
 const { spawn } = require('child_process')
 const path = require('path')
 const { dbUrlFromPath, nonAsciiPathError } = require('./lib/dburl.cjs')
+const { readEnvFile, toPort } = require('./lib/envfile.cjs')
 
 const root = path.resolve(__dirname, '..')
-const port = process.env.PORT || '3000'
+// v1.12.0 (§3): the web port is CONFIGURABLE — it comes from the install's
+// .env (written by the installer wizard or Settings → Network) unless this
+// process was started with an explicit PORT override. One shared rule for the
+// console launcher, the service entry and the settings API (lib/envfile.cjs
+// toPort), so a port the wizard accepted can never be rejected at boot.
+const fileEnv = readEnvFile(path.join(root, '.env'))
+const port = String(toPort(process.env.PORT) || toPort(fileEnv.PORT) || 3000)
+// the realtime service follows the web port (3000 → 3003, 8080 → 8083) so two
+// installs on different ports never fight over the same socket; RT_PORT in
+// .env still overrides it explicitly.
+const rtPort = String(toPort(process.env.RT_PORT) || toPort(fileEnv.RT_PORT) || Number(port) + 3)
+if (fileEnv.PORT && !toPort(fileEnv.PORT)) {
+  console.error(`[hozor] WARNING: PORT="${fileEnv.PORT}" in .env is not a valid port — using ${port}`)
+}
 const dbPath = path.join(root, 'db', 'custom.db')
 const asciiErr = nonAsciiPathError(root)
 if (asciiErr) {
@@ -82,8 +96,6 @@ function start(args, name) {
   children.push(child)
   return child
 }
-
-const rtPort = process.env.RT_PORT || '3003'
 
 // v1.8.0-dev (Phase 1): the runtime banner prints the REAL version from
 // package.json — same single source of truth as INSTALL.bat, no drift.

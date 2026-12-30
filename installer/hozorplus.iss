@@ -28,7 +28,7 @@
 ; =====================================================================
 
 #ifndef AppVersion
-#define AppVersion "1.11.0"
+#define AppVersion "1.12.0"
 #endif
 
 #define AppName "HozorPlus"
@@ -76,10 +76,21 @@ fa.FinishedLabel=برای اجرای برنامه، میانبر «شروع حض
 fa.DesktopIcon=ایجاد میانبر در دسکتاپ
 fa.ServiceIcon=نصب سرویس ویندوز (شروع خودکار با ویندوز)
 fa.ServiceDesc=برنامه به‌صورت سرویس ویندوز اجرا می‌شود؛ بدون نیاز به ورود کاربر و باز بودن مرورگر. می‌توانید بعداً هم از تنظیمات فعالش کنید.
+; v1.12.0 — the PORT page (the app used to be hard-wired to 3000)
+fa.PortCaption=پورت برنامه
+fa.PortDescription=نشانی‌ای که در مرورگر باز می‌کنید
+fa.PortLabel=پورت وب (1 تا 65535):
+fa.PortHint=اگر پورت 3000 روی این سیستم اشغال است، عدد دیگری (مثلاً 8080) وارد کنید. همین پورت بعداً از «تنظیمات → شبکه و دسترسی» هم قابل تغییر است.
+fa.PortInvalid=پورت باید عددی بین 1 و 65535 باشد (مثلاً 3000).
+fa.LanTask=باز کردن دسترسی از سایر سیستم‌های شبکه (فایروال ویندوز)
+fa.LanTaskDesc=با این گزینه، کاربران شبکه می‌توانند با نشانی IP این سرور وارد برنامه شوند. بدون آن، فقط همین سیستم به برنامه دسترسی دارد.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "میانبرها:"
 Name: "service"; Description: "{cm:ServiceIcon}"; GroupDescription: "{cm:ServiceDesc}"; Flags: unchecked
+; v1.12.0: LAN access is opt-in — opening an inbound port is a decision the
+; installer must not make silently (same task as the offline installer)
+Name: "lanaccess"; Description: "{cm:LanTask}"; GroupDescription: "{cm:LanTaskDesc}"; Flags: checkedonce
 
 [Files]
 ; the PREBUILT application tree (staged by scripts/build-installer-exe.ps1:
@@ -101,7 +112,7 @@ Name: "{autodesktop}\شروع حضور+"; Filename: "{app}\{#AppExeName}"; Worki
 ; 1) ALWAYS run the verified installer chain (npm/node check → packages →
 ;    prisma → backup-if-upgrade → migrations → build). Unattended (/VERYSILENT)
 ;    still runs it — the batch answers its prompts automatically there.
-Filename: "{cmd}"; Parameters: "/c """"{app}\INSTALL.bat"" /UNATTENDED"""; WorkingDir: "{app}"; Flags: runhidden skipifdoesntexist; StatusMsg: "اجرای مراحل نصب (نصب بسته‌ها، آماده‌سازی دیتابیس، بیلد)… این مرحله چند دقیقه طول می‌کشد"
+Filename: "{cmd}"; Parameters: "/c """"{app}\INSTALL.bat"" /UNATTENDED /PORT={code:GetSetupPort} /LAN={code:GetLanFlag}"""; WorkingDir: "{app}"; Flags: runhidden skipifdoesntexist; StatusMsg: "اجرای مراحل نصب (نصب بسته‌ها، آماده‌سازی دیتابیس، بیلد)… این مرحله چند دقیقه طول می‌کشد"
 ; 2) the Windows service (optional task) — installed AFTER the app is built
 Filename: "{cmd}"; Parameters: "/c node ""{app}\scripts\service\hozor-service-tool.js"" install ""{app}"""; WorkingDir: "{app}"; Flags: runhidden; Tasks: service; StatusMsg: "نصب سرویس ویندوز…"; Check: ServiceTaskSelected
 ; 3) open the readme on first install (optional, user can skip)
@@ -121,9 +132,69 @@ Type: filesandordirs; Name: "{app}\node_modules"
 Type: filesandordirs; Name: "{app}\.next"
 
 [Code]
+var
+  // v1.12.0: the port the app will listen on (was hard-wired to 3000)
+  PortPage: TInputQueryWizardPage;
+
 function ServiceTaskSelected(): Boolean;
 begin
   Result := WizardIsTaskSelected('service');
+end;
+
+// ---------------------------------------------------------------------
+// v1.12.0 — the PORT page (same contract as the offline installer)
+// ---------------------------------------------------------------------
+procedure InitializeWizard();
+begin
+  PortPage := CreateInputQueryPage(wpSelectDir,
+    ExpandConstant('{cm:PortCaption}'),
+    ExpandConstant('{cm:PortDescription}'),
+    ExpandConstant('{cm:PortHint}'));
+  PortPage.Add(ExpandConstant('{cm:PortLabel}'), False);
+  PortPage.Values[0] := '3000';
+end;
+
+function PortIsValid(const S: String): Boolean;
+var
+  P: Integer;
+begin
+  P := StrToIntDef(Trim(S), -1);
+  Result := (P >= 1) and (P <= 65532); // web port + 3 (realtime) must fit
+end;
+
+// used by the [Run] entry: {code:GetSetupPort}
+function GetSetupPort(Param: String): String;
+var
+  CmdPort: String;
+begin
+  // /PORT=8080 on the setup command line wins (unattended installs)
+  CmdPort := ExpandConstant('{param:PORT|}');
+  if CmdPort <> '' then
+    Result := Trim(CmdPort)
+  else if PortPage <> nil then
+    Result := Trim(PortPage.Values[0])
+  else
+    Result := '3000';
+end;
+
+// used by the [Run] entry: {code:GetLanFlag}
+function GetLanFlag(Param: String): String;
+begin
+  if WizardIsTaskSelected('lanaccess') then
+    Result := '1'
+  else
+    Result := '0';
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (PortPage <> nil) and (CurPageID = PortPage.ID) then begin
+    if not PortIsValid(PortPage.Values[0]) then begin
+      SuppressibleMsgBox(ExpandConstant('{cm:PortInvalid}'), mbError, MB_OK, IDOK);
+      Result := False;
+    end;
+  end;
 end;
 
 function ServiceInstalled(): Boolean;

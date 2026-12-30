@@ -220,6 +220,8 @@ export interface Bootstrap {
   holidays: { id: string; date: string; title: string; type: string }[]
   settings: Record<string, string>
   today: { jy: number; jm: number; jd: number }
+  /** v1.12.0: the ports this server listens on (the port is configurable). */
+  network?: { port: number; realtimePort: number; realtimeDirect: boolean }
 }
 
 export const STATUS_FA: Record<string, string> = {

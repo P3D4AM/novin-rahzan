@@ -37,6 +37,27 @@ REM identical to the interactive path.
 set "UNATTENDED="
 if /i "%~1"=="/UNATTENDED" set "UNATTENDED=1"
 
+REM ---- v1.12.0: /PORT=<n> and /LAN=<0|1> (passed by the .exe installer) ----
+REM The port is durable configuration: stage 6 writes it to .env, so the
+REM launchers AND the Windows Service keep using it after a reboot. A
+REM missing/invalid /PORT leaves the existing value (or 3000) untouched.
+set "PORT_ARG="
+set "LAN_ARG="
+:parse_args
+if "%~1"=="" goto args_parsed
+set "ARG=%~1"
+if /i "%ARG:~0,6%"=="/PORT=" set "PORT_ARG=%ARG:~6%"
+if /i "%ARG:~0,5%"=="/LAN=" set "LAN_ARG=%ARG:~5%"
+shift
+goto parse_args
+:args_parsed
+if defined PORT_ARG (
+    echo   Install port: %PORT_ARG%  ^(web^) / port+3  ^(realtime^)
+) else (
+    echo   Install port: default ^(3000^) - an existing value is kept
+)
+echo.
+
 REM ---- resolve install folder (parent of this script) ----
 for %%I in ("%~dp0.") do set "ROOT=%%~fI"
 
@@ -340,6 +361,16 @@ if errorlevel 1 (
     echo           Check disk permissions for the install folder.
     goto :fail
 )
+REM v1.12.0: the chosen port is durable configuration (see the /PORT block).
+REM RT_PORT follows the web port (+3) so a second install on another port
+REM never fights over the realtime socket. NB: %RT_PORT_ARG% is used on a
+REM SEPARATE line - inside one parenthesized block it would expand empty.
+if defined PORT_ARG set /a RT_PORT_ARG=%PORT_ARG%+3 2>nul
+if defined PORT_ARG node scripts\env-set.js "PORT=%PORT_ARG%" "RT_PORT=%RT_PORT_ARG%"
+if defined PORT_ARG if errorlevel 1 (
+    echo   [ERROR] Writing PORT to .env failed ^(stage 6/8^).
+    goto :fail
+)
 
 REM ================== 7) database init ==================
 REM Phase 1 rules:
@@ -510,13 +541,30 @@ if errorlevel 1 (
 ) else (
     echo   Desktop shortcut created:  %LNKPATH%
 )
+
+REM ================== 6b) LAN access (v1.12.0) ==================
+REM The app binds 0.0.0.0, so the firewall is the only gate. PowerShell is
+REM used (objects, not netsh text: netsh output is LOCALIZED). NON-FATAL: a
+REM domain policy may forbid it and the app still works on this machine.
+if "%LAN_ARG%"=="1" if defined PORT_ARG set /a RT_PORT_ARG=%PORT_ARG%+3 2>nul
+if "%LAN_ARG%"=="1" if defined PORT_ARG powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -DisplayName 'HozorPlus*' -ErrorAction SilentlyContinue ^| Remove-NetFirewallRule -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName 'HozorPlus Web' -Direction Inbound -Protocol TCP -LocalPort %PORT_ARG% -Action Allow -Profile Any ^| Out-Null; New-NetFirewallRule -DisplayName 'HozorPlus Realtime' -Direction Inbound -Protocol TCP -LocalPort %RT_PORT_ARG% -Action Allow -Profile Any ^| Out-Null" >nul 2>&1
+if "%LAN_ARG%"=="1" if defined PORT_ARG if errorlevel 1 (
+    echo   [NOTE] Could not create the firewall rules - LAN access stays blocked.
+    echo          Enable it later from Settings ^> Network ^(run as administrator^).
+)
+if "%LAN_ARG%"=="1" if defined PORT_ARG if not errorlevel 1 echo   Firewall: inbound TCP %PORT_ARG% ^(%RT_PORT_ARG% realtime^) allowed for LAN access.
 echo.
 echo ==========================================================
 echo   INSTALLATION COMPLETE  -  HozorPlus v%APPVER%
 echo ==========================================================
 echo.
 echo   1.  Double-click  START.bat  to run the application
-echo   2.  The browser opens at  http://localhost:3000
+if defined PORT_ARG (
+    echo   2.  The browser opens at  http://localhost:%PORT_ARG%
+) else (
+    echo   2.  The browser opens at  http://localhost:3000
+)
+if "%LAN_ARG%"=="1" if defined PORT_ARG echo   2b. LAN: http://THIS-PC-IP:%PORT_ARG%  ^(firewall rule created^)
 if "%DBMODE%"=="DEMO" (
     echo   3.  Demo login:  admin / admin123      ^(more in README.md^)
 ) else if "%DBMODE%"=="EMPTY" (

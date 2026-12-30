@@ -26,6 +26,19 @@ export async function register() {
   if (g.__hozorplus_ebio_started) return
   g.__hozorplus_ebio_started = true
 
+  // v1.12.0: apply a staged database RESTORE before ANYTHING opens the
+  // database. Settings → Database stages the restore (validate + safety
+  // snapshot + db\restore-pending.json) and the user restarts the stack; this
+  // is the one instant at which the SQLite file is closed, so the swap is
+  // safe. It must run before the scheduler/bridge below issue their first
+  // query. A failure keeps the previous database and records the reason.
+  try {
+    const { applyPendingRestoreAtBoot } = await import('./lib/db-restore')
+    applyPendingRestoreAtBoot()
+  } catch (err) {
+    console.error('[db-restore] pending restore check failed:', err)
+  }
+
   try {
     const { startEbioGateway } = await import('./lib/ebio')
     startEbioGateway()

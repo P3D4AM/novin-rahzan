@@ -34,7 +34,7 @@
 ; =====================================================================
 
 #ifndef AppVersion
-#define AppVersion "1.11.0"
+#define AppVersion "1.12.0"
 #endif
 #ifndef StageDir
 #define StageDir "stage-offline"
@@ -82,9 +82,22 @@ fa.FinishedHeading=نصب کامل شد
 fa.FinishedLabel=برای اجرای برنامه، میانبر «شروع حضور+» را از دسکتاپ یا منوی استارت استفاده کنید. سرویس ویندوز هم نصب و اجرا شده است.
 fa.DesktopIcon=ایجاد میانبر در دسکتاپ
 fa.OfflineNote=این نصب‌کننده کاملاً آفلاین است — هیچ دانلودی در زمان نصب انجام نمی‌شود.
+; v1.12.0 — the PORT page (the app used to be hard-wired to 3000)
+fa.PortCaption=پورت برنامه
+fa.PortDescription=نشانی‌ای که در مرورگر باز می‌کنید
+fa.PortLabel=پورت وب (1 تا 65535):
+fa.PortHint=اگر پورت 3000 روی این سیستم اشغال است، عدد دیگری (مثلاً 8080) وارد کنید. همین پورت بعداً از «تنظیمات → شبکه و دسترسی» هم قابل تغییر است.
+fa.PortInvalid=پورت باید عددی بین 1 و 65535 باشد (مثلاً 3000).
+fa.PortTaken=این پورت همین حالا توسط برنامهٔ دیگری استفاده می‌شود. پورت آزاد دیگری وارد کنید.
+fa.LanTask=باز کردن دسترسی از سایر سیستم‌های شبکه (فایروال ویندوز)
+fa.LanTaskDesc=با این گزینه، کاربران شبکه می‌توانند با نشانی IP این سرور وارد برنامه شوند. بدون آن، فقط همین سیستم به برنامه دسترسی دارد.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; GroupDescription: "میانبرها:"
+; v1.12.0: LAN access is opt-in at install time — opening an inbound port is a
+; decision the installer must not make silently. Default: ON for new installs
+; (the app is a server other people log into); an upgrade keeps the choice.
+Name: "lanaccess"; Description: "{cm:LanTask}"; GroupDescription: "{cm:LanTaskDesc}"; Flags: checkedonce
 
 [Files]
 ; the WHOLE offline payload: runtime\, .next\standalone, node_modules\,
@@ -131,6 +144,61 @@ var
   // called when Setup runs to completion and the exit code would be 0.
   ChainFailed: Boolean;
   ChainExitCode: Integer;
+  // v1.12.0: the port the app will listen on (was hard-wired to 3000)
+  PortPage: TInputQueryWizardPage;
+  SetupPort: String;
+
+// ---------------------------------------------------------------------
+// v1.12.0 — the PORT page
+// ---------------------------------------------------------------------
+// The app is a server: if 3000 is taken the installer used to produce an
+// install that could never start. The wizard now asks for the port, validates
+// it here (and again in install-offline.cjs — never trust the UI layer), and
+// /PORT=8080 on the command line overrides the page for unattended installs.
+procedure InitializeWizard();
+begin
+  PortPage := CreateInputQueryPage(wpSelectDir,
+    ExpandConstant('{cm:PortCaption}'),
+    ExpandConstant('{cm:PortDescription}'),
+    ExpandConstant('{cm:PortHint}'));
+  PortPage.Add(ExpandConstant('{cm:PortLabel}'), False);
+  PortPage.Values[0] := '3000';
+end;
+
+function CurrentSetupPort: String;
+var
+  CmdPort: String;
+begin
+  // /PORT=8080 on the setup command line wins (unattended installs)
+  CmdPort := ExpandConstant('{param:PORT|}');
+  if CmdPort <> '' then
+    Result := CmdPort
+  else if PortPage <> nil then
+    Result := Trim(PortPage.Values[0])
+  else
+    Result := '3000';
+end;
+
+// True when the value is a usable TCP port (and its realtime twin is too).
+function PortIsValid(const S: String): Boolean;
+var
+  P: Integer;
+begin
+  P := StrToIntDef(Trim(S), -1);
+  Result := (P >= 1) and (P <= 65532); // web port + 3 (realtime) must fit
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (PortPage <> nil) and (CurPageID = PortPage.ID) then begin
+    SetupPort := Trim(PortPage.Values[0]);
+    if not PortIsValid(SetupPort) then begin
+      SuppressibleMsgBox(ExpandConstant('{cm:PortInvalid}'), mbError, MB_OK, IDOK);
+      Result := False;
+    end;
+  end;
+end;
 
 procedure StopTheRunningApp;
 var
@@ -167,11 +235,30 @@ var
   ResultCode: Integer;
   Params: String;
   Tail: String;
+  Port: String;
 begin
   WizardForm.StatusLabel.Caption := 'راه‌اندازی آفلاین: دیتابیس، مهاجرت‌ها، سرویس ویندوز و اجرای اولیه…';
+  // v1.12.0: the port is validated here TOO — the wizard page is a UI, not a
+  // trust boundary. An invalid port must fail the setup with a NON-ZERO code
+  // (GetCustomSetupExitCode), never install a server that cannot start.
+  Port := CurrentSetupPort;
+  if not PortIsValid(Port) then begin
+    ChainFailed := True;
+    ChainExitCode := 65; // distinct marker: invalid port
+    if not WizardSilent() then
+      MsgBox(ExpandConstant('{cm:PortInvalid}'), mbError, MB_OK);
+    Exit;
+  end;
   // the BUNDLED runtime — the machine's PATH is never consulted
   Params := '"' + ExpandConstant('{app}\scripts\offline\install-offline.cjs') + '"' +
-    ' --unattended --root "' + ExpandConstant('{app}') + '"';
+    ' --unattended --root "' + ExpandConstant('{app}') + '"' +
+    ' --port ' + Trim(Port);
+  // LAN access is a wizard task (default on) — the chain creates the rules.
+  // NOTE: Pascal Script has no ?: operator — an if/else is required here.
+  if WizardIsTaskSelected('lanaccess') then
+    Params := Params + ' --lan 1'
+  else
+    Params := Params + ' --lan 0';
   if not Exec(ExpandConstant('{app}\runtime\node.exe'), Params, ExpandConstant('{app}'),
        SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
     // the process could not even be CREATED

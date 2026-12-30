@@ -105,12 +105,22 @@ export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () =
       loadBoot()
       loadNotifications()
     }, 0)
-    // realtime connection — two modes:
-    //  • behind the gateway (Caddy ?XTransformPort): same origin, port forwarded by the proxy
-    //  • standalone install (Windows launcher / direct LAN access on :3000):
-    //    talk to the realtime service directly on port 3003
-    const directRT = typeof window !== 'undefined' && window.location.port === '3000'
-    const rtUrl = directRT ? `http://${window.location.hostname}:3003` : '/?XTransformPort=3003'
+    return () => clearTimeout(t)
+  }, [])
+
+  // v1.12.0: the realtime feed connects only once the bootstrap payload has
+  // told us which ports THIS server uses (the port is configurable now, and a
+  // LAN client must reach the realtime service on the server's address, not on
+  // a hardcoded 3003). Two modes, decided by the server from the Host header:
+  //  • direct  (a LAN client or a local install on a custom port) → http://<host>:<rtPort>
+  //  • gateway (behind Caddy on another port) → same origin + ?XTransformPort=
+  const rtPort = boot?.network?.realtimePort ?? null
+  const rtDirect = boot?.network?.realtimeDirect ?? true
+  useEffect(() => {
+    if (!rtPort) return
+    const rtUrl = rtDirect
+      ? `http://${window.location.hostname}:${rtPort}`
+      : `/?XTransformPort=${rtPort}`
     const socket = io(rtUrl, {
       transports: ['websocket', 'polling'],
       forceNew: true,
@@ -158,8 +168,8 @@ export function AppShell({ user, onLogout }: { user: SessionUser; onLogout: () =
         setDataVersion((v) => v + 1)
       }
     })
-    return () => { clearTimeout(t); socket.disconnect() }
-  }, [])
+    return () => { socket.disconnect() }
+  }, [rtPort, rtDirect])
 
   const enableBrowserNotifications = async () => {
     if (typeof Notification === 'undefined') {

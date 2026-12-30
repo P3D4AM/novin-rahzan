@@ -30,6 +30,7 @@ const root = path.resolve(__dirname, '..', '..')
 // wrapper does not restart-loop on exit 0). A stale lock (crashed/killed
 // holder) is atomically taken over — never honored blindly.
 const { acquireSingleInstanceLock } = require('./single-instance.cjs')
+const { readEnvFile, toPort } = require('../lib/envfile.cjs')
 const lock = acquireSingleInstanceLock()
 if (!lock.acquired) {
   console.log(`[hozor-service] another HozorPlus stack is already running (pid ${lock.ownerPid}) — exiting without starting a second instance`)
@@ -37,8 +38,17 @@ if (!lock.acquired) {
 }
 const releaseLock = lock.release
 
-const port = process.env.PORT || '3000'
-const rtPort = process.env.RT_PORT || '3003'
+// v1.12.0 (§3): the port is CONFIGURABLE and lives in the install's .env —
+// the SAME resolution order as the console launcher (process.env override →
+// .env → default), through the SAME shared module. The Windows Service does
+// not inherit the user's shell environment, so .env is the only durable place
+// a port chosen in the installer wizard can survive a reboot.
+const fileEnv = readEnvFile(path.join(root, '.env'))
+const port = String(toPort(process.env.PORT) || toPort(fileEnv.PORT) || 3000)
+const rtPort = String(toPort(process.env.RT_PORT) || toPort(fileEnv.RT_PORT) || Number(port) + 3)
+if (fileEnv.PORT && !toPort(fileEnv.PORT)) {
+  console.error(`[hozor-service] WARNING: PORT="${fileEnv.PORT}" in .env is not a valid port — using ${port}`)
+}
 const dbPath = path.join(root, 'db', 'custom.db')
 const dbUrl = `file:${dbPath.replace(/\\/g, '/')}`
 

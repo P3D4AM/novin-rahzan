@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server'
+import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { getSessionUser } from '@/lib/auth'
 import { fail } from '@/lib/api'
@@ -6,8 +6,9 @@ import { jalaliOfInstant, jalaliMonthRange } from '@/lib/time'
 import { sanitizeDeviceForApi } from '@/lib/device-secrets'
 import { getAccess, can, PUBLIC_SETTING_KEYS } from '@/lib/rbac'
 import { isEncryptedSecret } from '@/lib/secret-box'
+import { runningPort, runningRealtimePort, toPort } from '@/lib/ports'
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
     const user = await getSessionUser()
     if (!user) return NextResponse.json({ error: 'unauthorized' }, { status: 401 })
@@ -55,6 +56,18 @@ export async function GET() {
       today: { jy, jm, jd },
       // v1.10.0: server-driven UI gating
       access: { roleSlug: access?.roleSlug ?? user.role, roleName: access?.roleName ?? user.role, scopeType: access?.scopeType ?? 'SELF', permissions: perms },
+      // v1.12.0: the ports THIS server actually listens on — the browser needs
+      // them to open the socket.io feed, and the port is configurable now
+      // (installer wizard / Settings → Network). realtimeDirect is decided
+      // from the Host header: a request that arrived on the app's own port
+      // reached it directly (a LAN client must connect straight to the
+      // realtime port); anything else came through the Caddy gateway, which
+      // forwards ?XTransformPort=… to the realtime service itself.
+      network: {
+        port: runningPort(),
+        realtimePort: runningRealtimePort(),
+        realtimeDirect: toPort((req.headers.get('host') ?? '').split(':').pop()) === runningPort(),
+      },
     })
   } catch (err) {
     return fail(err)

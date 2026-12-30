@@ -52,6 +52,20 @@ const NO_SERVICE = args.includes('--no-service')
 let ROOT = process.cwd()
 const rootIdx = args.indexOf('--root')
 if (rootIdx !== -1 && args[rootIdx + 1]) ROOT = path.resolve(args[rootIdx + 1])
+// v1.12.0: the port is chosen in the installer wizard (offline.iss) and
+// persisted to .env so the Windows Service — which does not inherit the
+// user's environment — keeps using it after a reboot.
+const portIdx = args.indexOf('--port')
+const PORT_RAW = portIdx !== -1 ? String(args[portIdx + 1] || '') : ''
+const PORT = /^\d{1,5}$/.test(PORT_RAW) ? Number(PORT_RAW) : 3000
+const RT_PORT = PORT + 3
+// v1.12.0: LAN access (inbound firewall rules) is a wizard task; default ON
+const lanIdx = args.indexOf('--lan')
+const LAN = lanIdx === -1 ? true : String(args[lanIdx + 1]) !== '0'
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65532) {
+  console.error('[ERROR] invalid --port "' + PORT_RAW + '" (must be 1..65532 — the realtime port is port+3)')
+  process.exit(65) // matches the installer's "invalid port" exit code
+}
 
 const NODE = process.execPath // the BUNDLED runtime running this file
 const DB_FILE = path.join(ROOT, 'db', 'custom.db')
@@ -172,6 +186,8 @@ const checks = [
   [path.join(ROOT, 'node_modules', '.prisma', 'client'), 'the root Prisma client + query engine'],
   [PRISMA_CLI, 'the Prisma CLI (node_modules\\prisma\\build\\index.js)'],
   [path.join(ROOT, 'scripts', 'lib', 'dburl.cjs'), 'scripts\\lib\\dburl.cjs (the shared DATABASE_URL builder)'],
+  [path.join(ROOT, 'scripts', 'lib', 'envfile.cjs'), 'scripts\\lib\\envfile.cjs (the shared .env reader/writer — v1.12.0 port config)'],
+  [path.join(ROOT, 'scripts', 'env-set.js'), 'scripts\\env-set.js (writes PORT/RT_PORT into .env)'],
   [path.join(ROOT, 'scripts', 'dburl-from-path.mjs'), 'scripts\\dburl-from-path.mjs'],
   [DB_ADMIN_CJS, 'scripts\\db-admin.cjs (transpiled at build time)'],
   [path.join(ROOT, 'scripts', 'env-ensure.js'), 'scripts\\env-ensure.js'],
@@ -243,6 +259,13 @@ if (UPGRADE) {
 // ---------------------------------------------------------------------
 stage(6, 'Writing .env (existing variables and secrets are preserved)')
 if (run(NODE, [path.join(ROOT, 'scripts', 'env-ensure.js'), 'DATABASE_URL=' + DBURL]).status !== 0) die('writing .env', 'check disk permissions for the install folder')
+// v1.12.0: the port is durable configuration — the launchers (console AND the
+// Windows Service) read .env at boot, so a port chosen in the wizard survives
+// reboots and is the SAME value Settings → Network later edits. PORT alone
+// would leave the realtime port at the old default, so both are written.
+if (run(NODE, [path.join(ROOT, 'scripts', 'env-set.js'), 'PORT=' + PORT, 'RT_PORT=' + RT_PORT]).status !== 0) {
+  die('writing .env', 'env-set.js could not persist PORT/RT_PORT')
+}
 
 // ---------------------------------------------------------------------
 // [7/9] database init state machine (DATA / EMPTY only; UNKNOWN = error)
@@ -324,16 +347,56 @@ if (!NO_SERVICE) {
     if (r.status !== 0 && already) { if (run(NODE, [SERVICE_TOOL, 'start', ROOT]).status !== 0) die('service start', 'SCM start returned an error') }
   }
   // HTTP up-check through the BUNDLED runtime itself (no PowerShell/PATH
-  // dependency): a node one-liner against the loopback listener
-  const HTTP_PROBE = "require('http').get('http://127.0.0.1:' + (process.env.PORT || '3000') + '/', function (r) { console.log(r.statusCode); process.exit(0) }).on('error', function () { process.exit(1) })"
+  // dependency): a node one-liner against the loopback listener on the port
+  // the wizard chose (v1.12.0 — was hard-coded to 3000)
+  const HTTP_PROBE = "require('http').get('http://127.0.0.1:" + PORT + "/', function (r) { console.log(r.statusCode); process.exit(0) }).on('error', function () { process.exit(1) })"
   let up = false
   for (let i = 0; i < 60 && !up; i++) {
     sleep(2000)
     const http = run(NODE, ['-e', HTTP_PROBE], { timeout: 5000 })
     if ((http.stdout || '').trim() === '200') up = true
   }
-  if (!up) die('first boot check', 'the service did not answer HTTP 200 on :3000 within 120s')
-  say('  [OK] the web server answered HTTP 200 on :3000')
+  if (!up) die('first boot check', 'the service did not answer HTTP 200 on :' + PORT + ' within 120s')
+  say('  [OK] the web server answered HTTP 200 on :' + PORT)
+}
+
+// ---------------------------------------------------------------------
+// [9b] LAN access — inbound firewall rules (v1.12.0)
+// ---------------------------------------------------------------------
+// The app already binds 0.0.0.0; Windows Firewall is the only thing between a
+// co-worker's browser and this server. Two inbound TCP rules: the web port and
+// the realtime (socket.io) port, which the browser opens directly.
+// PowerShell objects (not netsh text — netsh output is LOCALIZED, a Persian
+// Windows would break any regex) and the ABSOLUTE powershell path: the
+// offline context never relies on PATH.
+stage('9b', 'Windows Firewall (LAN access)')
+if (!LAN) {
+  say('  LAN access was NOT selected in the wizard - no firewall rule created.')
+  say('  (it can be enabled later from Settings > Network)')
+} else {
+  const psExe = powershell()
+  if (!fs.existsSync(psExe)) {
+    say('  powershell.exe not found - firewall rules NOT created (enable LAN access later from Settings > Network)')
+  } else {
+    const fwScript = [
+      "$ErrorActionPreference='Stop'",
+      "Get-NetFirewallRule -DisplayName 'HozorPlus*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue",
+      "New-NetFirewallRule -DisplayName 'HozorPlus Web' -Direction Inbound -Protocol TCP -LocalPort " + PORT + " -Action Allow -Profile Any | Out-Null",
+      "New-NetFirewallRule -DisplayName 'HozorPlus Realtime' -Direction Inbound -Protocol TCP -LocalPort " + RT_PORT + " -Action Allow -Profile Any | Out-Null",
+      "'OK'",
+    ].join('; ')
+    const fw = run(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', fwScript], { timeout: 90_000 })
+    if (fw.status === 0 && /\bOK\b/.test((fw.stdout || '') + (fw.stderr || ''))) {
+      say('  [OK] inbound TCP ' + PORT + ' (web) + ' + RT_PORT + ' (realtime) allowed for every profile')
+    } else {
+      // NEVER fatal: a hardened/domain policy may forbid touching the
+      // firewall, and the app still works on this machine. The user is told
+      // exactly what to do instead of the installer failing at the last step.
+      say('  [WARN] could not create the firewall rules - the app still works on THIS machine.')
+      say('         To allow LAN access later: Settings > Network (run as administrator) or')
+      say('         New-NetFirewallRule -DisplayName "HozorPlus Web" -Direction Inbound -Protocol TCP -LocalPort ' + PORT)
+    }
+  }
 }
 
 say('')
@@ -341,7 +404,8 @@ say('==========================================================')
 say('  INSTALLATION COMPLETE  -  HozorPlus v' + require(path.join(ROOT, 'package.json')).version + '  (OFFLINE)')
 say('==========================================================')
 say('')
-say('  1.  The Windows service is RUNNING - the app is at http://localhost:3000')
+say('  1.  The Windows service is RUNNING - the app is at http://localhost:' + PORT)
+say('      LAN (other computers): use THIS server\'s IP address with port ' + PORT + '  (firewall rule ' + (LAN ? 'created' : 'NOT created') + ')')
 say('  2.  START.bat (desktop shortcut) opens the UI too - it uses the')
 say('      bundled runtime, no system Node.js is needed.')
 if (DBMODE === 'EMPTY') say('  3.  First login: open the file  db\\FIRST-LOGIN.txt')

@@ -21,12 +21,15 @@ import { requireRole, ApiError } from '@/lib/auth'
 // tooling. This is the one place the legacy rank check is intentionally kept.
 import { fail } from '@/lib/api'
 import { dbStatus, dbBackup, dbWipeToEmpty, dbDemoSeed, DbAdminBusyError, DbAdminError } from '@/lib/db-admin'
+import { stageDbRestore, readPendingRestore, readLastRestoreOutcome } from '@/lib/db-restore'
 
 export async function GET() {
   try {
     await requireRole('SUPER_ADMIN')
     const status = await dbStatus(db)
-    return NextResponse.json({ status })
+    // v1.12.0: the restore state the UI needs — a staged restore waiting for a
+    // restart, and the outcome of the LAST one (success OR failure, once).
+    return NextResponse.json({ status, restore: { pending: readPendingRestore(), last: readLastRestoreOutcome() } })
   } catch (err) {
     return fail(err)
   }
@@ -36,6 +39,7 @@ export async function GET() {
 const CONFIRM_PHRASES = {
   reset: 'پاک‌سازی',
   seed: 'نصب نمونه',
+  restore: 'بازیابی',
 } as const
 
 export async function POST(req: NextRequest) {
@@ -63,6 +67,27 @@ export async function POST(req: NextRequest) {
       }
       const result = await dbDemoSeed(db, { reason: `seed by ${user.username}` })
       return NextResponse.json({ ok: true, action, backup: result.backup, wiped: result.wiped, seeded: result.seeded, auditId: result.auditId })
+    }
+
+    if (action === 'restore') {
+      // v1.12.0: the missing half of «backup» — restore. The snapshot is
+      // validated (inside db\backups, SQLite header, quick_check on a copy),
+      // the CURRENT database is snapshotted first, and db\restore-pending.json
+      // is written. The swap itself happens at the NEXT boot, when nothing has
+      // the file open (src/lib/db-restore.ts) — the response says so and the
+      // UI offers the restart.
+      if (b?.confirm !== CONFIRM_PHRASES.restore) {
+        throw new ApiError(400, `برای بازیابی، عبارت «${CONFIRM_PHRASES.restore}» را دقیقاً وارد کنید`)
+      }
+      const staged = await stageDbRestore(db, String(b?.file ?? ''), { by: user.username, reason: `restore by ${user.username}` })
+      return NextResponse.json({
+        ok: true,
+        action,
+        pending: staged.pending,
+        restartMode: staged.restartMode,
+        restartRequired: true,
+        message: staged.message,
+      })
     }
 
     throw new ApiError(400, 'عملیات نامعتبر')

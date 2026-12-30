@@ -161,5 +161,142 @@ if (offlineWf) {
     (offlineWf.match(/Pattern '\[ERROR\]'/g) || []).length >= 2)
 }
 
+console.log('────────────────────────────────────────────────────')
+// 8. v1.12.0 — the configurable port + LAN access + restore
+// =====================================================================
+// Three features shipped together and every one of them has a way to break
+// SILENTLY (a staged file nobody verifies, a port nobody writes, a marker
+// nobody applies). These pins keep the whole chain honest.
+console.log('— v1.12.0: port / LAN / restore —')
+
+// 8a. the shared .env module is the ONE implementation (no drift)
+const envfile = must('scripts/lib/envfile.cjs')
+if (envfile) {
+  check('envfile.cjs exists (the shared .env reader/writer)', envfile !== '')
+  check('envfile.cjs writes ATOMICALLY (tmp + rename)', /\.tmp/.test(envfile) && /renameSync/.test(envfile))
+  check('envfile.cjs collapses duplicate keys', /collapse duplicates/i.test(envfile) || /if \(!written\)/.test(envfile))
+  check('envfile.cjs validates the port (toPort)', /function toPort/.test(envfile) && /65535/.test(envfile))
+}
+
+// 8a'. the CLI writer: a missing --env must NOT swallow the first KEY=VALUE
+// (regression: `env-set.js PORT=3000` without --env silently dropped PORT and
+// wrote only RT_PORT — caught by the local end-to-end smoke)
+const envSet = must('scripts/env-set.js')
+if (envSet) {
+  check('env-set.js keeps argv[0] when --env is absent', /!\(envIdx !== -1 && i === envIdx \+ 1\)/.test(envSet))
+  check('env-set.js supports --get (the settings API reads through it)', /--get/.test(envSet))
+  check('env-set.js never prints keys it was not asked for', /Other keys are never printed|--get/.test(envSet))
+}
+
+// 8b. BOTH launchers resolve the port from .env — the Windows Service does not
+// inherit the user's environment, so .env is the only durable place
+for (const f of ['scripts/start-windows.js', 'scripts/service/hozor-service-entry.js']) {
+  const src = must(f)
+  check(`${f} requires the shared envfile module`, /envfile\.cjs/.test(src))
+  check(`${f} resolves PORT from .env (not only from process.env)`, /fileEnv\.PORT/.test(src))
+  check(`${f} derives the realtime port from the web port (+3)`, /Number\(port\) \+ 3/.test(src))
+}
+
+// 8c. the offline chain: --port → .env, firewall rules, up-check on THAT port
+if (cjs) {
+  check('install-offline.cjs accepts --port', /--port/.test(cjs))
+  check('install-offline.cjs accepts --lan', /--lan/.test(cjs))
+  check('install-offline.cjs rejects an out-of-range port (exit 65)', /65532/.test(cjs) && /process\.exit\(65\)/.test(cjs))
+  check('install-offline.cjs persists PORT + RT_PORT via env-set.js', /env-set\.js'/.test(cjs) && /PORT=' \+ PORT/.test(cjs) && /RT_PORT=' \+ RT_PORT/.test(cjs))
+  check('install-offline.cjs verifies scripts\\lib\\envfile.cjs in the payload', /'envfile\.cjs'/.test(cjs))
+  check('install-offline.cjs verifies scripts\\env-set.js in the payload', /'env-set\.js'/.test(cjs))
+  check('install-offline.cjs probes HTTP on the CHOSEN port (not hard-coded 3000)', /127\.0\.0\.1:" \+ PORT/.test(cjs) && !/process\.env\.PORT \|\| '3000'/.test(cjs))
+  check('install-offline.cjs creates BOTH inbound firewall rules', /HozorPlus Web/.test(cjs) && /HozorPlus Realtime/.test(cjs))
+  check('install-offline.cjs firewall step is NON-FATAL (never blocks a local install)', /\[WARN\] could not create the firewall rules/.test(cjs))
+  check('install-offline.cjs uses PowerShell objects for the firewall (netsh text is localized)', /NetFirewallRule/.test(cjs) && !/\bnetsh\b/.test(cjs.replace(/\/\/[^\n]*/g, '')))
+}
+
+// 8d. the installer wizard: a port page, validated, overridable, passed down
+const offlineIss = must('installer/offline.iss')
+if (offlineIss) {
+  check('offline.iss has a port input page', /CreateInputQueryPage/.test(offlineIss) && /PortCaption/.test(offlineIss))
+  check('offline.iss validates the port before leaving the page', /function NextButtonClick/.test(offlineIss) && /PortIsValid/.test(offlineIss))
+  check('offline.iss re-validates the port in [Code] (the UI is not a trust boundary)', /ChainExitCode := 65/.test(offlineIss))
+  check('offline.iss supports /PORT= for unattended installs', /\{param:PORT\|\}/.test(offlineIss))
+  check('offline.iss passes --port to the offline chain', /--port/.test(offlineIss))
+  check('offline.iss has the LAN-access task and passes --lan', /lanaccess/.test(offlineIss) && /--lan 1/.test(offlineIss))
+}
+const onlineIssSrc = must('installer/hozorplus.iss')
+if (onlineIssSrc) {
+  check('online .iss has the same port page', /CreateInputQueryPage/.test(onlineIssSrc) && /PortCaption/.test(onlineIssSrc))
+  check('online .iss passes /PORT= and /LAN= to INSTALL.bat', /\/PORT=\{code:GetSetupPort\}/.test(onlineIssSrc) && /\/LAN=\{code:GetLanFlag\}/.test(onlineIssSrc))
+}
+const installBat = must('INSTALL.bat')
+if (installBat) {
+  check('INSTALL.bat parses /PORT= and /LAN=', /\/PORT=/.test(installBat) && /\/LAN=/.test(installBat))
+  check('INSTALL.bat writes PORT/RT_PORT to .env via env-set.js', /env-set\.js "PORT=%PORT_ARG%"/.test(installBat))
+  check('INSTALL.bat creates the firewall rules for LAN access', /HozorPlus Web/.test(installBat))
+}
+
+// 8e. the server side: the port is a real, validated setting
+const ports = must('src/lib/ports.ts')
+if (ports) {
+  check('ports.ts resolves the running port from process.env (the launcher already resolved .env)', /process\.env\.PORT/.test(ports))
+  check('ports.ts reads/writes the configured port through scripts/env-set.js', /env-set\.js/.test(ports) && /--get/.test(ports))
+  check('ports.ts bind-tests a port before it is chosen', /portInUse/.test(ports) && /createServer/.test(ports))
+  check('ports.ts lists the machine LAN addresses', /networkInterfaces/.test(ports))
+}
+const fw = must('src/lib/firewall.ts')
+if (fw) {
+  check('firewall.ts manages BOTH rules (web + realtime)', /HozorPlus Web/.test(fw) && /HozorPlus Realtime/.test(fw))
+  // the module's DOC comment explains why netsh is not used — scan code only
+  const fwCode = fw.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)\/\/[^\n]*/g, ' ')
+  check('firewall.ts parses PowerShell OBJECTS (netsh output is localized)', /ConvertTo-Json/.test(fw) && !/\bnetsh\b/.test(fwCode))
+  check('firewall.ts reports elevation honestly', /isElevated/.test(fw))
+}
+const netRoute = must('src/app/api/network/route.ts')
+if (netRoute) {
+  check('/api/network validates the port range', /between|۶۵۵۳۵|65535/.test(netRoute))
+  check('/api/network refuses a port that is already in use', /portInUse/.test(netRoute))
+  check('/api/network refuses the realtime port', /next === rtPort/.test(netRoute))
+  check('/api/network keeps the firewall in sync with a port change', /setFirewallRules\(next, nextRt, true\)/.test(netRoute))
+  check('/api/network audits port + firewall changes', /NETWORK_PORT_CHANGE/.test(netRoute) && /NETWORK_LAN_ALLOWED/.test(netRoute))
+}
+
+// 8f. restore: staged while running, applied at boot before Prisma opens the file
+const restore = must('src/lib/db-restore.ts')
+if (restore) {
+  check('db-restore stages a pending marker (never swaps the open file)', /restore-pending\.json/.test(restore))
+  check('db-restore validates the snapshot (header + quick_check on a COPY)', /assertSqliteFile/.test(restore) && /quick_check/.test(restore) && /copyFileSync/.test(restore))
+  check('db-restore confines restore to db\\backups (no arbitrary file read)', /backups/.test(restore) && /path\.dirname\(candidate\) !== base/.test(restore))
+  check('db-restore takes a safety backup of the CURRENT database first', /pre-restore safety snapshot/.test(restore))
+  check('db-restore removes stale -wal/-shm on apply', /-wal/.test(restore) && /-shm/.test(restore))
+  check('db-restore records the outcome and always clears the marker', /restore-last\.json/.test(restore) && /unlinkSync\(pendingFile\)/.test(restore))
+}
+const instr = must('src/instrumentation.ts')
+if (instr) {
+  check('instrumentation applies a pending restore BEFORE anything opens the DB', /applyPendingRestoreAtBoot/.test(instr) &&
+    instr.indexOf('applyPendingRestoreAtBoot') < instr.indexOf('startEbioGateway'))
+}
+const dbAdminRoute = must('src/app/api/db-admin/route.ts')
+if (dbAdminRoute) {
+  check('/api/db-admin exposes the restore action with an exact phrase', /action === 'restore'/.test(dbAdminRoute) && /بازیابی/.test(dbAdminRoute))
+  check('/api/db-admin reports pending + last restore in GET', /readPendingRestore/.test(dbAdminRoute) && /readLastRestoreOutcome/.test(dbAdminRoute))
+}
+
+// 8g. the browser must not hard-code 3003 any more
+const shell = must('src/components/app/shell.tsx')
+if (shell) {
+  check('shell.tsx takes the realtime port from the bootstrap payload', /boot\?\.network\?\.realtimePort/.test(shell))
+  check('shell.tsx no longer hard-codes :3003', !/:3003/.test(shell))
+  check('shell.tsx keeps the gateway (Caddy ?XTransformPort) mode', /XTransformPort/.test(shell))
+}
+const boot = must('src/app/api/bootstrap/route.ts')
+if (boot) {
+  check('/api/bootstrap publishes the live ports', /realtimePort: runningRealtimePort\(\)/.test(boot))
+  check('/api/bootstrap decides direct-vs-gateway from the Host header', /req\.headers\.get\('host'\)/.test(boot))
+}
+const settingsView = must('src/components/app/settings-view.tsx')
+if (settingsView) {
+  check('Settings has the network card (LAN + port + firewall)', /function NetworkCard/.test(settingsView) && /شبکه و دسترسی/.test(settingsView))
+  check('Settings has the restore action on the backup list', /startRestore/.test(settingsView) && /بازیابی/.test(settingsView))
+  check('Settings warns that a restore fires on the next restart', /restore-pending\.json/.test(settingsView))
+}
+
 console.log(`offline-installer: ${passed} تایید شد، ${failed} شکست خورد`)
 if (failed > 0) process.exit(1)

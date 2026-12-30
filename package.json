@@ -1,6 +1,6 @@
 {
   "name": "hozorplus",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "description": "حضور+ — سیستم جامع مدیریت حضور و غیاب (HozorPlus web attendance management system)",
   "private": true,
   "scripts": {
@@ -24,6 +24,7 @@
     "test:attendance": "tsx scripts/test-attendance.ts",
     "test:attendance:db": "tsx scripts/test-attendance-db.ts",
     "test:db-admin": "tsx scripts/test-db-admin.ts",
+    "test:restore": "tsx scripts/test-restore.ts",
     "db-admin": "tsx scripts/db-admin.ts",
     "test:verify-native": "tsx scripts/test-verify-native.ts",
     "test:installer-bat": "tsx scripts/test-installer-bat.ts",

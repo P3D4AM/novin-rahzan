@@ -20,7 +20,11 @@ set -euo pipefail
 SRC_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMMIT="${1:-$(git -C "$SRC_ROOT" rev-parse origin/main)}"
 STAGE="$SRC_ROOT/installer/stage"
-NAME="HozorPlus-v1.11.0-Windows-Setup"
+# v1.12.0: the EXE name comes from package.json — the ONE source of truth.
+# (it was hard-coded here, which also made the e2e "build the EXE" step
+# compile a stale /DAppVersion and then "find" the previous step's file.)
+APPVER="$(node -p "require('./package.json').version")"
+NAME="HozorPlus-v${APPVER}-Windows-Setup"
 
 cd "$SRC_ROOT"
 # v1.10.3 fix (§2): the installer can be built from ANY pushed SHA (default:

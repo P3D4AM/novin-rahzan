@@ -149,6 +149,7 @@ $scriptIncludes = @(
   'start-windows.js',
   'dburl-from-path.mjs',
   'env-ensure.js',
+  'env-set.js',
   'db-admin.cjs',
   'migrate-v1.9.2.mjs', 'migrate-v1.9.3.mjs', 'migrate-v1.10.0.mjs', 'migrate-v1.10.3.mjs'
 )
@@ -162,6 +163,12 @@ foreach ($f in $scriptIncludes) { Copy-Item (Join-Path $Root "scripts\$f") (Join
 # file on disk). Only dburl.cjs ships — pinned-schema.ts is dev-only.
 New-Item -ItemType Directory -Path (Join-Path $Stage 'scripts\lib') | Out-Null
 Copy-Item (Join-Path $Root 'scripts\lib\dburl.cjs') (Join-Path $Stage 'scripts\lib\dburl.cjs') -Force
+# v1.12.0: scripts\lib\envfile.cjs is the SECOND transitive dependency of the
+# runtime — both launchers (start-windows.js and the service entry) read the
+# port from .env through it, and scripts\env-set.js (the installer's port
+# writer) requires it too. Same lesson as dburl.cjs: without it a fresh
+# install would die at stage 6 with MODULE_NOT_FOUND.
+Copy-Item (Join-Path $Root 'scripts\lib\envfile.cjs') (Join-Path $Stage 'scripts\lib\envfile.cjs') -Force
 New-Item -ItemType Directory -Path (Join-Path $Stage 'scripts\offline') | Out-Null
 Copy-Item (Join-Path $Root 'scripts\offline\install-offline.cjs') (Join-Path $Stage 'scripts\offline') -Force
 New-Item -ItemType Directory -Path (Join-Path $Stage 'scripts\service') | Out-Null
@@ -198,6 +205,8 @@ foreach ($p in @(
   'node_modules\.prisma\client',
   'node_modules\@prisma\engines',
   'scripts\lib\dburl.cjs',
+  'scripts\lib\envfile.cjs',
+  'scripts\env-set.js',
   'scripts\offline\install-offline.cjs',
   'scripts\service\hozor-service-tool.js',
   'runtime\node.exe',
@@ -221,10 +230,20 @@ if ($LASTEXITCODE -ne 0 -or "$smoke" -notmatch '^file:') {
   throw "STAGED dburl-from-path.mjs smoke FAILED (exit=$LASTEXITCODE): $smoke — the staged scripts are not import-complete"
 }
 Write-Host ("  [OK] staged dburl smoke: " + ($smoke | Select-Object -First 1))
+# v1.12.0: env-set.js is EXECUTED at install time (stage 6 writes PORT/RT_PORT
+# into .env) and requires ./lib/envfile.cjs — smoke the STAGED copy with a
+# throwaway .env so a broken import fails the build, not the user's install.
+$smokeEnv = Join-Path $Stage 'db\.env-smoke'
+$smokeSet = & node (Join-Path $Stage 'scripts\env-set.js') 'PORT=8080' 'RT_PORT=8083' --env $smokeEnv 2>&1
+if ($LASTEXITCODE -ne 0) { throw "STAGED env-set.js smoke FAILED (exit=$LASTEXITCODE): $smokeSet — the staged scripts are not import-complete" }
+$smokeGet = & node (Join-Path $Stage 'scripts\env-set.js') --get 'PORT' 'RT_PORT' --env $smokeEnv 2>&1
+if ("$smokeGet" -notmatch 'PORT=8080' -or "$smokeGet" -notmatch 'RT_PORT=8083') { throw "STAGED env-set.js --get smoke FAILED: $smokeGet" }
+Remove-Item $smokeEnv -Force -ErrorAction SilentlyContinue
+Write-Host '  [OK] staged env-set smoke: PORT/RT_PORT round-trip'
 $stageNode = Join-Path $Stage 'runtime\node.exe'
 foreach ($f in @(
-  'scripts\lib\dburl.cjs', 'scripts\offline\install-offline.cjs',
-  'scripts\start-windows.js', 'scripts\env-ensure.js',
+  'scripts\lib\dburl.cjs', 'scripts\lib\envfile.cjs', 'scripts\offline\install-offline.cjs',
+  'scripts\start-windows.js', 'scripts\env-ensure.js', 'scripts\env-set.js',
   'scripts\service\hozor-service-tool.js', 'scripts\service\hozor-service-entry.js',
   'scripts\service\single-instance.cjs'
 )) {

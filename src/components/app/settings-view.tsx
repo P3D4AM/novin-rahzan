@@ -18,7 +18,7 @@ import { SessionUser, Bootstrap, api, Person, ROLE_FA, full_name, Role, hasPerm 
 import { faDigits, jFormatFa, faTime } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
-import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks, Plug, Link2, ArrowLeftRight, Power, Play, Square } from 'lucide-react'
+import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks, Plug, Link2, ArrowLeftRight, Power, Play, Square, Network, History } from 'lucide-react'
 import { JalaliDatePicker } from './jalali-ui'
 import { Textarea } from '@/components/ui/textarea'
 import { categoryFa } from './calendar-ui'
@@ -361,6 +361,9 @@ function GeneralTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => v
       {/* v1.10.3 (§6.2): the real Windows-service state + Start/Stop/Restart */}
       <WindowsServiceCard />
 
+      {/* v1.12.0: LAN access + the configurable port (full width — it lists URLs) */}
+      <NetworkCard />
+
       <Card>
         <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Percent className="h-4 w-4 text-primary" /> ضرایب اضافه‌کاری</CardTitle></CardHeader>
         <CardContent className="space-y-3">
@@ -381,6 +384,214 @@ function GeneralTab({ boot, reloadBoot }: { boot: Bootstrap; reloadBoot: () => v
         <Button onClick={save} disabled={saving} className="gap-1.5">{saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />} ذخیره تنظیمات</Button>
       </div>
     </div>
+  )
+}
+
+/* -------- v1.12.0: «شبکه و دسترسی» — LAN access + the configurable port ---
+ * The app already listens on 0.0.0.0, so reaching it from another computer is
+ * a FIREWALL question, not a code change. This card shows the real state
+ * (live ports, the machine's LAN addresses, the two inbound rules) and lets
+ * an admin open/close LAN access and move the app to another port. */
+interface NetworkState {
+  supported: boolean
+  platform: string
+  running: { port: number; realtimePort: number; asService: boolean; bind: string }
+  configured: { port: number | null; raw: string; error: string | null }
+  lan: Array<{ name: string; address: string }>
+  urls: string[]
+  firewall: {
+    supported: boolean
+    elevated: boolean
+    error: string | null
+    enabled: boolean
+    rules: Array<{ name: string; exists: boolean; enabled: boolean; port: number | null }>
+  }
+}
+
+function NetworkCard() {
+  const { toast } = useToast()
+  const [st, setSt] = useState<NetworkState | null>(null)
+  const [loadErr, setLoadErr] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [portDraft, setPortDraft] = useState('')
+  const [confirmPort, setConfirmPort] = useState<number | null>(null)
+
+  const load = async () => {
+    try {
+      setLoadErr('')
+      const s = await api<NetworkState>('/api/network')
+      setSt(s)
+      setPortDraft(String(s.configured.port ?? s.running.port))
+    } catch (err) {
+      setLoadErr(err instanceof Error ? err.message : 'خطا')
+    }
+  }
+  useEffect(() => { load() }, [])
+
+  const copy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      toast({ title: 'کپی شد', description: text })
+    } catch {
+      toast({ title: 'کپی انجام نشد', description: 'مرورگر اجازهٔ کپی نداد — نشانی را دستی انتخاب و کپی کنید.', variant: 'destructive' })
+    }
+  }
+
+  const savePort = async () => {
+    const n = Number(String(portDraft).trim())
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      toast({ title: 'پورت نامعتبر است', description: 'یک عدد بین ۱ تا ۶۵۵۳۵ وارد کنید (مثلاً ۸۰۸۰).', variant: 'destructive' })
+      return
+    }
+    if (st && n === st.running.port) { setConfirmPort(null); return }
+    setBusy('port')
+    try {
+      const r = await api<{ message?: string; restartMode?: string }>('/api/network', {
+        method: 'PUT', body: JSON.stringify({ port: n }),
+      })
+      toast({ title: 'پورت ذخیره شد', description: r.message })
+      setConfirmPort(null)
+      await load()
+    } catch (err) {
+      toast({ title: 'تغییر پورت ممکن نشد', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setBusy(null) }
+  }
+
+  const toggleFirewall = async (v: boolean) => {
+    setBusy('firewall')
+    try {
+      const r = await api<{ message?: string }>('/api/network', { method: 'PUT', body: JSON.stringify({ firewall: v }) })
+      toast({ title: v ? 'دسترسی از شبکه فعال شد' : 'دسترسی از شبکه بسته شد', description: r.message })
+      await load()
+    } catch (err) {
+      toast({ title: 'تغییر فایروال ممکن نشد', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setBusy(null) }
+  }
+
+  const restart = async () => {
+    setBusy('restart')
+    try {
+      await api('/api/service', { method: 'PUT', body: JSON.stringify({ action: 'restart' }) })
+      toast({ title: 'راه‌اندازی مجدد', description: 'چند لحظه صبر کنید و صفحه را تازه کنید.' })
+    } catch (err) {
+      toast({ title: 'راه‌اندازی مجدد انجام نشد', description: err instanceof Error ? err.message : 'پنجرهٔ برنامه را ببندید و دوباره START.bat را اجرا کنید.', variant: 'destructive' })
+    } finally { setBusy(null) }
+  }
+
+  const pendingPort = st ? (st.configured.port ?? st.running.port) !== st.running.port : false
+
+  return (
+    <Card className="md:col-span-2">
+      <CardHeader className="pb-3">
+        <CardTitle className="text-base flex items-center gap-2"><Network className="h-4 w-4 text-primary" /> شبکه و دسترسی</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {loadErr && <div className="text-sm text-destructive">{loadErr}</div>}
+        {!st && !loadErr && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> در حال خواندن…</div>}
+        {st && (
+          <>
+            {/* the port the server is on RIGHT NOW, and the one it will use next */}
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="text-xs text-muted-foreground">پورت فعلی برنامه:</span>
+              <span dir="ltr" className="font-mono font-bold">{faDigits(st.running.port)}</span>
+              {pendingPort && (
+                <>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200">
+                    پس از راه‌اندازی مجدد: {faDigits(st.configured.port ?? st.running.port)}
+                  </span>
+                  <Button size="sm" variant="outline" onClick={restart} disabled={busy !== null} className="gap-1 h-7">
+                    {busy === 'restart' ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCw className="h-3 w-3" />} راه‌اندازی مجدد
+                  </Button>
+                </>
+              )}
+              <span className="text-[10px] text-muted-foreground leading-4">
+                سرویس «زمان واقعی» روی پورت {faDigits(st.running.realtimePort)} است و به‌طور خودکار همراه پورت وب جابه‌جا می‌شود.
+              </span>
+            </div>
+
+            {/* LAN addresses: what a co-worker types into their own browser */}
+            <div className="rounded-md border bg-background p-3 space-y-2">
+              <div className="flex items-center gap-2 text-sm font-medium"><Globe className="h-4 w-4 text-primary" /> دسترسی از سایر سیستم‌های شبکه</div>
+              {st.urls.length === 0 ? (
+                <div className="text-xs text-muted-foreground">هیچ کارت شبکهٔ فعالی با آدرس IPv4 پیدا نشد — این سیستم به شبکه وصل نیست.</div>
+              ) : (
+                <div className="space-y-1.5">
+                  {st.urls.map((u, i) => (
+                    <div key={u} className="flex items-center gap-2">
+                      <span className="text-[10px] text-muted-foreground w-20 truncate">{st.lan[i]?.name ?? ''}</span>
+                      <code dir="ltr" className="text-xs font-mono bg-muted px-2 py-1 rounded flex-1 truncate">{u}</code>
+                      <Button size="icon" variant="ghost" className="h-7 w-7" title="کپی" onClick={() => copy(u)}><Copy className="h-3.5 w-3.5" /></Button>
+                    </div>
+                  ))}
+                  <p className="text-[10px] text-muted-foreground leading-5">
+                    همین نشانی را در مرورگر سیستم دیگر وارد کنید. برنامه روی همهٔ کارت‌های شبکه گوش می‌دهد (0.0.0.0)؛ مانع اصلی، فایروال ویندوز است.
+                  </p>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-3 border-t pt-2">
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={st.firewall.enabled}
+                    onCheckedChange={toggleFirewall}
+                    disabled={busy !== null || !st.firewall.supported}
+                    aria-label="اجازهٔ دسترسی از شبکه"
+                  />
+                  <span className="text-xs">باز کردن دسترسی در فایروال ویندوز</span>
+                </div>
+                <span className={`px-2 py-0.5 rounded-full text-[10px] ${st.firewall.enabled ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}`}>
+                  {st.firewall.enabled ? 'فعال (پورت‌ها باز است)' : 'غیرفعال (فقط همین سیستم)'}
+                </span>
+              </div>
+              {st.firewall.supported && !st.firewall.elevated && (
+                <div className="text-[11px] text-amber-700 dark:text-amber-300 leading-5">
+                  برای تغییر فایروال، برنامه باید با دسترسی مدیر اجرا شود. در حالت «سرویس ویندوز» این دسترسی به‌طور خودکار وجود دارد.
+                </div>
+              )}
+            </div>
+
+            {/* the port form */}
+            <div className="rounded-md border bg-background p-3 space-y-2">
+              <div className="flex items-center gap-2 text-sm font-medium"><Plug className="h-4 w-4 text-primary" /> تغییر پورت برنامه</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Label className="text-xs">پورت وب</Label>
+                <Input
+                  dir="ltr"
+                  className="w-28"
+                  value={portDraft}
+                  onChange={(e) => setPortDraft(e.target.value)}
+                  placeholder="3000"
+                  inputMode="numeric"
+                />
+                <Button size="sm" onClick={() => setConfirmPort(Number(String(portDraft).trim()))} disabled={busy !== null} className="gap-1">
+                  <ArrowLeftRight className="h-3.5 w-3.5" /> ذخیره پورت
+                </Button>
+              </div>
+              <p className="text-[10px] text-muted-foreground leading-5">
+                پورت باید یک عدد بین ۱ تا ۶۵۵۳۵ باشد. پس از ذخیره، برنامه یک بار راه‌اندازی مجدد می‌شود تا روی پورت جدید گوش دهد؛ قواعد فایروال هم به‌طور خودکار به پورت جدید منتقل می‌شوند.
+              </p>
+            </div>
+
+            <Dialog open={confirmPort !== null} onOpenChange={(o) => { if (!o) setConfirmPort(null) }}>
+              <DialogContent dir="rtl" className="max-w-md">
+                <DialogHeader><DialogTitle>تغییر پورت به {confirmPort != null ? faDigits(confirmPort) : ''}؟</DialogTitle></DialogHeader>
+                <div className="space-y-3 text-sm">
+                  <div className="rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 text-amber-800 dark:text-amber-200 leading-5">
+                    برنامه باید یک بار متوقف و دوباره راه‌اندازی شود تا روی پورت جدید گوش دهد. در این فاصله (چند ثانیه) هیچ‌کس به برنامه دسترسی ندارد.
+                  </div>
+                  <p className="text-xs text-muted-foreground">پورت زمان واقعی به‌طور خودکار روی {confirmPort != null ? faDigits(confirmPort + 3) : ''} قرار می‌گیرد.</p>
+                </div>
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setConfirmPort(null)}>انصراف</Button>
+                  <Button onClick={savePort} disabled={busy !== null} className="gap-1">
+                    {busy === 'port' ? <Loader2 className="h-4 w-4 animate-spin" /> : null} ذخیره و ادامه
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+          </>
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
@@ -1295,7 +1506,12 @@ interface DbStatusRes {
     lastBackupAt: string | null
     lastBackupPath: string | null
     backupDir: string | null
-    backups: Array<{ file: string; bytes: number; at: string }>
+    backups: Array<{ file: string; name?: string; bytes: number; at: string }>
+  }
+  /** v1.12.0: a staged restore waiting for a restart, and the last outcome. */
+  restore?: {
+    pending: { backup: string; bytes: number; stagedAt: string; by: string; safetyBackup: string | null } | null
+    last: { ok: boolean; at: string; backup?: string; bytes?: number; error?: string } | null
   }
 }
 
@@ -1314,19 +1530,26 @@ function DbCountCard({ label, value }: { label: string; value?: number }) {
 function DatabaseTab() {
   const { toast } = useToast()
   const [st, setSt] = useState<DbStatusRes['status'] | null>(null)
+  // v1.12.0: restore state (a staged restore + the last outcome) rides along
+  // with the status — the SAME GET answers it, so the tab never issues a
+  // second request just to know whether a restore is pending
+  const [restore, setRestore] = useState<DbStatusRes['restore'] | null>(null)
   const [loadErr, setLoadErr] = useState('')
   const [busy, setBusy] = useState(false)
   // destructive-op dialog state: which op + which stage
-  const [op, setOp] = useState<'reset' | 'seed' | null>(null)
+  const [op, setOp] = useState<'reset' | 'seed' | 'restore' | null>(null)
   const [stage, setStage] = useState<'info' | 'confirm' | 'running' | 'done'>('info')
   const [phrase, setPhrase] = useState('')
   const [result, setResult] = useState<string>('')
+  const [restoreFile, setRestoreFile] = useState<{ name: string; file: string; bytes: number } | null>(null)
+  const [restartMode, setRestartMode] = useState<'service' | 'console'>('console')
 
   const load = async () => {
     try {
       setLoadErr('')
       const r = await api<DbStatusRes>('/api/db-admin')
       setSt(r.status)
+      setRestore(r.restore ?? null)
     } catch (err) {
       setLoadErr(err instanceof Error ? err.message : 'خطا')
     }
@@ -1345,23 +1568,56 @@ function DatabaseTab() {
     } finally { setBusy(false) }
   }
 
-  const CONFIRM = op === 'reset' ? 'پاک‌سازی' : 'نصب نمونه'
+  const CONFIRM = op === 'reset' ? 'پاک‌سازی' : op === 'restore' ? 'بازیابی' : 'نصب نمونه'
 
   const startOp = (which: 'reset' | 'seed') => {
     setOp(which); setStage('info'); setPhrase(''); setResult('')
   }
 
+  const startRestore = (b: { file: string; name?: string; bytes: number; at: string }) => {
+    setRestoreFile({ name: b.name ?? (b.file.split(/[\\/]/).pop() as string), file: b.file, bytes: b.bytes })
+    setOp('restore'); setStage('info'); setPhrase(''); setResult('')
+  }
+
+  /** the restart that makes a staged restore (or a port change) take effect */
+  const restartNow = async () => {
+    setBusy(true)
+    try {
+      await api('/api/service', { method: 'PUT', body: JSON.stringify({ action: 'restart' }) })
+      toast({ title: 'راه‌اندازی مجدد آغاز شد', description: 'چند لحظه صبر کنید و صفحه را تازه کنید.' })
+    } catch (err) {
+      toast({
+        title: 'راه‌اندازی مجدد انجام نشد',
+        description: err instanceof Error ? err.message : 'پنجرهٔ برنامه را ببندید و دوباره START.bat را اجرا کنید.',
+        variant: 'destructive',
+      })
+    } finally { setBusy(false) }
+  }
+
   const execOp = async () => {
     setStage('running')
     try {
-      const r = await api<{ backup?: { path: string; bytes: number } | null; wiped?: Record<string, number>; seeded?: { persons: number; punches: number; usersCreated: string[] } }>('/api/db-admin', {
-        method: 'POST', body: JSON.stringify({ action: op, confirm: phrase }),
-      })
-      const lines: string[] = []
-      if (r.backup) lines.push(`پشتیبان: ${r.backup.path} (${faDigits(r.backup.bytes)} بایت)`)
-      if (r.wiped) lines.push(`حذف شد: ${faDigits(r.wiped.personnel ?? 0)} پرسنل، ${faDigits(r.wiped.punchRecord ?? 0)} تردد، ${faDigits(r.wiped.dailyAttendance ?? 0)} کارکرد روزانه`)
-      if (r.seeded) lines.push(`ایجاد شد: ${faDigits(r.seeded.persons)} پرسنل و ${faDigits(r.seeded.punches)} تردد نمونه`)
-      setResult(lines.join('\n'))
+      if (op === 'restore') {
+        const r = await api<{
+          message: string
+          restartMode: 'service' | 'console'
+          pending: { backup: string; bytes: number; safetyBackup: string | null }
+        }>('/api/db-admin', { method: 'POST', body: JSON.stringify({ action: 'restore', file: restoreFile?.name, confirm: phrase }) })
+        setRestartMode(r.restartMode)
+        const lines: string[] = [`پشتیبان: ${r.pending.backup}`]
+        if (r.pending.safetyBackup) lines.push(`پشتیبان ایمنی از وضعیت فعلی: ${r.pending.safetyBackup}`)
+        lines.push(r.message)
+        setResult(lines.join('\n'))
+      } else {
+        const r = await api<{ backup?: { path: string; bytes: number } | null; wiped?: Record<string, number>; seeded?: { persons: number; punches: number; usersCreated: string[] } }>('/api/db-admin', {
+          method: 'POST', body: JSON.stringify({ action: op, confirm: phrase }),
+        })
+        const lines: string[] = []
+        if (r.backup) lines.push(`پشتیبان: ${r.backup.path} (${faDigits(r.backup.bytes)} بایت)`)
+        if (r.wiped) lines.push(`حذف شد: ${faDigits(r.wiped.personnel ?? 0)} پرسنل، ${faDigits(r.wiped.punchRecord ?? 0)} تردد، ${faDigits(r.wiped.dailyAttendance ?? 0)} کارکرد روزانه`)
+        if (r.seeded) lines.push(`ایجاد شد: ${faDigits(r.seeded.persons)} پرسنل و ${faDigits(r.seeded.punches)} تردد نمونه`)
+        setResult(lines.join('\n'))
+      }
       setStage('done')
       load()
     } catch (err) {
@@ -1395,13 +1651,47 @@ function DatabaseTab() {
               </div>
               <div className="border-t pt-3 space-y-2">
                 <div className="text-sm">آخرین پشتیبان: {st.lastBackupAt ? faDigits(st.lastBackupAt.replace('T', ' ').slice(0, 16)) : '—'}</div>
+                {/* v1.12.0: the list is now ACTIONABLE — each snapshot can be
+                    restored from here (until now the only way back was a
+                    manual file copy with the app stopped) */}
                 {st.backups.length > 0 && (
-                  <div className="text-xs text-muted-foreground space-y-1">
-                    {st.backups.slice(0, 5).map((b) => <div key={b.file} dir="ltr" className="truncate">{b.file} — {faDigits(b.bytes)} bytes</div>)}
+                  <div className="space-y-1">
+                    {st.backups.map((b) => (
+                      <div key={b.file} className="flex items-center gap-2">
+                        <div dir="ltr" className="text-xs truncate flex-1" title={b.name ?? b.file}>
+                          {b.name ?? b.file} <span className="text-muted-foreground">— {faDigits(b.bytes)} bytes</span>
+                        </div>
+                        <Button size="sm" variant="outline" className="h-7 gap-1 shrink-0" onClick={() => startRestore(b)} disabled={busy}>
+                          <History className="h-3 w-3" /> بازیابی
+                        </Button>
+                      </div>
+                    ))}
                   </div>
                 )}
-                <div className="text-[11px] text-muted-foreground">بازیابی دستی: برنامه را STOP کنید، فایل پشتیبان را جای db/custom.db قرار دهید و START کنید.</div>
+                {st.backups.length === 0 && (
+                  <div className="text-[11px] text-muted-foreground">هنوز پشتیبانی گرفته نشده است.</div>
+                )}
               </div>
+              {/* a staged restore is a loaded gun: it fires on the next restart */}
+              {restore?.pending && (
+                <div className="rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 space-y-2">
+                  <div className="text-sm font-medium text-amber-900 dark:text-amber-100">بازیابی در انتظار راه‌اندازی مجدد است</div>
+                  <div className="text-xs text-amber-800 dark:text-amber-200 leading-5">
+                    فایل <span dir="ltr" className="font-mono">{(restore.pending.backup.split(/[\\/]/).pop() as string) ?? restore.pending.backup}</span> در راه‌اندازی بعدی جایگزین دیتابیس فعلی می‌شود.
+                    {' '}برای لغو، فایل <span dir="ltr" className="font-mono">db\restore-pending.json</span> را حذف کنید.
+                  </div>
+                  <Button size="sm" onClick={restartNow} disabled={busy} className="gap-1">
+                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />} راه‌اندازی مجدد و اعمال بازیابی
+                  </Button>
+                </div>
+              )}
+              {restore?.last && (
+                <div className={`rounded-md border p-3 text-xs leading-5 ${restore.last.ok ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100' : 'bg-destructive/10 border-destructive/30 text-destructive'}`}>
+                  {restore.last.ok
+                    ? <>آخرین بازیابی: {faDigits(restore.last.at.replace('T', ' ').slice(0, 19))} — از <span dir="ltr" className="font-mono">{(restore.last.backup ?? '').split(/[\\/]/).pop()}</span></>
+                    : <>آخرین بازیابی ناموفق بود: {restore.last.error} — دیتابیس قبلی دست‌نخورده مانده است.</>}
+                </div>
+              )}
             </>
           )}
         </CardContent>
@@ -1437,10 +1727,41 @@ function DatabaseTab() {
       <Dialog open={!!op} onOpenChange={(o) => { if (!o && stage !== 'running') { setOp(null) } }}>
         <DialogContent dir="rtl" className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>{op === 'reset' ? 'پاک‌سازی کامل دیتابیس' : 'نصب اطلاعات نمونه'}</DialogTitle>
+            <DialogTitle>
+              {op === 'reset' ? 'پاک‌سازی کامل دیتابیس' : op === 'restore' ? 'بازیابی از پشتیبان' : 'نصب اطلاعات نمونه'}
+            </DialogTitle>
           </DialogHeader>
 
-          {stage === 'info' && (
+          {stage === 'info' && op === 'restore' && (
+            <div className="space-y-3">
+              <div className="rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 text-sm space-y-1">
+                <div className="font-bold text-amber-900 dark:text-amber-100">فایل پشتیبان:</div>
+                <div dir="ltr" className="font-mono text-xs break-all">{restoreFile?.name}</div>
+                <div className="text-xs text-amber-800 dark:text-amber-200">{faDigits(restoreFile?.bytes ?? 0)} بایت</div>
+              </div>
+              <div className="text-sm space-y-1">
+                <div className="font-bold">چه چیزی جایگزین می‌شود؟</div>
+                <div className="text-xs text-muted-foreground leading-5">
+                  کل داده‌های فعلی (پرسنل، ترددها، کارکرد، مرخصی‌ها، شیفت‌ها، تنظیمات و کاربران) با محتوای همین فایل جایگزین می‌شود.
+                  داده‌هایی که بعد از گرفتن این پشتیبان ثبت شده‌اند از دست می‌روند.
+                </div>
+              </div>
+              <div className="rounded-md bg-muted/60 border p-3 text-xs space-y-1 leading-5">
+                <div className="font-bold">پیش از جایگزینی:</div>
+                <div>ابتدا سلامت فایل بررسی می‌شود (فایل خراب قبول نمی‌شود) و از وضعیت فعلی یک پشتیبان ایمنی گرفته می‌شود؛ یعنی این کار برگشت‌پذیر است.</div>
+              </div>
+              <div className="rounded-md bg-muted/60 border p-3 text-xs leading-5">
+                <div className="font-bold">چرا راه‌اندازی مجدد؟</div>
+                <div>دیتابیسِ در حال اجرا را نمی‌شود هم‌زمان جایگزین کرد؛ جایگزینی در راه‌اندازی بعدی و پیش از باز شدن فایل انجام می‌شود.</div>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setOp(null)}>انصراف</Button>
+                <Button variant="destructive" onClick={() => setStage('confirm')}>متوجه‌ام، ادامه</Button>
+              </DialogFooter>
+            </div>
+          )}
+
+          {stage === 'info' && op !== 'restore' && (
             <div className="space-y-3">
               <div className="rounded-md bg-destructive/10 border border-destructive/30 p-3 text-sm space-y-1">
                 <div className="font-bold text-destructive">حذف می‌شود:</div>
@@ -1479,7 +1800,26 @@ function DatabaseTab() {
             <div className="flex items-center gap-3 py-6 justify-center text-sm"><Loader2 className="h-5 w-5 animate-spin" /> در حال اجرای عملیات… (چند لحظه)</div>
           )}
 
-          {stage === 'done' && (
+          {stage === 'done' && op === 'restore' && (
+            <div className="space-y-3">
+              <div className="text-sm font-bold text-green-600">پشتیبان آمادهٔ بازیابی است.</div>
+              {result && <div className="text-xs text-muted-foreground whitespace-pre-line">{result}</div>}
+              <div className="rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 text-xs leading-5 text-amber-900 dark:text-amber-100">
+                داده‌ها هنوز جایگزین نشده‌اند — جایگزینی در راه‌اندازی بعدی انجام می‌شود.
+                {restartMode === 'console' && ' در حالت کنسول، پنجرهٔ برنامه را ببندید و دوباره START.bat را اجرا کنید.'}
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setOp(null)}>بستن</Button>
+                {restartMode === 'service' && (
+                  <Button onClick={restartNow} disabled={busy} className="gap-1">
+                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCw className="h-4 w-4" />} راه‌اندازی مجدد و اعمال
+                  </Button>
+                )}
+              </DialogFooter>
+            </div>
+          )}
+
+          {stage === 'done' && op !== 'restore' && (
             <div className="space-y-3">
               <div className="text-sm font-bold text-green-600">عملیات انجام شد.</div>
               {result && <div className="text-xs text-muted-foreground whitespace-pre-line">{result}</div>}
