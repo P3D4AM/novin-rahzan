@@ -18,22 +18,29 @@
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'fs'
-import path from 'path'
+import { dirname } from 'path'
+import { secretBoxKeyFile, adoptLegacySecretFile } from './paths'
 
 const ENC_PREFIX = 'enc:v1:'
 
 let cachedKey: Buffer | null = null
 
+/**
+ * v1.12.0: the key file resolves through src/lib/paths.ts — env override →
+ * <HOZORPLUS_ROOT>\db\.hozor-secret.key → cwd\db\… (dev). The Next standalone
+ * server chdirs into .next\standalone, so the old cwd-relative rule put the
+ * key INSIDE .next in production; the canonical location now sits beside the
+ * database, survives upgrades, and a pre-v1.12.0 legacy key is adopted
+ * automatically on first load (see paths.ts for the full story).
+ */
 function secretKeyFilePath(): string {
-  if (process.env.HOZOR_SECRET_KEY_FILE) return process.env.HOZOR_SECRET_KEY_FILE
-  // db/ lives under the deployment root (cwd of the Next.js server).
-  return path.join(process.cwd(), 'db', '.hozor-secret.key')
+  return secretBoxKeyFile()
 }
 
 /** Load the master key; generate (0600) on first use. Null-safe on failure. */
 function loadOrCreateKey(): Buffer {
   if (cachedKey) return cachedKey
-  const file = secretKeyFilePath()
+  const file = adoptLegacySecretFile(secretKeyFilePath())
   if (existsSync(file)) {
     const raw = readFileSync(file)
     if (raw.length !== 32) throw new Error(`secret key file ${file} is corrupt (expected 32 bytes)`)
@@ -41,7 +48,7 @@ function loadOrCreateKey(): Buffer {
     return cachedKey
   }
   const key = randomBytes(32)
-  const dir = path.dirname(file)
+  const dir = dirname(file)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   writeFileSync(file, key)
   try { chmodSync(file, 0o600) } catch { /* Windows ACL inheritance */ }

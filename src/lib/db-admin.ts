@@ -28,6 +28,7 @@ import path from 'path'
 import { randomBytes } from 'crypto'
 import { Prisma } from '@prisma/client'
 import type { PrismaClient } from '@prisma/client'
+import { recordBackupOp } from './backup-ops'
 
 /** Prisma client or interactive transaction client. */
 export type DbAdminClient = Prisma.TransactionClient | PrismaClient
@@ -89,7 +90,18 @@ export function timestampedNameFor(prefix: string): string {
 /* Status                                                             */
 /* ------------------------------------------------------------------ */
 
-export interface BackupInfo { file: string; name: string; bytes: number; at: string }
+export interface BackupInfo {
+  file: string
+  name: string
+  bytes: number
+  at: string
+  /** v1.12.0: 'snapshot' = legacy .db — 'package' = full .hpbak */
+  kind?: 'snapshot' | 'package'
+  /** package metadata (header-level only — never decrypted for the list) */
+  appVersion?: string | null
+  encrypted?: boolean
+  includesSecretKey?: boolean | null
+}
 
 export interface DbStatus {
   dbPath: string | null
@@ -116,6 +128,8 @@ export interface DbStatus {
   lastBackupPath: string | null
   backupDir: string | null
   backups: BackupInfo[]
+  /** v1.12.0: does the Secret Box key file exist? (full packages include it) */
+  secretBoxKey: boolean
 }
 
 export async function dbStatus(client: PrismaClient): Promise<DbStatus> {
@@ -155,16 +169,41 @@ export async function dbStatus(client: PrismaClient): Promise<DbStatus> {
 
   const backups: BackupInfo[] = []
   if (backupDir && fs.existsSync(backupDir)) {
-    for (const f of fs.readdirSync(backupDir).filter((x) => x.endsWith('.db')).sort().reverse().slice(0, 10)) {
+    const names = fs.readdirSync(backupDir).filter((x) => x.endsWith('.db') || x.endsWith('.hpbak')).sort().reverse().slice(0, 15)
+    for (const f of names) {
       const full = path.join(backupDir, f)
       try {
         const st = fs.statSync(full)
-        backups.push({ file: full, name: f, bytes: st.size, at: st.mtime.toISOString() })
+        if (f.endsWith('.hpbak')) {
+          // header-level parse only: metadata for the list, NO decryption
+          let info: BackupInfo = { file: full, name: f, bytes: st.size, at: st.mtime.toISOString(), kind: 'package' }
+          try {
+            const { readBackupPackage } = await import('./backup-package')
+            const parsed = readBackupPackage(full)
+            info = {
+              ...info,
+              appVersion: parsed.header.appVersion ?? null,
+              encrypted: parsed.header.encrypted === true,
+              // includesSecretKey is only knowable after decryption — null = unknown
+              includesSecretKey: parsed.manifest?.includesSecretKey ?? null,
+              at: parsed.header.createdAt ?? st.mtime.toISOString(),
+            }
+          } catch { /* unreadable header — list it with the basics only */ }
+          backups.push(info)
+        } else {
+          backups.push({ file: full, name: f, bytes: st.size, at: st.mtime.toISOString(), kind: 'snapshot' })
+        }
       } catch { /* unreadable entry — skip */ }
     }
   }
 
-  return { dbPath, dbExists, sizeBytes, sizeIsCriterion: false, schemaOk, hasBusinessData, counts, lastBackupAt, lastBackupPath, backupDir, backups }
+  let secretBoxKey = false
+  try {
+    const { secretBoxKeyFile } = await import('./paths')
+    secretBoxKey = fs.existsSync(secretBoxKeyFile())
+  } catch { /* default false */ }
+
+  return { dbPath, dbExists, sizeBytes, sizeIsCriterion: false, schemaOk, hasBusinessData, counts, lastBackupAt, lastBackupPath, backupDir, backups, secretBoxKey }
 }
 
 /* ------------------------------------------------------------------ */
@@ -176,15 +215,43 @@ export interface BackupResult { path: string; bytes: number }
 /**
  * Consistent, restorable snapshot of the SQLite database (VACUUM INTO).
  * Runs OUTSIDE any transaction by design (SQLite requirement) and is safe to
- * run while the app is up.
+ * run while the app is up. Every snapshot is recorded in the operations
+ * ledger (Settings → Database → تاریخچهٔ عملیات) and stamps app_version so
+ * a later restore can display which version took it.
  */
-export async function dbBackup(client: PrismaClient, opts?: { reason?: string }): Promise<BackupResult> {
+export async function dbBackup(client: PrismaClient, opts?: { reason?: string; by?: string }): Promise<BackupResult> {
+  const startedAt = Date.now()
+  try {
+    const result = await dbBackupInner(client, opts)
+    recordBackupOp({
+      type: 'backup', file: path.basename(result.path), bytes: result.bytes, by: opts?.by ?? null, status: 'ok',
+      durationMs: Date.now() - startedAt, sourceVersion: String(process.env.HOZORPLUS_VERSION ?? '') || null,
+      safetyBackup: opts?.reason?.includes('pre-restore') ? result.path : null, error: null,
+    })
+    return result
+  } catch (err) {
+    recordBackupOp({
+      type: 'backup', file: '', bytes: null, by: opts?.by ?? null, status: 'failed',
+      durationMs: Date.now() - startedAt, sourceVersion: null, safetyBackup: null,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    throw err
+  }
+}
+
+async function dbBackupInner(client: PrismaClient, opts?: { reason?: string; by?: string }): Promise<BackupResult> {
   if (!isSqliteDatabase(client)) throw new DbAdminError(400, 'پشتیبان‌گیری فقط برای دیتابیس SQLite پشتیبانی می‌شود')
   const dbPath = resolveSqliteFile(process.env.DATABASE_URL)
   if (!dbPath || !fs.existsSync(dbPath)) throw new DbAdminError(400, 'فایل دیتابیس یافت نشد')
   const backupDir = path.join(path.dirname(dbPath), 'backups')
   fs.mkdirSync(backupDir, { recursive: true })
   const target = path.join(backupDir, timestampedName('hozorplus-backup'))
+  // v1.12.0: stamp the app version BEFORE the snapshot so every backup
+  // knows which version took it (shown in the UI + used for compatibility)
+  try {
+    const version = String(process.env.HOZORPLUS_VERSION ?? '').trim() || 'unknown'
+    await client.setting.upsert({ where: { id: 'app_version' }, create: { id: 'app_version', value: version }, update: { value: version } })
+  } catch { /* old schema — informational only, never blocks a backup */ }
   // escape single quotes for the SQL string literal
   const sqlPath = target.replace(/'/g, "''")
   await client.$executeRawUnsafe(`VACUUM INTO '${sqlPath}'`)
@@ -290,9 +357,9 @@ export interface WipeResult { backup: BackupResult | null; wiped: WipeCounts; au
  * Login access is preserved (User rows survive), so are devices, settings and
  * the audit trail. Takes a backup first unless explicitly disabled (tests).
  */
-export async function dbWipeToEmpty(client: PrismaClient, opts?: { skipBackup?: boolean; reason?: string }): Promise<WipeResult> {
+export async function dbWipeToEmpty(client: PrismaClient, opts?: { skipBackup?: boolean; reason?: string; by?: string }): Promise<WipeResult> {
   return withDbAdminLock(async () => {
-    const backup = opts?.skipBackup ? null : await dbBackup(client, { reason: opts?.reason ?? 'reset-to-empty' })
+    const backup = opts?.skipBackup ? null : await dbBackup(client, { reason: opts?.reason ?? 'reset-to-empty', by: opts?.by })
     const wiped = await client.$transaction(async (tx) => wipeBusinessData(tx), { timeout: 300_000, maxWait: 60_000 })
     const audit = await client.auditLog.create({
       data: { action: 'DB_RESET', entity: 'Database', details: JSON.stringify({ backup: backup?.path ?? null, wipedTotals: { personnel: wiped.personnel, punchRecord: wiped.punchRecord, rawPunch: wiped.rawPunch } }) },
@@ -319,9 +386,9 @@ export interface DemoSeedResult {
  * rules/audit) are preserved by the wipe and honoured by the seed — see
  * src/lib/demo-seed.ts.
  */
-export async function dbDemoSeed(client: PrismaClient, opts?: { skipBackup?: boolean; reason?: string }): Promise<DemoSeedResult> {
+export async function dbDemoSeed(client: PrismaClient, opts?: { skipBackup?: boolean; reason?: string; by?: string }): Promise<DemoSeedResult> {
   return withDbAdminLock(async () => {
-    const backup = opts?.skipBackup ? null : await dbBackup(client, { reason: opts?.reason ?? 'demo-seed' })
+    const backup = opts?.skipBackup ? null : await dbBackup(client, { reason: opts?.reason ?? 'demo-seed', by: opts?.by })
     const result = await client.$transaction(
       async (tx) => {
         const wiped = await wipeBusinessData(tx)

@@ -38,7 +38,12 @@ const AUTH_GRACE_MS = Number(process.env.RT_AUTH_GRACE_MS || 15000)
 
 /* ---- shared secret (generated once per install; 0600; never on the wire) --- */
 function secretFilePath() {
-  return process.env.RT_SECRET_FILE || path.join(process.cwd(), 'db', '.rt-secret')
+  // v1.12.0: resolve EXACTLY like the Next side (src/lib/paths.ts) so the two
+  // processes can never diverge again: RT_SECRET_FILE -> <HOZORPLUS_ROOT>\db
+  // -> cwd\db (dev). The launcher/service pass HOZORPLUS_ROOT to every child.
+  if (process.env.RT_SECRET_FILE) return process.env.RT_SECRET_FILE
+  const root = String(process.env.HOZORPLUS_ROOT || '').trim()
+  return path.join(root || process.cwd(), 'db', '.rt-secret')
 }
 function loadOrCreateSecret() {
   if (process.env.RT_SECRET && process.env.RT_SECRET.length >= 32) return process.env.RT_SECRET

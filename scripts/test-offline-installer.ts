@@ -307,7 +307,10 @@ const settingsView = must('src/components/app/settings-view.tsx')
 if (settingsView) {
   check('Settings has the network card (LAN + port + firewall)', /function NetworkCard/.test(settingsView) && /شبکه و دسترسی/.test(settingsView))
   check('Settings has the restore action on the backup list', /startRestore/.test(settingsView) && /بازیابی/.test(settingsView))
-  check('Settings warns that a restore fires on the next restart', /restore-pending\.json/.test(settingsView))
+  // v1.12.0 (full restore): the pending banner + the real CANCEL button replaced
+  // the old "delete db\restore-pending.json by hand" instruction
+  check('Settings warns that a restore fires on the next restart', /بازیابی در انتظار راه‌اندازی مجدد است/.test(settingsView))
+  check('Settings can CANCEL a staged restore from the UI', /لغو بازیابی/.test(settingsView) && /action: 'cancel-restore'/.test(settingsView))
 }
 
 console.log(`offline-installer: ${passed} تایید شد، ${failed} شکست خورد`)

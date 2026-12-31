@@ -61,6 +61,9 @@ const env = Object.assign({}, process.env, {
   // §6.3: when running as a service there is NO console window — the web
   // server must never try to open a browser (start-windows.js checks this).
   HOZORPLUS_SERVICE: '1',
+  // v1.12.0: the one version the app, backups and restore stamps read (the
+  // standalone server cannot read package.json — it is not bundled)
+  HOZORPLUS_VERSION: (() => { try { return require(path.join(root, 'package.json')).version } catch { return '?' } })(),
 })
 
 const children = []

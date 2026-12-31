@@ -10,9 +10,22 @@
  */
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs'
 import { randomBytes, createHmac, timingSafeEqual } from 'crypto'
-import path from 'path'
+import { dirname } from 'path'
+import { realtimeSecretFile, adoptLegacySecretFile } from './paths'
 
-const SECRET_FILE = process.env.RT_SECRET_FILE || path.join(process.cwd(), 'db', '.rt-secret')
+/**
+ * v1.12.0: the secret file resolves through src/lib/paths.ts — env override →
+ * <HOZORPLUS_ROOT>\db\.rt-secret → cwd\db\… (dev). The Next standalone server
+ * chdirs into .next\standalone, so the old cwd-relative rule made the Next
+ * process use a DIFFERENT secret than the realtime sidecar (cwd = install
+ * root): every /emit was 401 and every room ticket failed verification in
+ * production — silently, because emit is best-effort. Both sides now resolve
+ * to the one canonical file beside the database; a legacy Next-side secret
+ * (pre-v1.12.0) is adopted only when the canonical file does not exist yet.
+ */
+function secretFile(): string {
+  return adoptLegacySecretFile(realtimeSecretFile())
+}
 
 let cached: string | null = null
 
@@ -23,6 +36,7 @@ export function realtimeSecret(): string {
     return cached
   }
   try {
+    const SECRET_FILE = secretFile()
     if (existsSync(SECRET_FILE)) {
       const s = readFileSync(SECRET_FILE, 'utf8').trim()
       if (s.length >= 32) {
@@ -31,7 +45,7 @@ export function realtimeSecret(): string {
       }
     }
     const fresh = randomBytes(32).toString('hex')
-    mkdirSync(path.dirname(SECRET_FILE), { recursive: true })
+    mkdirSync(dirname(SECRET_FILE), { recursive: true })
     writeFileSync(SECRET_FILE, fresh + '\n', { mode: 0o600 })
     cached = fresh
     return cached

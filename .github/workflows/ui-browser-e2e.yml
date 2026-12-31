@@ -139,6 +139,9 @@ jobs:
       - name: v1.12.0 suite (restore + configurable port + .env writer — REAL sqlite, boot-time swap)
         run: npx tsx scripts/test-restore.ts
 
+      - name: v1.12.0 FULL Backup & Restore suite (.hpbak package, cross-machine restore, failure/rollback matrix, ledger, secret paths)
+        run: npx tsx scripts/test-backup-restore-full.ts
+
       - name: Production build (standalone)
         run: npm run build
 

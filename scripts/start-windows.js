@@ -54,6 +54,9 @@ const env = Object.assign({}, process.env, {
   // v1.5.0: explicit install root for the bridge supervisor — the standalone
   // server chdirs into .next/standalone, the SDK bridge lives at the root
   HOZORPLUS_ROOT: root,
+  // v1.12.0: the one version the app, backups and restore stamps read (the
+  // standalone server cannot read package.json — it is not bundled)
+  HOZORPLUS_VERSION: (() => { try { return require(path.join(root, 'package.json')).version } catch { return '?' } })(),
 })
 
 // v1.10.3 fix (§4): single instance via the SHARED ATOMIC lock — the console

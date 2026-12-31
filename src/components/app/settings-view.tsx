@@ -18,7 +18,7 @@ import { SessionUser, Bootstrap, api, Person, ROLE_FA, full_name, Role, hasPerm 
 import { faDigits, jFormatFa, faTime } from './jalali-ui'
 import { useTableSort, SortableHead } from './sort-utils'
 import { useToast } from '@/hooks/use-toast'
-import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks, Plug, Link2, ArrowLeftRight, Power, Play, Square, Network, History } from 'lucide-react'
+import { Save, Plus, Trash2, Loader2, Bell, Shield, Building, Percent, Database, HardDriveDownload, DatabaseBackup, AlertTriangle, Calendar, Globe, Pencil, Info, RefreshCw, MessageSquare, Send, RotateCw, Users, Copy, ChevronDown, X, ListChecks, Plug, Link2, ArrowLeftRight, Power, Play, Square, Network, History, Upload, Package } from 'lucide-react'
 import { JalaliDatePicker } from './jalali-ui'
 import { Textarea } from '@/components/ui/textarea'
 import { categoryFa } from './calendar-ui'
@@ -1490,7 +1490,7 @@ function PermissionMatrix({ registry, selected, onToggle, onToggleAll, disabled 
   )
 }
 
-/* -------- database management (Phase 1 — SUPER_ADMIN only) -------- */
+/* -------- database management (Phase 1 — SUPER_ADMIN only; v1.12.0 full Backup & Restore) -------- */
 interface DbStatusRes {
   status: {
     dbPath: string | null
@@ -1506,17 +1506,58 @@ interface DbStatusRes {
     lastBackupAt: string | null
     lastBackupPath: string | null
     backupDir: string | null
-    backups: Array<{ file: string; name?: string; bytes: number; at: string }>
+    backups: Array<{
+      file: string; name?: string; bytes: number; at: string
+      kind?: 'snapshot' | 'package'
+      appVersion?: string | null
+      encrypted?: boolean
+      includesSecretKey?: boolean | null
+    }>
+    /** v1.12.0: does the Secret Box key file exist? (full packages include it) */
+    secretBoxKey?: boolean
   }
   /** v1.12.0: a staged restore waiting for a restart, and the last outcome. */
   restore?: {
-    pending: { backup: string; bytes: number; stagedAt: string; by: string; safetyBackup: string | null } | null
+    pending: {
+      backup: string; bytes: number; stagedAt: string; by: string; safetyBackup: string | null
+      kind?: 'snapshot' | 'package'; keyTmp?: string | null; sourceVersion?: string | null
+    } | null
     last: { ok: boolean; at: string; backup?: string; bytes?: number; error?: string } | null
   }
+  /** v1.12.0: operations history (db\backup-ops.json — survives restores) */
+  ops?: Array<{
+    id: string; at: string; type: string; file: string; bytes: number | null; by: string | null
+    status: string; durationMs: number | null; sourceVersion: string | null
+    safetyBackup: string | null; error: string | null
+  }>
+}
+
+/** v1.12.0: the pre-restore validation report the dialog displays (§4/§5). */
+interface BackupInspection {
+  ok: boolean
+  kind: 'snapshot' | 'package' | 'unknown'
+  name: string
+  bytes: number
+  createdAt: string | null
+  sourceAppVersion: string | null
+  encrypted: boolean
+  includesSecretKey: boolean
+  needsPassword: boolean
+  wrongPassword: boolean
+  problems: string[]
 }
 
 const DELETED_FA = 'پرسنل و پرونده‌ها، ترددها و ترددهای خام، کارکرد روزانه، مرخصی‌ها و مأموریت‌ها، اضافه‌کاری‌ها، شیفت‌ها و تخصیص‌ها، تعطیلات، انواع مرخصی، ساختار سازمانی (دپارتمان/عنوان/نوع استخدام)'
 const KEPT_FA = 'حساب‌های کاربری و رمزهای آن‌ها (ورود شما حفظ می‌شود)، دستگاه‌ها و تنظیمات اتصال و رمز شبکهٔ آن‌ها، تنظیمات نرم‌افزار (نام سازمان، کلید پیامک و…)، قوانین اعلان، سابقهٔ ممیزی'
+
+const OP_FA: Record<string, string> = {
+  'backup': 'پشتیبان (Snapshot)',
+  'package-backup': 'بستهٔ کامل',
+  'upload': 'بارگذاری پشتیبان',
+  'restore-staged': 'بازیابی — آماده‌سازی',
+  'restore-applied': 'بازیابی — انجام‌شده',
+  'restore-failed': 'بازیابی — ناموفق',
+}
 
 function DbCountCard({ label, value }: { label: string; value?: number }) {
   return (
@@ -1534,6 +1575,7 @@ function DatabaseTab() {
   // with the status — the SAME GET answers it, so the tab never issues a
   // second request just to know whether a restore is pending
   const [restore, setRestore] = useState<DbStatusRes['restore'] | null>(null)
+  const [ops, setOps] = useState<DbStatusRes['ops'] | null>(null)
   const [loadErr, setLoadErr] = useState('')
   const [busy, setBusy] = useState(false)
   // destructive-op dialog state: which op + which stage
@@ -1541,8 +1583,21 @@ function DatabaseTab() {
   const [stage, setStage] = useState<'info' | 'confirm' | 'running' | 'done'>('info')
   const [phrase, setPhrase] = useState('')
   const [result, setResult] = useState<string>('')
-  const [restoreFile, setRestoreFile] = useState<{ name: string; file: string; bytes: number } | null>(null)
+  const [restoreFile, setRestoreFile] = useState<{ name: string; file: string; bytes: number; kind?: 'snapshot' | 'package'; encrypted?: boolean; appVersion?: string | null } | null>(null)
   const [restartMode, setRestartMode] = useState<'service' | 'console'>('console')
+  // v1.12.0: package password (for restoring an encrypted package) + the
+  // live pre-restore inspection shown in the dialog's first stage
+  const [pkgPassword, setPkgPassword] = useState('')
+  const [inspection, setInspection] = useState<BackupInspection | null>(null)
+  const [inspecting, setInspecting] = useState(false)
+  // full-package creation dialog
+  const [pkgOpen, setPkgOpen] = useState(false)
+  const [pkgPass1, setPkgPass1] = useState('')
+  const [pkgPass2, setPkgPass2] = useState('')
+  // upload state
+  const [uploadFile, setUploadFile] = useState<File | null>(null)
+  const [uploadPass, setUploadPass] = useState('')
+  const [uploading, setUploading] = useState(false)
 
   const load = async () => {
     try {
@@ -1550,6 +1605,7 @@ function DatabaseTab() {
       const r = await api<DbStatusRes>('/api/db-admin')
       setSt(r.status)
       setRestore(r.restore ?? null)
+      setOps(r.ops ?? null)
     } catch (err) {
       setLoadErr(err instanceof Error ? err.message : 'خطا')
     }
@@ -1568,15 +1624,47 @@ function DatabaseTab() {
     } finally { setBusy(false) }
   }
 
+  /** v1.12.0: the FULL package — database + Secret Box key + manifest. */
+  const runPackageBackup = async () => {
+    setBusy(true)
+    try {
+      const r = await api<{ backup: { path: string; bytes: number; includesSecretKey: boolean; encrypted: boolean } }>('/api/db-admin', {
+        method: 'POST', body: JSON.stringify({ action: 'backup-package', password: pkgPass1 || undefined }),
+      })
+      toast({
+        title: 'بستهٔ کامل پشتیبان ساخته شد',
+        description: `${faDigits(r.backup.bytes)} بایت — ${r.backup.includesSecretKey ? 'شامل کلید رمزنگاری' : 'بدون کلید رمزنگاری (این نصب کلید ندارد)'}${r.backup.encrypted ? ' — رمزگذاری‌شده' : ''} — ${r.backup.path}`,
+      })
+      setPkgOpen(false); setPkgPass1(''); setPkgPass2('')
+      load()
+    } catch (err) {
+      toast({ title: 'خطا در ساخت بستهٔ پشتیبان', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setBusy(false) }
+  }
+
   const CONFIRM = op === 'reset' ? 'پاک‌سازی' : op === 'restore' ? 'بازیابی' : 'نصب نمونه'
 
   const startOp = (which: 'reset' | 'seed') => {
     setOp(which); setStage('info'); setPhrase(''); setResult('')
   }
 
-  const startRestore = (b: { file: string; name?: string; bytes: number; at: string }) => {
-    setRestoreFile({ name: b.name ?? (b.file.split(/[\\/]/).pop() as string), file: b.file, bytes: b.bytes })
+  /** open the restore dialog for a listed/uploaded backup and INSPECT it */
+  const startRestore = (b: { file: string; name?: string; bytes: number; kind?: 'snapshot' | 'package'; encrypted?: boolean; appVersion?: string | null }) => {
+    setRestoreFile({ name: b.name ?? (b.file.split(/[\\/]/).pop() as string), file: b.file, bytes: b.bytes, kind: b.kind, encrypted: b.encrypted, appVersion: b.appVersion })
     setOp('restore'); setStage('info'); setPhrase(''); setResult('')
+    setInspection(null)
+    void inspectBackup(b.name ?? (b.file.split(/[\\/]/).pop() as string), '')
+  }
+
+  /** read-only pre-restore validation (§4: the verdict is SEEN before confirming) */
+  const inspectBackup = async (name: string, password: string) => {
+    setInspecting(true)
+    try {
+      const r = await api<{ inspection: BackupInspection }>('/api/db-admin', { method: 'POST', body: JSON.stringify({ action: 'inspect', file: name, password: password || undefined }) })
+      setInspection(r.inspection)
+    } catch (err) {
+      setInspection({ ok: false, kind: 'unknown', name, bytes: 0, createdAt: null, sourceAppVersion: null, encrypted: false, includesSecretKey: false, needsPassword: false, wrongPassword: false, problems: [err instanceof Error ? err.message : 'خطا در بررسی فایل'] })
+    } finally { setInspecting(false) }
   }
 
   /** the restart that makes a staged restore (or a port change) take effect */
@@ -1594,6 +1682,43 @@ function DatabaseTab() {
     } finally { setBusy(false) }
   }
 
+  /** cancel a staged restore before it fires on the next restart */
+  const cancelRestore = async () => {
+    setBusy(true)
+    try {
+      await api('/api/db-admin', { method: 'POST', body: JSON.stringify({ action: 'cancel-restore' }) })
+      toast({ title: 'بازیابی لغو شد', description: 'هیچ داده‌ای تغییر نکرده است.' })
+      load()
+    } catch (err) {
+      toast({ title: 'لغو بازیابی ناموفق بود', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setBusy(false) }
+  }
+
+  /** v1.12.0 (§4): upload a backup file from ANYWHERE on this system */
+  const doUpload = async () => {
+    if (!uploadFile) return
+    setUploading(true)
+    try {
+      const fd = new FormData()
+      fd.append('action', 'upload')
+      fd.append('file', uploadFile)
+      if (uploadPass) fd.append('password', uploadPass)
+      const res = await fetch('/api/db-admin', { method: 'POST', body: fd })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error((data as { error?: string }).error || `خطا (${res.status})`)
+      const stored = data.stored as { name: string; kind: 'snapshot' | 'package'; bytes: number }
+      const insp = data.inspection as BackupInspection
+      toast({ title: 'فایل پشتیبان بارگذاری شد', description: `${stored.name} — ${faDigits(stored.bytes)} بایت` })
+      setUploadFile(null); setUploadPass('')
+      load()
+      // jump straight into the restore dialog with the inspection in hand
+      startRestore({ file: stored.name, name: stored.name, bytes: stored.bytes, kind: stored.kind, encrypted: insp.encrypted, appVersion: insp.sourceAppVersion })
+      setInspection(insp)
+    } catch (err) {
+      toast({ title: 'بارگذاری ناموفق بود', description: err instanceof Error ? err.message : '', variant: 'destructive' })
+    } finally { setUploading(false) }
+  }
+
   const execOp = async () => {
     setStage('running')
     try {
@@ -1601,11 +1726,13 @@ function DatabaseTab() {
         const r = await api<{
           message: string
           restartMode: 'service' | 'console'
-          pending: { backup: string; bytes: number; safetyBackup: string | null }
-        }>('/api/db-admin', { method: 'POST', body: JSON.stringify({ action: 'restore', file: restoreFile?.name, confirm: phrase }) })
+          pending: { backup: string; bytes: number; safetyBackup: string | null; kind?: string; keyTmp?: string | null }
+          inspection?: BackupInspection
+        }>('/api/db-admin', { method: 'POST', body: JSON.stringify({ action: 'restore', file: restoreFile?.name, confirm: phrase, password: pkgPassword || undefined }) })
         setRestartMode(r.restartMode)
         const lines: string[] = [`پشتیبان: ${r.pending.backup}`]
         if (r.pending.safetyBackup) lines.push(`پشتیبان ایمنی از وضعیت فعلی: ${r.pending.safetyBackup}`)
+        if (r.pending.kind === 'package' && r.pending.keyTmp) lines.push('کلید رمزنگاری داخل بسته شناسایی شد و همراه بازیابی اعمال می‌شود.')
         lines.push(r.message)
         setResult(lines.join('\n'))
       } else {
@@ -1659,7 +1786,12 @@ function DatabaseTab() {
                     {st.backups.map((b) => (
                       <div key={b.file} className="flex items-center gap-2">
                         <div dir="ltr" className="text-xs truncate flex-1" title={b.name ?? b.file}>
-                          {b.name ?? b.file} <span className="text-muted-foreground">— {faDigits(b.bytes)} bytes</span>
+                          {b.kind === 'package' && <Badge variant="secondary" className="h-4 px-1 text-[9px] mx-1">بستهٔ کامل</Badge>}
+                          {b.name ?? b.file}
+                          <span className="text-muted-foreground"> — {faDigits(b.bytes)} bytes</span>
+                          {b.kind === 'package' && (b.appVersion || b.encrypted) && (
+                            <span className="text-muted-foreground">{b.appVersion ? ` v${b.appVersion}` : ''}{b.encrypted ? ' 🔒' : ''}</span>
+                          )}
                         </div>
                         <Button size="sm" variant="outline" className="h-7 gap-1 shrink-0" onClick={() => startRestore(b)} disabled={busy}>
                           <History className="h-3 w-3" /> بازیابی
@@ -1678,11 +1810,14 @@ function DatabaseTab() {
                   <div className="text-sm font-medium text-amber-900 dark:text-amber-100">بازیابی در انتظار راه‌اندازی مجدد است</div>
                   <div className="text-xs text-amber-800 dark:text-amber-200 leading-5">
                     فایل <span dir="ltr" className="font-mono">{(restore.pending.backup.split(/[\\/]/).pop() as string) ?? restore.pending.backup}</span> در راه‌اندازی بعدی جایگزین دیتابیس فعلی می‌شود.
-                    {' '}برای لغو، فایل <span dir="ltr" className="font-mono">db\restore-pending.json</span> را حذف کنید.
+                    {restore.pending.kind === 'package' && ' (بستهٔ کامل — کلید رمزنگاری همراه آن اعمال می‌شود)'}
                   </div>
-                  <Button size="sm" onClick={restartNow} disabled={busy} className="gap-1">
-                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />} راه‌اندازی مجدد و اعمال بازیابی
-                  </Button>
+                  <div className="flex gap-2">
+                    <Button size="sm" onClick={restartNow} disabled={busy} className="gap-1">
+                      {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCw className="h-3.5 w-3.5" />} راه‌اندازی مجدد و اعمال بازیابی
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={cancelRestore} disabled={busy}>لغو بازیابی</Button>
+                  </div>
                 </div>
               )}
               {restore?.last && (
@@ -1699,13 +1834,95 @@ function DatabaseTab() {
 
       <Card>
         <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><DatabaseBackup className="h-4 w-4 text-primary" /> پشتیبان‌گیری</CardTitle></CardHeader>
-        <CardContent>
-          <p className="text-sm text-muted-foreground mb-2">یک Snapshot سازگار و قابل‌بازیابی از کل دیتابیس در پوشهٔ db/backups ایجاد می‌کند.</p>
-          <div className="flex gap-2">
-            <Button variant="outline" onClick={runBackup} disabled={busy} className="gap-1.5">
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <HardDriveDownload className="h-4 w-4" />} تهیه پشتیبان
+        <CardContent className="space-y-3">
+          <div className="space-y-1">
+            <div className="text-sm font-medium">Snapshot دیتابیس</div>
+            <p className="text-xs text-muted-foreground">یک Snapshot سازگار و قابل‌بازیابی از کل دیتابیس در پوشهٔ db/backups ایجاد می‌کند (قالب همیشه‌سازگار با نسخه‌های قبلی).</p>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={runBackup} disabled={busy} className="gap-1.5">
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <HardDriveDownload className="h-4 w-4" />} تهیه پشتیبان
+              </Button>
+              <Button variant="ghost" size="sm" onClick={load} disabled={busy}>به‌روزرسانی وضعیت</Button>
+            </div>
+          </div>
+          <div className="border-t pt-3 space-y-1">
+            <div className="text-sm font-medium flex items-center gap-1.5"><Package className="h-4 w-4 text-primary" /> بستهٔ کامل انتقالی (.hpbak)</div>
+            <p className="text-xs text-muted-foreground leading-5">
+              دیتابیس + کلید رمزنگاری (Secret Box) + فهرست SHA256 در «یک فایل واحد». این همان چیزی است که برای انتقال به سیستم دیگر یا بازیابی کامل پس از خرابی سیستم لازم است.
+              {st?.secretBoxKey
+                ? ' این نصب کلید رمزنگاری دارد — بسته حتماً با رمز عبور محافظت می‌شود.'
+                : ' این نصب هنوز کلید رمزنگاری ندارد (تنظیمی رمزنگاری‌شده ذخیره نشده) — بسته بدون کلید ساخته می‌شود.'}
+            </p>
+            <Button variant="outline" onClick={() => { setPkgOpen(true); setPkgPass1(''); setPkgPass2('') }} disabled={busy} className="gap-1.5">
+              <Package className="h-4 w-4" /> ساخت بستهٔ کامل
             </Button>
-            <Button variant="ghost" size="sm" onClick={load} disabled={busy}>به‌روزرسانی وضعیت</Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><Upload className="h-4 w-4 text-primary" /> بازیابی از فایل خارجی (انتقال بین سیستم‌ها)</CardTitle></CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-muted-foreground leading-5">
+            فایل پشتیبان را از هر جای سیستم انتخاب کنید (Snapshot «.db» یا بستهٔ کامل «.hpbak»). فایل ابتدا بررسی می‌شود؛ در صورت سالم بودن، در فهرست پشتیبان‌ها قرار می‌گیرد و از همان‌جا قابل بازیابی است.
+            بستهٔ رمزگذاری‌شده نیازمند رمز عبور است.
+          </p>
+          <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+            <Input
+              type="file"
+              accept=".db,.hpbak"
+              className="text-xs"
+              onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
+            />
+            <Input
+              type="password"
+              placeholder="رمز بسته (اختیاری)"
+              className="sm:w-44 text-xs"
+              value={uploadPass}
+              onChange={(e) => setUploadPass(e.target.value)}
+            />
+            <Button size="sm" onClick={doUpload} disabled={!uploadFile || uploading} className="gap-1.5">
+              {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />} بارگذاری و بررسی
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="pb-3"><CardTitle className="text-base flex items-center gap-2"><History className="h-4 w-4 text-primary" /> تاریخچهٔ عملیات پشتیبان و بازیابی</CardTitle></CardHeader>
+        <CardContent className="p-0">
+          <div className="max-h-72 overflow-auto">
+            <Table>
+              <TableHeader className="sticky top-0 bg-background z-10"><TableRow>
+                <TableHead className="text-[11px]">زمان</TableHead>
+                <TableHead className="text-[11px]">عملیات</TableHead>
+                <TableHead className="text-[11px]">فایل</TableHead>
+                <TableHead className="text-[11px]">حجم</TableHead>
+                <TableHead className="text-[11px]">نسخهٔ مبدأ</TableHead>
+                <TableHead className="text-[11px]">مدت</TableHead>
+                <TableHead className="text-[11px]">کاربر</TableHead>
+                <TableHead className="text-[11px]">وضعیت</TableHead>
+              </TableRow></TableHeader>
+              <TableBody>
+                {(ops ?? []).map((o) => (
+                  <TableRow key={o.id}>
+                    <TableCell className="text-[11px]" dir="ltr">{faDigits(o.at.replace('T', ' ').slice(0, 16))}</TableCell>
+                    <TableCell className="text-[11px]">{OP_FA[o.type] ?? o.type}</TableCell>
+                    <TableCell className="text-[11px] truncate max-w-40" dir="ltr" title={o.file}>{o.file || '—'}</TableCell>
+                    <TableCell className="text-[11px]">{o.bytes == null ? '—' : `${faDigits(o.bytes)} B`}</TableCell>
+                    <TableCell className="text-[11px]">{o.sourceVersion ? `v${o.sourceVersion}` : '—'}</TableCell>
+                    <TableCell className="text-[11px]">{o.durationMs == null ? '—' : `${faDigits((o.durationMs / 1000).toFixed(1))} ث`}</TableCell>
+                    <TableCell className="text-[11px]">{o.by ?? 'سیستم'}</TableCell>
+                    <TableCell className="text-[11px]">
+                      {o.status === 'ok'
+                        ? <span className="text-emerald-600">موفق{o.error ? '' : ''}</span>
+                        : <span className="text-destructive" title={o.error ?? ''}>ناموفق</span>}
+                    </TableCell>
+                  </TableRow>
+                ))}
+                {(!ops || ops.length === 0) && <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-6 text-xs">هنوز عملیاتی ثبت نشده است</TableCell></TableRow>}
+              </TableBody>
+            </Table>
           </div>
         </CardContent>
       </Card>
@@ -1724,6 +1941,40 @@ function DatabaseTab() {
         </CardContent>
       </Card>
 
+      {/* ---- full-package creation dialog ---- */}
+      <Dialog open={pkgOpen} onOpenChange={(o) => { if (!o && !busy) setPkgOpen(false) }}>
+        <DialogContent dir="rtl" className="max-w-md">
+          <DialogHeader><DialogTitle>ساخت بستهٔ کامل پشتیبان</DialogTitle></DialogHeader>
+          <div className="space-y-3 text-sm">
+            <p className="text-xs text-muted-foreground leading-5">
+              بسته شامل دیتابیس کامل{st?.secretBoxKey ? '، کلید رمزنگاری (برای خواندن تنظیمات رمزنگاری‌شده روی سیستم مقصد)' : ' (این نصب کلید رمزنگاری ندارد)'} و فهرست SHA256 فایل‌ها است.
+              {st?.secretBoxKey ? ' چون بسته کلید رمزنگاری را همراه دارد، رمز عبور الزامی است.' : ' رمز عبور اختیاری است؛ بدون رمز، بسته محافظت‌نشده ذخیره می‌شود.'}
+            </p>
+            <div className="space-y-1">
+              <Label>رمز عبور بسته {st?.secretBoxKey ? '(الزامی)' : '(اختیاری)'}</Label>
+              <Input type="password" value={pkgPass1} onChange={(e) => setPkgPass1(e.target.value)} placeholder="حداقل ۸ نویسه" autoFocus />
+            </div>
+            {pkgPass1 && (
+              <div className="space-y-1">
+                <Label>تکرار رمز عبور</Label>
+                <Input type="password" value={pkgPass2} onChange={(e) => setPkgPass2(e.target.value)} />
+                {pkgPass2 && pkgPass1 !== pkgPass2 && <div className="text-xs text-destructive">رمزها یکسان نیستند</div>}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPkgOpen(false)} disabled={busy}>انصراف</Button>
+            <Button
+              onClick={runPackageBackup}
+              disabled={busy || (pkgPass1.length > 0 && pkgPass1.length < 8) || (pkgPass1 !== pkgPass2) || (!!st?.secretBoxKey && pkgPass1.length < 8)}
+              className="gap-1.5"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Package className="h-4 w-4" />} ساخت بسته
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={!!op} onOpenChange={(o) => { if (!o && stage !== 'running') { setOp(null) } }}>
         <DialogContent dir="rtl" className="max-w-lg">
           <DialogHeader>
@@ -1737,8 +1988,35 @@ function DatabaseTab() {
               <div className="rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 p-3 text-sm space-y-1">
                 <div className="font-bold text-amber-900 dark:text-amber-100">فایل پشتیبان:</div>
                 <div dir="ltr" className="font-mono text-xs break-all">{restoreFile?.name}</div>
-                <div className="text-xs text-amber-800 dark:text-amber-200">{faDigits(restoreFile?.bytes ?? 0)} بایت</div>
+                <div className="text-xs text-amber-800 dark:text-amber-200">{faDigits(restoreFile?.bytes ?? 0)} بایت{restoreFile?.appVersion ? ` — از نسخهٔ v${restoreFile.appVersion}` : ''}{restoreFile?.kind === 'package' ? ' — بستهٔ کامل' : ''}</div>
               </div>
+
+              {/* the pre-restore VALIDATION verdict (mission §4/§5) */}
+              <div className="rounded-md border p-3 text-xs space-y-1.5 leading-5">
+                <div className="font-bold">بررسی سلامت و سازگاری:</div>
+                {inspecting && <div className="flex items-center gap-2 text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" /> در حال بررسی فایل…</div>}
+                {!inspecting && inspection && inspection.ok && (
+                  <div className="text-emerald-700 dark:text-emerald-300">
+                    ✔ فایل سالم است (SHA256 و سلامت دیتابیس تأیید شد{inspection.sourceAppVersion ? ` — تهیه‌شده با نسخهٔ v${inspection.sourceAppVersion}` : ''})
+                    {inspection.kind === 'package' && inspection.includesSecretKey && ' — شامل کلید رمزنگاری'}
+                  </div>
+                )}
+                {!inspecting && inspection && !inspection.ok && (
+                  <div className="space-y-1 text-destructive">
+                    {inspection.problems.map((p, i) => <div key={i}>✘ {p}</div>)}
+                  </div>
+                )}
+                {!inspecting && inspection && inspection.needsPassword && (
+                  <div className="space-y-1.5">
+                    <Label>رمز عبور بستهٔ پشتیبان</Label>
+                    <div className="flex gap-2">
+                      <Input type="password" value={pkgPassword} onChange={(e) => setPkgPassword(e.target.value)} placeholder="رمز بستهٔ .hpbak" />
+                      <Button size="sm" variant="outline" onClick={() => inspectBackup(restoreFile?.name ?? '', pkgPassword)} disabled={inspecting || !pkgPassword}>بررسی با رمز</Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="text-sm space-y-1">
                 <div className="font-bold">چه چیزی جایگزین می‌شود؟</div>
                 <div className="text-xs text-muted-foreground leading-5">
@@ -1756,7 +2034,13 @@ function DatabaseTab() {
               </div>
               <DialogFooter>
                 <Button variant="outline" onClick={() => setOp(null)}>انصراف</Button>
-                <Button variant="destructive" onClick={() => setStage('confirm')}>متوجه‌ام، ادامه</Button>
+                <Button
+                  variant="destructive"
+                  onClick={() => setStage('confirm')}
+                  disabled={!inspection || !inspection.ok || (inspection.needsPassword)}
+                >
+                  متوجه‌ام، ادامه
+                </Button>
               </DialogFooter>
             </div>
           )}
@@ -1786,10 +2070,21 @@ function DatabaseTab() {
               <div className="text-xs text-muted-foreground">برای تأیید، عبارت زیر را دقیقاً وارد کنید:</div>
               <div className="text-center text-lg font-bold select-none rounded bg-muted/60 border py-2" dir="rtl">{CONFIRM}</div>
               <Input value={phrase} onChange={(e) => setPhrase(e.target.value)} placeholder="عبارت تأیید" autoFocus />
+              {op === 'restore' && inspection?.encrypted && !inspection.wrongPassword && (
+                <div className="space-y-1">
+                  <Label>رمز عبور بستهٔ پشتیبان</Label>
+                  <Input type="password" value={pkgPassword} onChange={(e) => setPkgPassword(e.target.value)} placeholder="رمز بستهٔ .hpbak" />
+                </div>
+              )}
               <div className="text-xs text-destructive">این عملیات قابل بازگشت با پشتیبان است اما داده‌های فعلی بالفعل حذف/جایگزین می‌شوند.</div>
               <DialogFooter>
                 <Button variant="outline" onClick={() => setOp(null)}>انصراف</Button>
-                <Button variant={op === 'reset' ? 'destructive' : 'default'} disabled={phrase.trim() !== CONFIRM || busy} onClick={execOp} className="gap-1.5">
+                <Button
+                  variant={op === 'reset' ? 'destructive' : 'default'}
+                  disabled={phrase.trim() !== CONFIRM || busy || (op === 'restore' && !!inspection?.encrypted && !pkgPassword)}
+                  onClick={execOp}
+                  className="gap-1.5"
+                >
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null} اجرای نهایی
                 </Button>
               </DialogFooter>

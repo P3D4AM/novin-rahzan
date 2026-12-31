@@ -181,6 +181,86 @@ jobs:
           Write-Host "[OK] REAL login as '$user' through the offline-installed server (200)"
           exit 0
 
+      - name: RESTORE E2E — real package backup, mutate, restore, service restart, verify (offline)
+        timeout-minutes: 25
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $app = 'C:\Hozor Plus Offline'
+          $base = 'http://127.0.0.1:3000'
+          $fl = Get-Content "$app\db\FIRST-LOGIN.txt" -Raw
+          $user = ([regex]::Match($fl, 'نام کاربری:\s*(\S+)')).Groups[1].Value
+          $pass = ([regex]::Match($fl, 'رمز عبور:\s*(\S+)')).Groups[1].Value
+          $body = @{ username = $user; password = $pass } | ConvertTo-Json
+          $login = Invoke-WebRequest -Uri "$base/api/auth" -Method POST -Body $body -ContentType 'application/json' -UseBasicParsing -SessionVariable s -TimeoutSec 10
+          if ($login.StatusCode -ne 200) { Write-Error 'login failed for the restore E2E'; exit 1 }
+          function ApiCall([string]$method, [string]$path, $obj) {
+            $json = $obj | ConvertTo-Json -Depth 6
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+            Invoke-WebRequest -Uri "$base$path" -Method $method -Body $bytes -ContentType 'application/json; charset=utf-8' -UseBasicParsing -WebSession $s -TimeoutSec 180
+          }
+          # [1] an encrypted setting makes the Secret Box key EXIST (canonical location)
+          $null = ApiCall 'PUT' '/api/sms/settings' @{ settings = @{ sms_api_key = 'ci-secret-key-890123' } }
+          if (-not (Test-Path "$app\db\.hozor-secret.key")) { Write-Error 'the Secret Box key was NOT created at the canonical db\ location'; exit 1 }
+          Write-Host '[OK] Secret Box key at the canonical location (db\.hozor-secret.key) - the path fix is live on Windows'
+          # [2] one real person BEFORE the backup
+          $null = ApiCall 'POST' '/api/personnel' @{ personnelCode = 'R-1'; firstName = 'Restore'; lastName = 'E2E'; pin = '7001' }
+          # [3] the FULL package backup (database + key + manifest), password-sealed
+          $pkg = (ApiCall 'POST' '/api/db-admin' @{ action = 'backup-package'; password = 'CI-restore-123' }).Content | ConvertFrom-Json
+          if (-not $pkg.backup.includesSecretKey) { Write-Error 'the package did not include the Secret Box key'; exit 1 }
+          Write-Host ("[OK] full package created: " + $pkg.backup.path + " (" + $pkg.backup.bytes + " bytes, key included, encrypted=" + $pkg.backup.encrypted + ")")
+          # [4] data written AFTER the backup is (honestly) discarded by the restore
+          $null = ApiCall 'POST' '/api/personnel' @{ personnelCode = 'R-2'; firstName = 'After'; lastName = 'Backup'; pin = '7002' }
+          # [5] stage the package restore with the exact Persian confirmation phrase
+          $st = (ApiCall 'POST' '/api/db-admin' @{ action = 'restore'; file = (Split-Path $pkg.backup.path -Leaf); password = 'CI-restore-123'; confirm = 'بازیابی' }).Content | ConvertFrom-Json
+          if (-not $st.pending -or -not $st.pending.safetyBackup) { Write-Error 'restore was not staged with a safety snapshot'; exit 1 }
+          Write-Host '[OK] package restore staged (safety snapshot + pending marker + key stash)'
+          # [6] the REAL service restart that applies it
+          Restart-Service HozorPlus -Force
+          $deadline = (Get-Date).AddSeconds(150)
+          $up = $false
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep 3
+            if ((Get-Service HozorPlus).Status -eq 'Running') {
+              try { $r = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 3; if ($r.StatusCode -eq 200) { $up = $true; break } } catch { }
+            }
+          }
+          if (-not $up) { Write-Error 'the app never answered HTTP 200 after the restore restart'; exit 1 }
+          Write-Host '[OK] service restarted and the app is up after the package restore'
+          # [7] verify the OUTCOME, the DATA and the encrypted secret readability
+          $status = (Invoke-WebRequest -Uri "$base/api/db-admin" -UseBasicParsing -WebSession $s -TimeoutSec 60).Content | ConvertFrom-Json
+          if (-not $status.restore.last.ok) { Write-Error ("the recorded restore outcome is NOT ok: " + $status.restore.last.error); exit 1 }
+          Write-Host '[OK] restore outcome recorded: ok (restore-last.json + ledger)'
+          if ($status.status.counts.personnel -ne 1) { Write-Error ("expected exactly 1 person after the package restore (R-2 must be gone), got " + $status.status.counts.personnel); exit 1 }
+          Write-Host '[OK] the data is the snapshot again (R-1 present, post-backup R-2 gone)'
+          $sms = (Invoke-WebRequest -Uri "$base/api/sms/settings" -UseBasicParsing -WebSession $s -TimeoutSec 30).Content
+          if ($sms -match 'دوباره وارد') { Write-Error 'the encrypted SMS key became unreadable after the restore (key mismatch)'; exit 1 }
+          Write-Host '[OK] the encrypted setting still DECRYPTS after the restore (the key travelled inside the package)'
+          if (-not (Test-Path "$app\db\backup-ops.json")) { Write-Error 'the operations ledger (db\backup-ops.json) was not created'; exit 1 }
+          Write-Host '[OK] operations ledger exists beside the database'
+          # [8] the LEGACY .db snapshot path still works end to end
+          $leg = (ApiCall 'POST' '/api/db-admin' @{ action = 'backup' }).Content | ConvertFrom-Json
+          $null = ApiCall 'POST' '/api/personnel' @{ personnelCode = 'R-3'; firstName = 'Legacy'; lastName = 'Check'; pin = '7003' }
+          $legName = Split-Path $leg.backup.path -Leaf
+          $st2 = (ApiCall 'POST' '/api/db-admin' @{ action = 'restore'; file = $legName; confirm = 'بازیابی' }).Content | ConvertFrom-Json
+          if (-not $st2.pending) { Write-Error 'legacy snapshot restore was not staged'; exit 1 }
+          Restart-Service HozorPlus -Force
+          $deadline2 = (Get-Date).AddSeconds(150)
+          $up2 = $false
+          while ((Get-Date) -lt $deadline2) {
+            Start-Sleep 3
+            if ((Get-Service HozorPlus).Status -eq 'Running') {
+              try { $r2 = Invoke-WebRequest -Uri "$base/" -UseBasicParsing -TimeoutSec 3; if ($r2.StatusCode -eq 200) { $up2 = $true; break } } catch { }
+            }
+          }
+          if (-not $up2) { Write-Error 'the app never answered HTTP 200 after the legacy restore restart'; exit 1 }
+          $status2 = (Invoke-WebRequest -Uri "$base/api/db-admin" -UseBasicParsing -WebSession $s -TimeoutSec 60).Content | ConvertFrom-Json
+          if (-not $status2.restore.last.ok) { Write-Error ("legacy restore outcome NOT ok: " + $status2.restore.last.error); exit 1 }
+          if ($status2.status.counts.personnel -ne 1) { Write-Error ("legacy restore: expected 1 person, got " + $status2.status.counts.personnel); exit 1 }
+          Write-Host '[OK] the LEGACY .db snapshot restore also works end to end (compatibility with all previous versions)'
+          exit 0
+
       - name: Single instance + START.bat under the bundled runtime (offline)
         timeout-minutes: 15
         shell: pwsh
