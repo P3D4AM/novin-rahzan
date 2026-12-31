@@ -68,8 +68,7 @@ function render(fingerprint: SchemaFingerprint): string {
     .split('\n')
     .map((l) => (l.trim().startsWith('"') || l.trim().startsWith('[') || l.trim().startsWith(']') || l === '}' ? '  ' + l.trimEnd().replace(/^ {2}/, '') : l))
     .join('\n')
-  return `/* eslint-disable */
-/**
+  return `/**
  * GENERATED FILE — do not edit by hand.
  * Source of truth: prisma/schema.prisma → scripts/gen-schema-fingerprint.ts
  *
